@@ -115,6 +115,19 @@ fn workspace_refuses_paths_that_leave_the_root() {
     assert_eq!(workspace.relative(&workspace.root().join("a/b")).as_deref(), Some("a/b"));
 }
 
+// NCPatcher joins `/`-separated names onto the project path it is handed, which Windows does not split after `\\?\`.
+#[cfg(windows)]
+#[test]
+fn workspace_paths_carry_no_verbatim_prefix() {
+    let fixture = Fixture::new("host-verbatim");
+    let workspace = Workspace::new(fixture.root.path()).unwrap();
+    std::fs::create_dir(fixture.root.path().join("project")).unwrap();
+    for path in [workspace.root().to_path_buf(), workspace.resolve("project").unwrap(), workspace.resolve("project/new").unwrap()] {
+        assert!(!path.to_string_lossy().starts_with(r"\\?\"), "{}", path.display());
+        assert!(path.is_absolute());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn workspace_refuses_symlinks_that_lead_out() {
