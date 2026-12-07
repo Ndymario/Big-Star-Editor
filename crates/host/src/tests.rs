@@ -115,6 +115,19 @@ fn workspace_refuses_paths_that_leave_the_root() {
     assert_eq!(workspace.relative(&workspace.root().join("a/b")).as_deref(), Some("a/b"));
 }
 
+// NCPatcher joins `/`-separated names onto the project path it is handed, which Windows does not split after `\\?\`.
+#[cfg(windows)]
+#[test]
+fn workspace_paths_carry_no_verbatim_prefix() {
+    let fixture = Fixture::new("host-verbatim");
+    let workspace = Workspace::new(fixture.root.path()).unwrap();
+    std::fs::create_dir(fixture.root.path().join("project")).unwrap();
+    for path in [workspace.root().to_path_buf(), workspace.resolve("project").unwrap(), workspace.resolve("project/new").unwrap()] {
+        assert!(!path.to_string_lossy().starts_with(r"\\?\"), "{}", path.display());
+        assert!(path.is_absolute());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn workspace_refuses_symlinks_that_lead_out() {
@@ -2031,7 +2044,9 @@ fn the_rom_is_exposed_as_a_folder_with_archives_unpacked() {
     let (fixture, mut session) = mirrored("host-vrom-expose");
     let folder = fixture.root.path().join("proj/virtual-rom");
     let exposed = expose(&mut session);
-    assert_eq!(exposed.virtual_rom, Some(folder.canonicalize().unwrap().display().to_string()));
+    // Compared as resolved paths: on Windows the host reports the folder without the `\\?\` canonicalize adds.
+    let reported = exposed.virtual_rom.as_deref().map(|path| std::path::Path::new(path).canonicalize().unwrap());
+    assert_eq!(reported, Some(folder.canonicalize().unwrap()));
     assert_eq!(
         files_under(&folder),
         [
