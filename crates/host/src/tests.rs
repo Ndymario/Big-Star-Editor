@@ -2044,7 +2044,9 @@ fn the_rom_is_exposed_as_a_folder_with_archives_unpacked() {
     let (fixture, mut session) = mirrored("host-vrom-expose");
     let folder = fixture.root.path().join("proj/virtual-rom");
     let exposed = expose(&mut session);
-    assert_eq!(exposed.virtual_rom, Some(folder.canonicalize().unwrap().display().to_string()));
+    // Compared as resolved paths: on Windows the host reports the folder without the `\\?\` canonicalize adds.
+    let reported = exposed.virtual_rom.as_deref().map(|path| std::path::Path::new(path).canonicalize().unwrap());
+    assert_eq!(reported, Some(folder.canonicalize().unwrap()));
     assert_eq!(
         files_under(&folder),
         [
