@@ -89,6 +89,7 @@ fn run(renderer: Renderer, root: Option<&str>) -> eframe::Result {
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 400.0]),
         renderer,
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     let shell_marker = marker.clone();
@@ -109,6 +110,17 @@ fn run(renderer: Renderer, root: Option<&str>) -> eframe::Result {
         let _ = std::fs::remove_file(marker);
     }
     ran
+}
+
+/// On Windows, DX12 only, unless `WGPU_BACKEND` says otherwise; where it fails, `main` turns to glow. Asking for Vulkan
+/// or OpenGL as well loads those drivers just to list their adapters, and some, such as Intel's Vulkan driver
+/// igvk64.dll, crash the process doing it. eframe fills in the display handle itself.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    if cfg!(windows) {
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+    }
+    eframe::egui_wgpu::WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() }
 }
 
 /// Writes the start marker, and says where, if it could.
