@@ -1,2 +1,10 @@
 [alias]
 xtask = "run --package xtask --"
+
+# The C runtime goes into the executable, so it starts on a Windows without the Visual C++ redistributable, which a
+# fresh Windows 10 does not have.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -23,6 +23,12 @@ fn settings_path() -> Option<PathBuf> {
     Some(base.join("bigstar").join("settings.json"))
 }
 
+/// Beside the settings, there while the app starts on wgpu. Still there at the next start, it says the graphics driver
+/// took the editor down before it could draw (main.rs).
+pub fn start_marker() -> Option<PathBuf> {
+    Some(settings_path()?.with_file_name("starting-wgpu"))
+}
+
 impl NativeServices {
     /// Has `ctx` redrawn when the system's accent colour or mode changes.
     pub fn wake(&self, ctx: egui::Context) {

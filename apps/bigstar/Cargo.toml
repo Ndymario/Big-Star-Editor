@@ -19,7 +19,8 @@ bigstar-core.workspace = true
 bigstar-host.workspace = true
 bigstar-ui-egui.workspace = true
 egui.workspace = true
-eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "links", "wayland", "x11"] }
+# glow: OpenGL, for a graphics driver wgpu cannot start on (main.rs).
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "glow", "accesskit", "links", "wayland", "x11"] }
 log.workspace = true
 rfd.workspace = true
 serde_json.workspace = true

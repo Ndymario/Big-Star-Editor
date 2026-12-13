@@ -10,24 +10,77 @@ mod tests;
 #[cfg(target_os = "linux")]
 mod toplevel_icon;
 
+use std::path::PathBuf;
+
 use bigstar_ui_egui::{BigStarApp, EMBEDDED_ROOT_KEY, Services};
+use eframe::Renderer;
 use services::NativeServices;
 
-struct Shell(BigStarApp);
+/// The setting that holds the renderer: `glow` once wgpu has failed on this computer, after which it is not tried again.
+const RENDERER_KEY: &str = "renderer";
+
+/// Frames drawn before a start on wgpu counts as one that went through.
+const FRAMES_TO_START: u32 = 3;
+
+struct Shell {
+    app: BigStarApp,
+    frames: u32,
+    /// [`services::start_marker`], taken away once the first frames are drawn.
+    marker: Option<PathBuf>,
+}
 
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.0.ui(ui);
+        self.app.ui(ui);
+        if self.frames < FRAMES_TO_START {
+            self.frames += 1;
+        } else if let Some(marker) = self.marker.take() {
+            let _ = std::fs::remove_file(marker);
+        }
     }
 }
 
 fn main() -> eframe::Result {
     env_logger_init();
-    let services = NativeServices::load();
     // `bigstar <workspace>` opens the folder named on the command line the next time the connect screen shows.
-    if let Some(root) = std::env::args().nth(1) {
-        services.store(EMBEDDED_ROOT_KEY, &root);
+    let root = std::env::args().nth(1);
+    let renderer = renderer();
+    let mut ran = run(renderer, root.as_deref());
+    // A graphics driver wgpu cannot start on (an old one on Windows 10, say) may still run OpenGL.
+    if let Err(eframe::Error::Wgpu(error)) = &ran {
+        log::warn!("wgpu could not start, so OpenGL is used from now on: {error}");
+        NativeServices::load().store(RENDERER_KEY, "glow");
+        ran = run(Renderer::Glow, root.as_deref());
     }
+    // The host is not wound down on the way out, so the ROM's folder, when it is mounted, would be left dead.
+    bigstar_host::unmount_virtual_roms();
+    if let Err(error) = &ran {
+        show_error(error);
+    }
+    ran
+}
+
+/// wgpu, unless `BIGSTAR_RENDERER=glow` asks for OpenGL or wgpu has failed here before. A failure that takes the whole
+/// process down, as a crash in the graphics driver does, leaves the start marker behind and counts as one.
+fn renderer() -> Renderer {
+    let services = NativeServices::load();
+    if let Some(marker) = services::start_marker()
+        && marker.exists()
+    {
+        log::warn!("the last start on wgpu did not get to draw, so OpenGL is used from now on");
+        services.store(RENDERER_KEY, "glow");
+        let _ = std::fs::remove_file(marker);
+    }
+    let chosen = std::env::var("BIGSTAR_RENDERER").ok().or_else(|| services.load(RENDERER_KEY));
+    if chosen.as_deref() == Some("glow") { Renderer::Glow } else { Renderer::Wgpu }
+}
+
+fn run(renderer: Renderer, root: Option<&str>) -> eframe::Result {
+    let services = NativeServices::load();
+    if let Some(root) = root {
+        services.store(EMBEDDED_ROOT_KEY, root);
+    }
+    let marker = if renderer == Renderer::Wgpu { mark_start() } else { None };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Big Star Editor")
@@ -35,8 +88,11 @@ fn main() -> eframe::Result {
             .with_icon(icon())
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 400.0]),
+        renderer,
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
+    let shell_marker = marker.clone();
     let ran = eframe::run_native(
         "Big Star Editor",
         options,
@@ -46,12 +102,42 @@ fn main() -> eframe::Result {
                 toplevel_icon::set(window, &icon());
             }
             services.wake(cc.egui_ctx.clone());
-            Ok(Box::new(Shell(BigStarApp::new(Box::new(services)))))
+            Ok(Box::new(Shell { app: BigStarApp::new(Box::new(services)), frames: 0, marker: shell_marker }))
         }),
     );
-    // The host is not wound down on the way out, so the ROM's folder, when it is mounted, would be left dead.
-    bigstar_host::unmount_virtual_roms();
+    // An error that came back, rather than a crash, is dealt with by the caller.
+    if let Some(marker) = marker {
+        let _ = std::fs::remove_file(marker);
+    }
     ran
+}
+
+/// On Windows, DX12 only, unless `WGPU_BACKEND` says otherwise; where it fails, `main` turns to glow. Asking for Vulkan
+/// or OpenGL as well loads those drivers just to list their adapters, and some, such as Intel's Vulkan driver
+/// igvk64.dll, crash the process doing it. eframe fills in the display handle itself.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    if cfg!(windows) {
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+    }
+    eframe::egui_wgpu::WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() }
+}
+
+/// Writes the start marker, and says where, if it could.
+fn mark_start() -> Option<PathBuf> {
+    let marker = services::start_marker()?;
+    marker.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&marker, b"")).ok()?;
+    Some(marker)
+}
+
+/// A release build on Windows has no terminal to say why it stopped, so it says so in a dialog.
+fn show_error(error: &eframe::Error) {
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Big Star Editor")
+        .set_description(format!("Big Star Editor could not start.\n\n{error}\n\nUpdating the graphics driver may help."))
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
 }
 
 /// The window's icon. On Wayland winit drops it and the compositor looks for
