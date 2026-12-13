@@ -17,8 +17,7 @@ fn refuse(message: &str) -> Error {
 
 impl Workspace {
     pub fn new(root: &Path) -> Result<Self> {
-        let root =
-            std::fs::canonicalize(root).map_err(|_| Error::new(ErrorCode::NotFound, format!("workspace root {} does not exist", root.display())))?;
+        let root = canonicalize(root).map_err(|_| Error::new(ErrorCode::NotFound, format!("workspace root {} does not exist", root.display())))?;
         if !root.is_dir() {
             return Err(refuse("the workspace root is not a directory"));
         }
@@ -44,7 +43,7 @@ impl Workspace {
                 Ok(_) => {
                     // A link that cannot be resolved is refused rather than skipped: writing through a dangling one
                     // creates its target, wherever that is.
-                    let real = std::fs::canonicalize(ancestor).map_err(|_| refuse("path cannot be resolved"))?;
+                    let real = canonicalize(ancestor).map_err(|_| refuse("path cannot be resolved"))?;
                     if !real.starts_with(&self.root) {
                         return Err(refuse("path leaves the workspace"));
                     }
@@ -70,6 +69,30 @@ impl Workspace {
             .collect::<Option<_>>()?;
         Some(parts.join("/"))
     }
+}
+
+/// `path` with symlinks resolved, as `std::fs::canonicalize` gives it, but on Windows without the `\\?\` it puts before a
+/// drive path. The host hands these paths to NCPatcher, which joins `/`-separated names such as `build/generated` onto
+/// them, and Windows takes `/` as part of a name after `\\?\`, so every file NCPatcher opens under the project fails.
+fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(without_verbatim_prefix)
+}
+
+#[cfg(windows)]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    use std::path::Prefix;
+
+    // A UNC or device path keeps its form. A long one needs none: the standard library adds `\\?\` back when it opens one.
+    let is_disk = matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)));
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(plain) if is_disk => PathBuf::from(plain),
+        _ => path,
+    }
+}
+
+#[cfg(not(windows))]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
 }
 
 /// The components of a client path, or why it is not a plain relative path.

@@ -53,7 +53,13 @@ fn signal_group(id: u32) {
 /// and the run reports a failure rather than `Cancelled`.
 #[cfg(windows)]
 fn signal_group(id: u32) {
-    let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &id.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    use std::os::windows::process::CommandExt;
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &id.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -223,11 +229,16 @@ fn own_process_group(command: &mut Command) {
     command.process_group(0);
 }
 
+/// The editor's release build has no console, so Windows would open one for each console program it runs. Someone who
+/// closes that window ends the build with STATUS_CONTROL_C_EXIT, so the child is given none: its output is piped anyway.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[cfg(windows)]
 fn own_process_group(command: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
 }
 
 #[cfg(not(any(unix, windows)))]
