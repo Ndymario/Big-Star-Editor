@@ -1264,10 +1264,10 @@ impl BigStarApp {
                     controls::one_line(ui, RichText::new(summary).weak(), row - share(1 + usize::from(worded) + glue));
                     if over > 0 {
                         let label = tr_n!("app.objects_over_limit", over);
-                        let hint = tr_n!(
+                        let hint = tr!(
                             "app.objects_over_limit_hint",
-                            over,
                             count = i18n::grouped(count as i64),
+                            over = i18n::grouped(over as i64),
                             limit = i18n::grouped(bigstar_level::STOCK_OBJECT_LIMIT as i64)
                         );
                         let sign = controls::warning_hint(ui, &hint);

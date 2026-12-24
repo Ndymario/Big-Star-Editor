@@ -1382,7 +1382,7 @@ fn the_object_warning_shares_a_narrow_toolbar_with_the_glue_error() {
         assert!(glue.right() <= width, "{glue:?} is past the window's edge, {width}");
         harness.hover_at(warning.center());
         harness.run();
-        harness.get_by_label_contains("This area has 1,810 terrain objects. The original game’s buffer holds 1,638.");
+        harness.get_by_label_contains("the area has 1,810 objects; that's 172 over the vanilla game's 1,638 object limit.");
     }
 }
 
