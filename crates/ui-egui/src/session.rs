@@ -108,6 +108,8 @@ pub enum FileRead {
     Extract,
     /// A palette or graphics file an editor pairs the open one with.
     Companion,
+    /// A world's model or path animations, for the world map editor to draw.
+    WorldMap,
 }
 
 /// Why a level is being opened.
@@ -758,6 +760,11 @@ impl Session {
                 }
                 if kind == Pending::WorldMaps {
                     self.open_world = None;
+                }
+                // A ROM without a world's model still has its map, as a diagram.
+                if kind == Pending::ReadFile(FileRead::WorldMap) {
+                    self.log_line(LogLevel::Warning, tr!("session.log.world_map_file", message = error.message));
+                    return;
                 }
                 // The pieces after one the host refused are refused too; one notice is enough.
                 if kind == Pending::Upload && self.upload.take().is_none() {

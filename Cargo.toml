@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/bigstar", "apps/bigstar-web", "apps/bigstar-host", "xtask"]
+# Third-party code, kept as its authors wrote it: not held to this workspace's lints or tests.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.1"
@@ -19,6 +21,7 @@ bigstar-protocol = { path = "crates/protocol" }
 bigstar-host = { path = "crates/host" }
 bigstar-client = { path = "crates/client" }
 bigstar-ui-egui = { path = "crates/ui-egui" }
+apicula = { path = "third_party/apicula" }
 
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

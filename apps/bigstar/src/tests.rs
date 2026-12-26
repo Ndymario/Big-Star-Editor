@@ -118,7 +118,7 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
 
     let shots = std::env::var_os("BIGSTAR_SHOT_DIR").map(std::path::PathBuf::from);
     let app = BigStarApp::with_connection(Box::new(MemoryServices::default()), Box::new(local()));
-    let builder = Harness::builder().with_size(egui::Vec2::new(1400.0, 800.0)).with_pixels_per_point(1.5).with_max_steps(16);
+    let builder = Harness::builder().with_size(egui::Vec2::new(1900.0, 900.0)).with_pixels_per_point(1.5).with_max_steps(16);
     let builder = if shots.is_some() { builder.wgpu() } else { builder };
     let mut harness = builder.build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
     let wait = |harness: &mut Harness<'_, BigStarApp>, what: &str, done: &dyn Fn(&mut Harness<'_, BigStarApp>) -> bool| {
@@ -143,9 +143,23 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
     harness.step();
     harness.get_all_by_label("Save").last().unwrap().click();
     wait(&mut harness, "the save", &|h| h.query_by_label("Saved the world maps into the ROM").is_some());
-    if let Some(dir) = shots {
+    if let Some(dir) = &shots {
         harness.run_ok();
         harness.render().unwrap().save(dir.join("world-map.png")).unwrap();
+    }
+    // Every world's own model and path curves are read from the ROM without complaint.
+    for world in 2..=8 {
+        harness.get_all_by_label(&format!("World {world}")).last().unwrap().click();
+        for _ in 0..40 {
+            harness.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let session = harness.state().session().unwrap();
+        assert_eq!(session.notice.as_ref().map(|notice| notice.text.clone()), None, "world {world}");
+        assert!(!session.log.iter().any(|line| line.text.contains("without its model")), "world {world}");
+        if let Some(dir) = &shots {
+            harness.render().unwrap().save(dir.join(format!("world-map-{world}.png"))).unwrap();
+        }
     }
     drop(harness);
 

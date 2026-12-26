@@ -1,0 +1,2 @@
+# Kept as upstream wrote it, so that a newer upstream can be compared with it.
+disable_all_formatting = true

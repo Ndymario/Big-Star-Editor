@@ -28,6 +28,10 @@ These repositories are references for symbols and workflows. They can involve SD
 
 The world map editor's understanding of the game's world map tables (`crates/formats/src/worldmap.rs`: which fields a node, an exit, a path and a marker have, and what their bits do) was worked out by reading the `tylzars/nsmbds` decompilation. That repository has no license, so nothing is copied from it: no source, no names, no data. The tables themselves are read from the user's own ROM.
 
+## apicula
+
+`third_party/apicula` is part of [apicula](https://github.com/scurest/apicula) by scurest, at commit `075ba9a4d5aab3639298c7cb79018b70313500c8`, under the 0BSD license (its text is beside it as `LICENSE`), which allows use, copying and changes for any purpose and is compatible with GPL-3.0 distribution. It reads the Nitro model, texture and animation files (NSBMD, NSBTX, NSBCA), which the world map editor draws a world's own model and path curves from. It is vendored rather than depended on because upstream is a program with a windowing and OpenGL stack, not a library, and is not published as one; only its readers are kept, and they build for the web. `third_party/apicula/README.md` lists what was taken, the few changes, and how to update it. It is used only through `crates/formats/src/nsbmd.rs`.
+
 ## Nintendo ROM data and SDK content
 
 No Nintendo ROM, SDK, Nitro SDK, extracted assets, or game data may be committed. Tests must use synthetic fixtures only.

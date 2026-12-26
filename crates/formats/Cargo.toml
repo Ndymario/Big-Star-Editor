@@ -10,6 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
+apicula.workspace = true
 bigstar-core.workspace = true
 bigstar-nds.workspace = true
 serde.workspace = true

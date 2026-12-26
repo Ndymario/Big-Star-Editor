@@ -1086,3 +1086,26 @@ fn world_maps_are_found_read_and_written_in_place() {
 
     assert!(parse_world_maps(&[0u8; 0x400], base).is_err());
 }
+
+/// What apicula makes of the game's own world maps; runs when `BIGSTAR_NSMB_ROM` names a ROM.
+#[test]
+fn a_real_world_map_model_and_its_paths_are_read() {
+    let Ok(rom) = std::env::var("BIGSTAR_NSMB_ROM") else { return };
+    let rom = std::fs::read(rom).unwrap();
+    let find = |name: &[u8]| {
+        // The files are not compressed: find each by a name its own header area holds.
+        let at = rom.windows(name.len()).position(|window| window == name).unwrap();
+        let start = rom[..at].windows(4).rposition(|window| window == b"BMD0" || window == b"BCA0").unwrap();
+        let size = u32::from_le_bytes(rom[start + 8..start + 12].try_into().unwrap()) as usize;
+        rom[start..start + size].to_vec()
+    };
+    let mesh = crate::parse_nsbmd_mesh(&find(b"World1_01\0")).unwrap();
+    assert_eq!(mesh.materials.len(), 24);
+    assert!(mesh.triangles.len() > 1000, "{}", mesh.triangles.len());
+    assert!(mesh.materials.iter().filter(|material| material.texture.is_some()).count() > 15);
+    // The map lies around the origin, a few hundred units across, as the nodes on it do.
+    let xs = mesh.triangles.iter().flat_map(|triangle| triangle.vertices).map(|vertex| vertex.position[0]);
+    let (low, high) = xs.fold((f32::MAX, f32::MIN), |(low, high), x| (low.min(x), high.max(x)));
+    assert!(low < -288.0 && high > 288.0 && high - low < 4000.0, "{low} {high}");
+    assert!(crate::parse_nsbmd_mesh(b"BMD0 but nothing else").is_err());
+}

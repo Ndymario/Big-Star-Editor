@@ -910,6 +910,14 @@ impl TabViewer for Viewer<'_, '_> {
             }
             DocTab::WorldMaps => {
                 let Some((doc, view)) = self.world_maps.as_mut() else { return };
+                for path in view.files_wanted() {
+                    self.session.read_file(&path, FileRead::WorldMap);
+                }
+                for (path, bytes) in self.session.take_file_reads(FileRead::WorldMap) {
+                    if let Err(error) = view.take_file(&path, &bytes) {
+                        self.session.report(error);
+                    }
+                }
                 let root = &self.session.level_list.root;
                 let levels = self.level_choices.get_or_insert_with(|| crate::world_map::level_choices(root));
                 if crate::world_map::show(ui, doc, view, levels) {

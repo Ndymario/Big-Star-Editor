@@ -5,7 +5,7 @@
 //! field of a record that is already there. The map is a diagram: nodes are where the game puts them, but a path is
 //! drawn straight between its ends, since the curve walked along it is an animation in the world's model files.
 
-use bigstar_formats::{WORLD_MAP_NO_LEVEL, WorldMap, WorldMapMarker, WorldMaps};
+use bigstar_formats::{ModelMesh, WORLD_MAP_NO_LEVEL, WorldMap, WorldMapMarker, WorldMaps};
 use bigstar_protocol::LevelGroup;
 use egui::{Align2, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
@@ -15,6 +15,7 @@ use crate::i18n::{self, key, tr, tr_n};
 use crate::icons;
 use crate::pixel_editor::{HistoryButton, history_buttons};
 use crate::theme::Tokens;
+use crate::world_map_model::{self, Tilt};
 
 /// Something on the map, by its place in its list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,11 +90,47 @@ pub struct WorldMapView {
     dragging: Option<(Picked, Vec2)>,
     /// What the undo step now being made is called.
     step: &'static str,
+    /// How far the view is tipped, in degrees: 90 looks straight down.
+    pub tilt: f32,
+    /// Whether the world's own model is drawn under the nodes.
+    pub show_model: bool,
+    /// The worlds whose model and paths were asked for, and what came of it.
+    asked: std::collections::HashSet<usize>,
+    scenery: std::collections::HashMap<usize, Scenery>,
+    /// The model as last drawn, and what it was drawn for.
+    drawn: Option<(Drawn, egui::TextureHandle)>,
 }
+
+/// What the game's files say a world looks like.
+#[derive(Default)]
+struct Scenery {
+    mesh: Option<ModelMesh>,
+    /// By animation number, where the player walks along a path.
+    curves: Vec<Vec<[f32; 3]>>,
+}
+
+/// What a drawing of the model depends on: the world, the tilt, the plane point at its top left, the pixels to a
+/// unit, and its size.
+type Drawn = (usize, f32, Vec2, f32, [usize; 2]);
 
 impl Default for WorldMapView {
     fn default() -> Self {
-        Self { world: 0, picked: None, center: Vec2::ZERO, zoom: 1.0, fitted: None, moved: false, canvas: Rect::NOTHING, dragging: None, step: "" }
+        Self {
+            world: 0,
+            picked: None,
+            center: Vec2::ZERO,
+            zoom: 1.0,
+            fitted: None,
+            moved: false,
+            canvas: Rect::NOTHING,
+            dragging: None,
+            step: "",
+            tilt: 55.0,
+            show_model: true,
+            asked: Default::default(),
+            scenery: Default::default(),
+            drawn: None,
+        }
     }
 }
 
@@ -101,7 +138,32 @@ impl WorldMapView {
     /// Where a map point is on the screen (tests).
     #[cfg(test)]
     pub fn screen_of(&self, x: i32, z: i32) -> Pos2 {
-        self.canvas.center() + (vec2(x as f32, z as f32) - self.center) * self.zoom
+        self.canvas.center() + (Tilt::degrees(self.tilt).plane([x as f32, 0.0, z as f32]) - self.center) * self.zoom
+    }
+
+    /// The files of the shown world that have not been asked for yet: its model, and the animations its paths are
+    /// walked by. The game names them by the world's number.
+    pub fn files_wanted(&mut self) -> Vec<String> {
+        if !self.asked.insert(self.world) {
+            return Vec::new();
+        }
+        let number = self.world + 1;
+        vec![format!("map/w{number}.nsbmd"), format!("map/w{number}_move.nsbca")]
+    }
+
+    /// Takes a file [`Self::files_wanted`] named. A file that cannot be read leaves the map as a diagram.
+    pub fn take_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let digits: String = name.chars().skip(1).take_while(char::is_ascii_digit).collect();
+        let Some(world) = digits.parse::<usize>().ok().and_then(|number| number.checked_sub(1)) else { return Ok(()) };
+        let scenery = self.scenery.entry(world).or_default();
+        if name.ends_with(".nsbmd") {
+            scenery.mesh = Some(bigstar_formats::parse_nsbmd_mesh(bytes).map_err(|error| error.message)?);
+            self.drawn = None;
+        } else {
+            scenery.curves = bigstar_formats::parse_nsbca_paths(bytes).map_err(|error| error.message)?;
+        }
+        Ok(())
     }
 
     pub fn show_world(&mut self, world: usize) {
@@ -229,26 +291,33 @@ fn index_of(picked: Picked) -> usize {
     }
 }
 
-/// Where a node, sign or building is on the map, in map units: x across and z down the screen.
-fn place(world: &WorldMap, picked: Picked) -> Option<Vec2> {
+/// Where a node, sign or building is in the world, in its units.
+fn position(world: &WorldMap, picked: Picked) -> Option<[f32; 3]> {
     match picked {
-        Picked::Node(index) => world.nodes.get(index).map(|node| vec2(node.position[0] as f32, node.position[2] as f32)),
+        Picked::Node(index) => world.nodes.get(index).map(|node| node.position.map(|part| part as f32)),
         Picked::Path(_) => None,
-        _ => markers(world, picked)?.get(index_of(picked)).map(|marker| vec2(fixed(marker.position[0]), fixed(marker.position[2]))),
+        _ => markers(world, picked)?.get(index_of(picked)).map(|marker| marker.position.map(fixed)),
     }
 }
 
-/// Each path once, with the nodes at its ends: the first exit that takes it.
-fn segments(world: &WorldMap) -> Vec<(usize, Vec2, Vec2)> {
-    let mut found: Vec<(usize, Vec2, Vec2)> = Vec::new();
+/// Where a node, sign or building is on the picture's plane: x across, and z (and, tipped, height) down the screen.
+fn place(world: &WorldMap, picked: Picked, tilt: Tilt) -> Option<Vec2> {
+    position(world, picked).map(|at| tilt.plane(at))
+}
+
+/// Each path once, as the line it is drawn by: the curve the game walks it by when that is known, else straight
+/// between the nodes of the first exit that takes it.
+fn routes(world: &WorldMap, tilt: Tilt, curves: &[Vec<[f32; 3]>]) -> Vec<(usize, Vec<Vec2>)> {
+    let mut found: Vec<(usize, Vec<Vec2>)> = Vec::new();
     for (index, node) in world.nodes.iter().enumerate() {
         for exit in &node.exits {
             let path = usize::from(exit.path);
-            let ends = place(world, Picked::Node(index)).zip(place(world, Picked::Node(exit.destination.into())));
+            let ends = place(world, Picked::Node(index), tilt).zip(place(world, Picked::Node(exit.destination.into()), tilt));
             if let Some((from, to)) = ends
                 && !found.iter().any(|(known, ..)| *known == path)
             {
-                found.push((path, from, to));
+                let curve = world.paths.get(path).and_then(|record| curves.get(usize::from(record.animation))).filter(|curve| curve.len() > 1);
+                found.push((path, curve.map_or_else(|| vec![from, to], |curve| curve.iter().map(|&point| tilt.plane(point)).collect())));
             }
         }
     }
@@ -269,10 +338,12 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     view.canvas = rect;
     painter.rect_filled(rect, 0.0, t.well);
     let Some(world) = doc.maps.worlds.get_mut(view.world) else { return };
+    let tilt = Tilt::degrees(view.tilt);
+    let scenery = view.scenery.remove(&view.world).unwrap_or_default();
 
     let stale = view.fitted.is_none_or(|(world, size)| world != view.world || (size != rect.size() && !view.moved));
     if stale && rect.width() > 1.0 {
-        let points: Vec<Vec2> = (0..world.nodes.len()).filter_map(|index| place(world, Picked::Node(index))).collect();
+        let points: Vec<Vec2> = (0..world.nodes.len()).filter_map(|index| place(world, Picked::Node(index), tilt)).collect();
         let bounds = Rect::from_points(&points.iter().map(|point| point.to_pos2()).collect::<Vec<_>>()).expand(48.0);
         view.zoom = crate::level_view::fit_zoom(rect.size(), bounds).clamp(0.2, 6.0);
         view.center = bounds.center().to_vec2();
@@ -285,15 +356,17 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
 
     // What is under the pointer: a node first, then what stands beside the nodes, then a path.
     let hit = |world: &WorldMap, pointer: Pos2| -> Option<Picked> {
-        let near = |picked: Picked, reach: f32| place(world, picked).is_some_and(|at| (to_screen(at) - pointer).length() <= reach);
+        let near = |picked: Picked, reach: f32| place(world, picked, tilt).is_some_and(|at| (to_screen(at) - pointer).length() <= reach);
         let things = (0..world.nodes.len())
             .map(Picked::Node)
             .chain((0..world.signs.len()).map(Picked::Sign))
             .chain((0..world.buildings.len()).map(Picked::Building))
             .chain((0..world.toad_houses.len()).map(Picked::ToadHouse));
         things.into_iter().find(|picked| near(*picked, 11.0)).or_else(|| {
-            let close = |(_, a, b): &(usize, Vec2, Vec2)| distance_to_segment(pointer, to_screen(*a), to_screen(*b)) <= 5.0;
-            segments(world).into_iter().find(close).map(|(path, ..)| Picked::Path(path))
+            let close = |(_, line): &(usize, Vec<Vec2>)| {
+                line.windows(2).any(|ends| matches!(ends, [a, b] if distance_to_segment(pointer, to_screen(*a), to_screen(*b)) <= 5.0))
+            };
+            routes(world, tilt, &scenery.curves).into_iter().find(close).map(|(path, _)| Picked::Path(path))
         })
     };
 
@@ -303,7 +376,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         && let Some(pointer) = ui.input(|input| input.pointer.press_origin())
     {
         let grabbed = hit(world, pointer).filter(|picked| !matches!(picked, Picked::Path(_)));
-        view.dragging = grabbed.and_then(|picked| Some((picked, place(world, picked)? - to_world(pointer))));
+        view.dragging = grabbed.and_then(|picked| Some((picked, place(world, picked, tilt)? - to_world(pointer))));
         if let Some((picked, _)) = view.dragging {
             view.picked = Some(picked);
         }
@@ -313,7 +386,9 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
             (Some((picked, grab)), Some(pointer)) if response.dragged_by(egui::PointerButton::Primary) => {
                 // Nodes sit on a grid of four units, as most of the game's own do; Shift places them freely.
                 let free = ui.input(|input| input.modifiers.shift);
-                let at = to_world(pointer) + grab;
+                // It moves over the ground, at the height it has.
+                let height = position(world, picked).map_or(0.0, |[_, y, _]| y);
+                let at = tilt.ground(to_world(pointer) + grab, height);
                 view.step = key!("world_map.step.move");
                 if let Picked::Node(index) = picked {
                     let snap = |value: f32| if free { value.round() as i32 } else { (value / 4.0).round() as i32 * 4 };
@@ -353,23 +428,51 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         }
     }
 
-    // A grid of the 64 units the game's own nodes are spaced by.
     let painter = painter.with_clip_rect(rect);
-    let (first, last) = (to_world(rect.min), to_world(rect.max));
-    if zoom * 64.0 >= 12.0 {
+    // The world's own model, drawn again only when the view of it changes.
+    let model = scenery.mesh.as_ref().filter(|_| view.show_model && rect.width() >= 1.0 && rect.height() >= 1.0);
+    if let Some(mesh) = model {
+        // The view as it is after this frame's panning and zooming.
+        let density = ui.ctx().pixels_per_point().min(2.0);
+        let size = [(rect.width() * density).round() as usize, (rect.height() * density).round() as usize];
+        let origin = view.center - rect.size() / 2.0 / view.zoom;
+        let wanted: Drawn = (view.world, view.tilt, origin, view.zoom * density, size);
+        if view.drawn.as_ref().is_none_or(|(drawn, _)| *drawn != wanted) {
+            let image = world_map_model::render(mesh, tilt, origin, view.zoom * density, size);
+            view.drawn = Some((wanted, ui.ctx().load_texture("world-map-model", image, egui::TextureOptions::LINEAR)));
+        }
+        if let Some((_, texture)) = &view.drawn {
+            let shown = Rect::from_center_size(rect.center() + (view.center - center) * zoom, rect.size() * zoom / view.zoom);
+            painter.image(texture.id(), shown, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), egui::Color32::WHITE);
+        }
+    }
+    // Without it, a grid of the 64 units the game's own nodes are spaced by, on the ground.
+    let (first, last) = (tilt.ground(to_world(rect.min), 0.0), tilt.ground(to_world(rect.max), 0.0));
+    if model.is_none() && zoom * 64.0 >= 12.0 {
         let line = Stroke::new(1.0, t.border.gamma_multiply(0.5));
         for step in (first.x / 64.0).floor() as i32..=(last.x / 64.0).ceil() as i32 {
-            let x = to_screen(vec2(step as f32 * 64.0, 0.0)).x;
+            let x = to_screen(tilt.plane([step as f32 * 64.0, 0.0, 0.0])).x;
             painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], line);
         }
         for step in (first.y / 64.0).floor() as i32..=(last.y / 64.0).ceil() as i32 {
-            let y = to_screen(vec2(0.0, step as f32 * 64.0)).y;
+            let y = to_screen(tilt.plane([0.0, 0.0, step as f32 * 64.0])).y;
             painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], line);
         }
     }
 
     let small = egui::FontId::proportional(10.0);
-    for (path, from, to) in segments(world) {
+    // Over the model, lines and words are told apart from the ground by a dark edge.
+    let over_model = model.is_some();
+    let shade = egui::Color32::from_black_alpha(170);
+    let words = |at: Pos2, text: String, font: egui::FontId, color: egui::Color32| {
+        if over_model {
+            for nudge in [vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, -1.0)] {
+                painter.text(at + nudge, Align2::CENTER_CENTER, &text, font.clone(), shade);
+            }
+        }
+        painter.text(at, Align2::CENTER_CENTER, text, font, color);
+    };
+    for (path, line) in routes(world, tilt, &scenery.curves) {
         let bits = world.paths.get(path).map_or(0, |record| record.bits);
         let color = match bits {
             bits if bits & 0x02 != 0 => t.warning,
@@ -378,15 +481,20 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
             _ => t.muted,
         };
         let lit = view.picked == Some(Picked::Path(path));
-        let (a, b) = (to_screen(from), to_screen(to));
+        let line: Vec<Pos2> = line.into_iter().map(to_screen).collect();
+        let color = if over_model && !lit { egui::Color32::WHITE.lerp_to_gamma(color, 0.35) } else { color };
         let stroke = Stroke::new(if lit { 5.0 } else { 3.0 }, if lit { t.primary } else { color });
-        if bits & 0x01 != 0 {
-            painter.extend(egui::Shape::dashed_line(&[a, b], stroke, 6.0, 4.0));
-        } else {
-            painter.line_segment([a, b], stroke);
+        if over_model {
+            painter.line(line.clone(), Stroke::new(stroke.width + 2.0, shade));
         }
-        let middle = a + (b - a) / 2.0;
-        painter.text(middle + vec2(0.0, -7.0), Align2::CENTER_CENTER, path.to_string(), small.clone(), t.muted);
+        if bits & 0x01 != 0 {
+            painter.extend(egui::Shape::dashed_line(&line, stroke, 6.0, 4.0));
+        } else {
+            painter.line(line.clone(), stroke);
+        }
+        let Some(&middle) = line.get(line.len() / 2) else { continue };
+        let middle = if let [a, b] = line.as_slice() { *a + (*b - *a) / 2.0 } else { middle };
+        words(middle + vec2(0.0, -8.0), path.to_string(), small.clone(), if over_model { egui::Color32::WHITE } else { t.muted });
     }
 
     let outline = |picked: Picked| if view.picked == Some(picked) { Stroke::new(2.5, t.primary) } else { Stroke::new(1.0, t.border_strong) };
@@ -396,13 +504,13 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         (&world.toad_houses, t.success, Picked::ToadHouse),
     ] {
         for index in 0..list.len() {
-            let Some(at) = place(world, picked(index)) else { continue };
+            let Some(at) = place(world, picked(index), tilt) else { continue };
             let square = Rect::from_center_size(to_screen(at), Vec2::splat(11.0));
             painter.rect(square, 2.0, color.gamma_multiply(0.35), outline(picked(index)), egui::StrokeKind::Outside);
         }
     }
     for (index, node) in world.nodes.iter().enumerate() {
-        let Some(at) = place(world, Picked::Node(index)) else { continue };
+        let Some(at) = place(world, Picked::Node(index), tilt) else { continue };
         let at = to_screen(at);
         let (radius, fill) = match node.kind {
             0 => (9.0, t.surface_raised),
@@ -416,8 +524,9 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         if let Some(mark) = level_mark(node.kind) {
             painter.text(at, Align2::CENTER_CENTER, mark, egui::FontId::proportional(12.0), t.inverted);
         }
-        painter.text(at + vec2(0.0, radius + 8.0), Align2::CENTER_CENTER, index.to_string(), small.clone(), t.foreground);
+        words(at + vec2(0.0, radius + 8.0), index.to_string(), small.clone(), if over_model { egui::Color32::WHITE } else { t.foreground });
     }
+    view.scenery.insert(view.world, scenery);
 }
 
 /// A field of the panel: its name, then the control.
@@ -642,6 +751,13 @@ pub fn show(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView, levels:
                     None => {}
                 }
                 if Button::new(tr!("world_map.fit")).show(ui).clicked() {
+                    view.fitted = None;
+                }
+                controls::toggle(ui, &mut view.show_model, tr!("world_map.model")).on_hover_text(tr!("world_map.model_tip"));
+                ui.label(tr!("world_map.tilt"));
+                let tilt = ui.add(controls::number(&mut view.tilt).range(20.0..=90.0).speed(0.5).max_decimals(0).suffix("°"));
+                // A view the person has not moved stays fitted as it tips.
+                if tilt.on_hover_text(tr!("world_map.tilt_tip")).changed() && !view.moved {
                     view.fitted = None;
                 }
                 controls::hint(ui, tr!("world_map.help"));
