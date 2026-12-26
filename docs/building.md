@@ -23,6 +23,18 @@ described in [packaging](../packaging/README.md).
 
 See [Architecture](architecture.md) for the crates and their boundaries.
 
+## The simulator
+
+**Simulate** needs `bigstar-sim`, a C++ program built on its own with CMake and a C++17 compiler. The first run of the
+first command downloads melonDS's source. The app finds the result there, beside itself, or where `BIGSTAR_SIM` says.
+
+```sh
+cmake -S simulator -B target/simulator
+cmake --build target/simulator --parallel
+```
+
+[simulation.md](simulation.md) says how it works.
+
 ## Serving to a browser
 
 ```sh

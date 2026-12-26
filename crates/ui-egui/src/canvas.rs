@@ -23,6 +23,7 @@ use crate::controls::{self, Button, Choice as _};
 use crate::i18n::tr;
 use crate::level_view::{Backgrounds, DsScreens, Gesture, Handle, Item, Kind, LevelView, TILE, fit_zoom, handle_centres, node_rect};
 use crate::properties::Tab;
+use crate::simulation::Live;
 
 /// The textures the host has sent, uploaded the first time something draws them.
 #[derive(Default)]
@@ -242,6 +243,9 @@ pub fn show(
     painter.rect(rect, 0.0, colors.surface, Stroke::new(1.0, colors.frame), StrokeKind::Inside);
     draw_map(&painter, view, &tilemap, frame, &mut art, &colors, true);
     overlays(&painter, view, frame, &colors);
+    if let Some(live) = &view.live {
+        simulated(&painter, live, frame, &colors);
+    }
     if view.options.show_minimap {
         minimap(&painter, view, &tilemap, frame, &mut art, &colors);
     }
@@ -1042,6 +1046,12 @@ fn draw_map(painter: &Painter, view: &LevelView, tilemap: &LevelTilemap, frame: 
             }
         }
     }
+    // While the level is simulated, a sprite the game has made is where the game has it, and the others are faint.
+    let simulated = view.live.as_ref().filter(|_| live);
+    let alive: HashMap<(u16, u16, u16), Vec2> =
+        simulated.iter().flat_map(|live| &live.actors).filter_map(|actor| Some((actor.sprite?, Vec2::from(actor.moved)))).collect();
+    let mut faint = painter.clone();
+    faint.multiply_opacity(0.4);
     let others = (0..course.sprites.len()).filter(|index| !liquid_actors.contains(index));
     // `None` is the moment the liquids are painted.
     for index in others.map(Some).chain([None]).chain(liquid_actors.iter().copied().map(Some)) {
@@ -1053,7 +1063,21 @@ fn draw_map(painter: &Painter, view: &LevelView, tilemap: &LevelTilemap, frame: 
         };
         let Some(sprite) = course.sprites.get(index) else { continue };
         let moving = selected(Kind::Sprite, index, None);
-        let (offset, grab, render) = sprite_place(index);
+        let (mut offset, grab, mut render) = sprite_place(index);
+        let mut painter = painter;
+        if simulated.is_some() && offset == Vec2::ZERO {
+            match alive.get(&(sprite.id, sprite.x, sprite.y)) {
+                Some(&travelled) => {
+                    // Where it starts from is still what a click takes hold of.
+                    if travelled.length() > 1.0 {
+                        painter.rect_stroke(frame.rect(grab), 0.0, hairline(colors.outline), StrokeKind::Inside);
+                    }
+                    offset += travelled;
+                    render = render.translate(travelled);
+                }
+                None => painter = &faint,
+            }
+        }
         let mut rendered = false;
         if let Some((draw, moved)) = view.actor_draw(index) {
             for command in draw.commands.iter().filter(|command| command.kind != DrawKind::Liquid) {
@@ -1374,6 +1398,29 @@ fn paint_liquid(
 }
 
 /// The fine grid, the DS screens and the marquee: drawn over the level, never part of it.
+/// The game's number for Mario.
+const PLAYER_ACTOR: u16 = 21;
+
+/// What a simulation adds to the level: the game's camera, Mario, and whatever the game made without a level sprite.
+fn simulated(painter: &Painter, live: &Live, frame: Frame, colors: &Colors) {
+    let [left, top, width, height] = live.camera;
+    let camera = frame.rect(Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height)));
+    painter.rect_stroke(camera, 0.0, Stroke::new(2.0, colors.highlight), StrokeKind::Outside);
+    // An actor at the very origin is one of the game's managers, which are nowhere.
+    for actor in live.actors.iter().filter(|actor| actor.sprite.is_none() && actor.position != [0.0, 0.0]) {
+        let player = actor.id == PLAYER_ACTOR;
+        // A position is between the feet.
+        let feet = Pos2::from(actor.position);
+        let body = frame.rect(Rect::from_min_max(feet - Vec2::new(6.0, if player { 20.0 } else { 12.0 }), feet + Vec2::new(6.0, 0.0)));
+        let fill = if player { rgba(220, 45, 55, 210) } else { rgba(110, 110, 110, 190) };
+        painter.rect(body, CornerRadius::same(3), fill, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
+        if let Some(font) = scaled_font(frame.zoom, 10.0) {
+            let name = if player { "Mario".to_owned() } else { tr!("canvas.actor_number", id = actor.id) };
+            painter.text(body.center_top() - Vec2::new(0.0, 2.0), Align2::CENTER_BOTTOM, name, font, colors.label_text);
+        }
+    }
+}
+
 fn overlays(painter: &Painter, view: &LevelView, frame: Frame, colors: &Colors) {
     let visible = frame.world_rect(painter.clip_rect());
     // Below a few points apart the lines are a wash, and there would be thousands of them.

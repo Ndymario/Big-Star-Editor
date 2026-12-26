@@ -35,7 +35,7 @@ impl RomIndex {
         Self { sorted }
     }
 
-    fn contains(&self, path: &str) -> bool {
+    pub fn contains(&self, path: &str) -> bool {
         self.sorted.binary_search_by(|probe| probe.as_str().cmp(path)).is_ok()
     }
 }

@@ -24,6 +24,12 @@ NCPatcher is an external C++ tool. M0 does not vendor it. The integration is a n
 
 These repositories are references for symbols and workflows. They can involve SDK/toolchain assumptions and generated project files. Do not copy Nintendo SDK headers, Nitro SDK contents, or copyrighted game data. If future work copies template text or code, verify the license first and document attribution.
 
+## melonDS
+
+`bigstar-sim` (`simulator/`) links the core of melonDS, GPL-3.0-or-later, from <https://github.com/melonDS-emu/melonDS> at commit `8fa251f40ef40db3987bc4c5786e78ad9e5db294`. Its source is not vendored: CMake downloads that commit and checks its hash. It is there because playing a level takes an emulator; it is updated by hand, by changing the commit and hash and simulating a few levels again. The game addresses in `simulator/main.cpp` were found with the help of the nsmbds decompilation, which names no license, so nothing of its code is copied here.
+
+The core has a replacement DS BIOS built in, copyright 2013 Gilead Kutnick, under the two-clause BSD license; a package that carries `bigstar-sim` must carry its notice (`freebios/drastic_bios_readme.txt` in melonDS's source) too.
+
 ## Nintendo ROM data and SDK content
 
 No Nintendo ROM, SDK, Nitro SDK, extracted assets, or game data may be committed. Tests must use synthetic fixtures only.

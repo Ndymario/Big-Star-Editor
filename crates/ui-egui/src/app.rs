@@ -810,6 +810,11 @@ impl BigStarApp {
         {
             ctx.request_repaint();
         }
+        if let Some(session) = &mut self.session
+            && session.follow_simulation(ctx.input(|input| input.time))
+        {
+            ctx.request_repaint();
+        }
         if self.awaiting_theme
             && let Some(picked) = self.services.take_picked_file()
         {
@@ -922,6 +927,7 @@ impl BigStarApp {
             self.workspace.show_detached(&ctx, session, &mut self.textures, keyboard);
             self.tools.show(&ctx, session, &mut self.workspace);
             self.builds.windows(&ctx, session);
+            crate::simulation::window(&ctx, session);
         }
         self.preferences_window(&ctx);
         self.about_window(&ctx);
@@ -1039,6 +1045,8 @@ impl BigStarApp {
         let system = self.system;
         let preferences = &mut self.preferences;
         let about = &mut self.about;
+        // Only a host on this machine, the app's own, plays levels.
+        let can_simulate = self.local_rom || self.session.as_ref().is_some_and(|session| session.local_files);
         egui::Panel::top("top").show(ui, |ui| {
             let Some(session) = &mut self.session else { return };
             let actions = &mut self.actions;
@@ -1237,6 +1245,18 @@ impl BigStarApp {
                             .on_hover_text(tr!("app.run_patcher_hint"))
                             .clicked();
                         crate::builds::Builds::variant_selector(ui, session);
+                    }
+                    if can_simulate {
+                        let running = session.simulation.as_ref().map(|simulation| simulation.level);
+                        let simulate = Button::new(tr!("app.simulate"))
+                            .with_icon(icons::PLAY)
+                            .enabled(session.active.is_some())
+                            .selected(running.is_some() && running == session.active)
+                            .show(ui)
+                            .on_hover_text(tr!("app.simulate_hint"));
+                        if simulate.clicked() {
+                            if running == session.active { session.stop_simulation() } else { session.simulate() }
+                        }
                     }
                     ui.separator();
                     let Some(snapshot) = session.level().map(|view| &view.snapshot) else {

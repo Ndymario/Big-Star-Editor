@@ -3166,3 +3166,37 @@ fn ique_roms_are_roms_and_keep_their_extension() {
     assert_eq!(rom_extension("game.NDS"), "nds");
     assert_eq!(rom_extension("rom"), "nds");
 }
+
+/// Simulate is offered only where the host is this app's own, puts what is alive on the level it plays, starts again
+/// after an edit, and ends with the document.
+#[test]
+fn a_simulated_level_shows_what_is_alive_until_it_is_closed() {
+    let mut harness = canvas_on(DemoConnection::new(), Vec2::new(1500.0, 800.0));
+    assert!(harness.query_by_label("Simulate").is_none(), "a host elsewhere plays nothing");
+    harness.state_mut().session_mut().unwrap().local_files = true;
+    harness.run();
+    harness.get_by_label("Simulate").click();
+    // It repaints for as long as it plays, so the frames are counted out.
+    harness.run_steps(6);
+    harness.get_by_label("Game screen");
+    let live = view(&harness).live.clone().expect("the open level is the one played");
+    let first = view(&harness).snapshot.course.sprites[0].clone();
+    assert_eq!(live.actors[0].sprite, Some((first.id, first.x, first.y)));
+
+    let session = harness.state_mut().session_mut().unwrap();
+    let started = session.simulation.as_ref().unwrap().started.clone();
+    let edit = {
+        let view = session.level_mut().unwrap();
+        view.selection.push(Item::new(Kind::Sprite, 0));
+        view.move_edit(Vec2::new(16.0, 0.0)).unwrap()
+    };
+    session.edit(edit);
+    harness.run_steps(60);
+    let session = harness.state_mut().session_mut().unwrap();
+    assert_ne!(session.simulation.as_ref().unwrap().started, started, "started again with the edit");
+
+    let level = session.active.unwrap();
+    session.close_level(level);
+    assert!(session.simulation.is_none());
+    harness.run();
+}

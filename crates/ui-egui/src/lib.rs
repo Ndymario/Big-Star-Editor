@@ -34,6 +34,7 @@ mod properties_ui;
 mod resource_editor;
 mod services;
 mod session;
+mod simulation;
 mod theme;
 mod theme_editor;
 mod tile_picker;
