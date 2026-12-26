@@ -1108,6 +1108,23 @@ fn a_real_world_map_model_and_its_paths_are_read() {
     let (low, high) = xs.fold((f32::MAX, f32::MIN), |(low, high), x| (low.min(x), high.max(x)));
     assert!(low < -288.0 && high > 288.0 && high - low < 4000.0, "{low} {high}");
     assert!(crate::parse_nsbmd_mesh(b"BMD0 but nothing else").is_err());
+
+    // Every world's walks, written back untouched, are the file the game shipped; one moved reads back moved.
+    let mut starts: Vec<usize> = rom.windows(4).enumerate().filter(|(_, window)| *window == b"BCA0").map(|(at, _)| at).collect();
+    starts.retain(|&start| rom[start + 16..].windows(6).take(0x400).any(|window| window == b"move00"));
+    assert_eq!(starts.len(), 8);
+    for start in starts {
+        let size = u32::from_le_bytes(rom[start + 8..start + 12].try_into().unwrap()) as usize;
+        let file = &rom[start..start + size];
+        let mut moves = crate::parse_nsbca_paths(file).unwrap();
+        assert!(crate::write_nsbca_paths(file, &moves).unwrap() == file, "the move file at {start:#x}");
+        for point in &mut moves[3] {
+            point[2] -= 10.25;
+        }
+        moves[3].push([0.0, 6.0, 0.0]);
+        let written = crate::write_nsbca_paths(file, &moves).unwrap();
+        assert_eq!(crate::parse_nsbca_paths(&written).unwrap(), moves);
+    }
 }
 
 #[test]

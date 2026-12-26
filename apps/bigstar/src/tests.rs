@@ -117,7 +117,9 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
     };
 
     let shots = std::env::var_os("BIGSTAR_SHOT_DIR").map(std::path::PathBuf::from);
-    let app = BigStarApp::with_connection(Box::new(MemoryServices::default()), Box::new(local()));
+    let services = MemoryServices::default();
+    let shelf = services.shelf.clone();
+    let app = BigStarApp::with_connection(Box::new(services), Box::new(local()));
     let builder = Harness::builder().with_size(egui::Vec2::new(1900.0, 900.0)).with_pixels_per_point(1.5).with_max_steps(16);
     let builder = if shots.is_some() { builder.wgpu() } else { builder };
     let mut harness = builder.build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
@@ -147,6 +149,7 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
         harness.run_ok();
         harness.render().unwrap().save(dir.join("world-map.png")).unwrap();
     }
+    let mut before = None;
     // Every world's own model and path curves are read from the ROM without complaint.
     for world in 2..=8 {
         harness.get_all_by_label(&format!("World {world}")).last().unwrap().click();
@@ -160,6 +163,92 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
         if let Some(dir) = &shots {
             harness.render().unwrap().save(dir.join(format!("world-map-{world}.png"))).unwrap();
         }
+        // The world goes to Blender as a model file, the nodes and paths, and the two scripts.
+        harness.get_by_label("Blender").click();
+        harness.step();
+        harness.get_by_label("Open in Blender").click();
+        harness.step();
+        assert_eq!(harness.state().session().unwrap().notice.as_ref().map(|notice| notice.text.clone()), None, "world {world}");
+        let sent = std::mem::take(&mut shelf.lock().unwrap().saved);
+        let names: Vec<&str> = sent.iter().map(|(name, _)| name.rsplit('/').next().unwrap()).collect();
+        assert_eq!(names, ["world.glb", "scene.json", "build.py", "read.py"], "world {world}");
+        assert!(sent[0].1.starts_with(b"glTF") && sent[0].1.len() > 10_000, "world {world}");
+        let scene: serde_json::Value = serde_json::from_slice(&sent[1].1).unwrap();
+        assert_eq!(scene["world"], world);
+        assert!(scene["nodes"].as_array().unwrap().len() > 5 && scene["moves"].as_array().unwrap().len() > 5, "world {world}");
+        if let Some(dir) = &shots {
+            for (name, bytes) in &sent {
+                let file = dir.join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, bytes).unwrap();
+            }
+        }
+        if world != 2 {
+            continue;
+        }
+        // World 2's node 3 and its walk 2 are moved in Blender itself when `BIGSTAR_BLENDER` names its program, and
+        // otherwise as its file would say they were; read back, they are saved with the maps.
+        let moved = if let Some(blender) = std::env::var_os("BIGSTAR_BLENDER") {
+            let folder = root.path().join("blender");
+            std::fs::create_dir_all(&folder).unwrap();
+            for (name, bytes) in &sent {
+                std::fs::write(folder.join(name.rsplit('/').next().unwrap()), bytes).unwrap();
+            }
+            let script = "import bpy\n\
+                bpy.data.objects['node_03'].location.x += 16\n\
+                for point in bpy.data.objects['move_02'].data.splines[0].points:\n    point.co.y += 8\n\
+                bpy.ops.wm.save_mainfile()\n";
+            std::fs::write(folder.join("move.py"), script).unwrap();
+            let run = |args: &[&std::ffi::OsStr]| {
+                let ran = std::process::Command::new(&blender)
+                    .args(["--background", "--factory-startup", "--disable-autoexec"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+            };
+            let file = |name: &str| folder.join(name).into_os_string();
+            run(&["--python".as_ref(), &file("build.py")]);
+            run(&[&file("world.blend"), "--python".as_ref(), &file("move.py")]);
+            run(&[&file("world.blend"), "--python".as_ref(), &file("read.py"), "--".as_ref(), &file("read.json")]);
+            std::fs::read(folder.join("read.json")).unwrap()
+        } else {
+            let name = |list: &str, prefix: &str| {
+                let named: serde_json::Map<String, serde_json::Value> = scene[list]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| (format!("{prefix}_{index:02}"), value.clone()))
+                    .collect();
+                serde_json::Value::Object(named)
+            };
+            let (mut nodes, mut moves) = (name("nodes", "node"), name("moves", "move"));
+            nodes["node_03"][0] = (nodes["node_03"][0].as_f64().unwrap() + 16.0).into();
+            for point in moves["move_02"].as_array_mut().unwrap() {
+                point[2] = (point[2].as_f64().unwrap() - 8.0).into();
+            }
+            serde_json::json!({ "format": "bigstar-world-map", "version": 1, "world": 2, "nodes": nodes, "moves": moves }).to_string().into_bytes()
+        };
+        shelf.lock().unwrap().to_open.push_back(("read.json".to_owned(), moved));
+        harness.get_by_label("Blender").click();
+        harness.step();
+        harness.get_by_label("Read back from Blender").click();
+        harness.step();
+        // The node left the ends of its paths behind, and the walk its nodes: the editor says so.
+        let notice = harness.state().session().unwrap().notice.as_ref().map(|notice| notice.text.clone()).unwrap();
+        assert!(notice.starts_with("Read World 2 from Blender: 1 paths and 1 nodes moved. These paths no longer"), "{notice}");
+        harness.state_mut().session_mut().unwrap().notice = None;
+        harness.get_all_by_label("Save").last().unwrap().click();
+        for _ in 0..80 {
+            harness.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(harness.state().session().unwrap().notice.as_ref().map(|notice| notice.text.clone()), None);
+        if let Some(dir) = &shots {
+            harness.render().unwrap().save(dir.join("world-map-2-from-blender.png")).unwrap();
+        }
+        before = Some((scene["nodes"][3].clone(), scene["moves"][2].clone()));
     }
     drop(harness);
 
@@ -172,4 +261,23 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
     let node = &session.world_maps.as_ref().unwrap().worlds[0].nodes[1];
     assert_eq!((node.level, node.kind, node.position), (0, 1, [-0x120, 0, 0]));
     assert_ne!(node.bits & 0x80, 0, "the flag set in the panel is in the saved ROM");
+
+    // What came back from Blender is in the saved ROM: the node 16 to the right, the walk 8 further from the viewer.
+    let (node, walk) = before.unwrap();
+    let at = |value: &serde_json::Value, axis: usize| value[axis].as_f64().unwrap() as f32;
+    let second = &session.world_maps.as_ref().unwrap().worlds[1];
+    assert_eq!(second.nodes[3].position, [at(&node, 0) as i32 + 16, at(&node, 1) as i32, at(&node, 2) as i32]);
+    session.read_file("map/w2_move.nsbca", bigstar_ui_egui::FileRead::WorldMap);
+    let mut reads = Vec::new();
+    let start = Instant::now();
+    while reads.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5), "timed out reading the move file: {:?}", session.notice);
+        session.poll();
+        reads = session.take_file_reads(bigstar_ui_egui::FileRead::WorldMap);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let walks = bigstar_formats::parse_nsbca_paths(&reads[0].1).unwrap();
+    let moved: Vec<[f32; 3]> = walk.as_array().unwrap().iter().map(|point| [at(point, 0), at(point, 1), at(point, 2) - 8.0]).collect();
+    assert_eq!(walks[2], moved);
+    assert_eq!(walks.len(), 24);
 }

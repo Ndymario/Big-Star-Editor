@@ -5,7 +5,7 @@
 //! field of a record that is already there. The map is a diagram: nodes are where the game puts them, but a path is
 //! drawn straight between its ends, since the curve walked along it is an animation in the world's model files.
 
-use bigstar_formats::{ModelMesh, WORLD_MAP_NO_LEVEL, WorldMap, WorldMapMarker, WorldMaps};
+use bigstar_formats::{ModelMesh, WORLD_MAP_NO_LEVEL, WorldMap, WorldMapMarker, WorldMapNode, WorldMaps};
 use bigstar_protocol::LevelGroup;
 use egui::{Align2, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
@@ -15,6 +15,7 @@ use crate::i18n::{self, key, tr, tr_n};
 use crate::icons;
 use crate::pixel_editor::{HistoryButton, history_buttons};
 use crate::theme::Tokens;
+use crate::world_map_blender;
 use crate::world_map_model::{self, Tilt};
 
 /// Something on the map, by its place in its list.
@@ -33,16 +34,18 @@ pub struct WorldMapDoc {
     saved: WorldMaps,
     /// What Save sent, until the host says it is written.
     sent: Option<WorldMaps>,
+    /// `move` files changed in Blender, by path, that Save writes with the maps. Undo does not reach them.
+    files: std::collections::BTreeMap<String, Vec<u8>>,
     history: History<WorldMaps>,
 }
 
 impl WorldMapDoc {
     pub fn new(maps: WorldMaps) -> Self {
-        Self { saved: maps.clone(), sent: None, maps, history: History::default() }
+        Self { saved: maps.clone(), sent: None, files: Default::default(), maps, history: History::default() }
     }
 
     pub fn dirty(&self) -> bool {
-        self.maps != self.saved
+        self.maps != self.saved || !self.files.is_empty()
     }
 
     /// The host wrote what Save sent.
@@ -101,6 +104,8 @@ pub struct WorldMapView {
     curves: std::collections::HashMap<String, Vec<Vec<[f32; 3]>>>,
     /// The files of a model that is drawn posed, until both are here.
     posing: std::collections::HashMap<String, Vec<u8>>,
+    /// Each `move` file as it is in the ROM, or as Blender's changes left it: what moved paths are written into.
+    move_files: std::collections::HashMap<String, Vec<u8>>,
     /// The models as last drawn, and what they were drawn for.
     drawn: Option<(Drawn, egui::TextureHandle)>,
 }
@@ -251,6 +256,7 @@ impl Default for WorldMapView {
             models: Default::default(),
             curves: Default::default(),
             posing: Default::default(),
+            move_files: Default::default(),
             drawn: None,
         }
     }
@@ -297,6 +303,7 @@ impl WorldMapView {
             self.models.insert(path.to_owned(), bigstar_formats::parse_nsbmd_mesh(bytes).map_err(|error| error.message)?);
         } else {
             self.curves.insert(path.to_owned(), bigstar_formats::parse_nsbca_paths(bytes).map_err(|error| error.message)?);
+            self.move_files.insert(path.to_owned(), bytes.to_vec());
         }
         Ok(())
     }
@@ -921,9 +928,111 @@ fn world_panel(ui: &mut Ui, world: &mut WorldMap, picked: &mut Option<Picked>) {
 }
 
 /// The editor. `levels` are the levels a node can open, from [`level_choices`]. Returns whether Save was pressed.
-pub fn show(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView, levels: &[(u16, String)]) -> bool {
+/// The world shown, for Blender: the models the game draws, where they stand, and the nodes and paths to move.
+/// `None` until the world's files are here.
+fn blender_files(doc: &WorldMapDoc, view: &WorldMapView) -> Option<(Vec<u8>, String)> {
+    let world = doc.maps.worlds.get(view.world)?;
+    let files = world_files(world, view.world);
+    let moves = view.curves.get(&files.moves)?;
+    view.models.get(&files.ground)?;
+    let placed = placements(world, view.world, &files);
+    let mut models: Vec<(&str, &ModelMesh)> = Vec::new();
+    let mut stood = Vec::new();
+    for (path, turn, at) in &placed {
+        let Some(mesh) = view.models.get(path) else { continue };
+        let known = models.iter().position(|(name, _)| name == path);
+        let model = known.unwrap_or_else(|| {
+            models.push((path, mesh));
+            models.len() - 1
+        });
+        stood.push((model, *turn, *at));
+    }
+    let nodes: Vec<[i32; 3]> = world.nodes.iter().map(|node| node.position).collect();
+    Some((world_map_blender::glb(&models, &stood), world_map_blender::scene(view.world, &nodes, moves)))
+}
+
+/// The paths whose walk does not start and end on the two nodes it joins, to within two map units across the ground.
+fn loose_paths(world: &WorldMap, curves: &[Vec<[f32; 3]>]) -> Vec<usize> {
+    let mut loose = Vec::new();
+    for node in &world.nodes {
+        for exit in &node.exits {
+            let path = usize::from(exit.path);
+            let curve = world.paths.get(path).and_then(|record| curves.get(usize::from(record.animation)));
+            let ends = curve.and_then(|curve| curve.first().zip(curve.last()));
+            let (Some((first, last)), Some(other)) = (ends, world.nodes.get(usize::from(exit.destination))) else { continue };
+            let apart = |point: &[f32; 3], node: &WorldMapNode| {
+                let [x, _, z] = node.position;
+                let [px, _, pz] = point;
+                (px - x as f32).hypot(pz - z as f32)
+            };
+            let met = |from: &WorldMapNode, to: &WorldMapNode| apart(first, from) <= 2.0 && apart(last, to) <= 2.0;
+            if !met(node, other) && !met(other, node) && !loose.contains(&path) {
+                loose.push(path);
+            }
+        }
+    }
+    loose.sort_unstable();
+    loose
+}
+
+/// Takes what Blender's file says of the world shown: nodes move as an edit that can be undone, and moved paths are
+/// written into the world's `move` file, which Save sends with the maps. Says what changed, and which paths no longer
+/// end on their nodes, since the game would show the walker jump there.
+fn take_from_blender(doc: &mut WorldMapDoc, view: &mut WorldMapView, text: &str) -> Result<String, String> {
+    let not_ready = || tr!("world_map.blender.not_ready").to_owned();
+    let world = doc.maps.worlds.get_mut(view.world).ok_or_else(not_ready)?;
+    let path = world_files(world, view.world).moves;
+    let (old_moves, file) = view.curves.get(&path).zip(view.move_files.get(&path)).ok_or_else(not_ready)?;
+    let (nodes, moves) = world_map_blender::read_scene(text, view.world, world.nodes.len(), old_moves.len())?;
+    let written = bigstar_formats::write_nsbca_paths(file, &moves).map_err(|error| error.message)?;
+    // As the game will read them: places are kept to 1/4096 of a unit.
+    let moves = bigstar_formats::parse_nsbca_paths(&written).map_err(|error| error.message)?;
+    let loose_before = loose_paths(world, old_moves);
+    let moved_paths = moves.iter().zip(old_moves).filter(|(new, old)| new != old).count();
+    let mut moved_nodes = 0;
+    for (node, position) in world.nodes.iter_mut().zip(nodes) {
+        moved_nodes += usize::from(node.position != position);
+        node.position = position;
+    }
+    let loose: Vec<String> = loose_paths(world, &moves).iter().filter(|path| !loose_before.contains(path)).map(|path| path.to_string()).collect();
+    if moved_paths > 0 {
+        doc.files.insert(path.clone(), written.clone());
+        view.move_files.insert(path.clone(), written);
+        view.curves.insert(path, moves);
+    }
+    let done = tr!("world_map.blender.read_done", world = view.world + 1, paths = moved_paths, nodes = moved_nodes);
+    if loose.is_empty() { Ok(done) } else { Err(format!("{done} {}", tr!("world_map.blender.loose_ends", paths = loose.join(", ")))) }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Blender {
+    Open,
+    Read,
+    StartOver,
+}
+
+/// What a frame of the editor asks of its owner.
+#[derive(Default)]
+pub struct Shown {
+    /// The maps are to be saved, and these files (a path and its bytes) written with them.
+    pub save: bool,
+    pub files: Vec<(String, Vec<u8>)>,
+    /// Something to tell the person: how it went, or what went wrong.
+    pub said: Option<Result<String, String>>,
+}
+
+/// `key` names the open ROM or project where files for it are kept.
+pub fn show(
+    ui: &mut Ui,
+    doc: &mut WorldMapDoc,
+    view: &mut WorldMapView,
+    levels: &[(u16, String)],
+    services: &dyn crate::Services,
+    key: &str,
+) -> Shown {
     let before = doc.maps.clone();
     let mut save = false;
+    let mut blender = None;
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let button = Button::new(tr!("common.save")).with_icon(icons::SAVE).enabled(doc.dirty());
@@ -943,6 +1052,21 @@ pub fn show(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView, levels:
                 // A view the person has not moved stays fitted as it tips.
                 if tilt.on_hover_text(tr!("world_map.tilt_tip")).changed() && !view.moved {
                     view.fitted = None;
+                }
+                // In Blender a path's points are moved with Blender's own tools. Only the desktop app can start it.
+                if services.can_use_blender() {
+                    controls::menu_button(ui, tr!("world_map.blender"), |ui| {
+                        for (action, name, tip) in [
+                            (Blender::Open, tr!("world_map.blender.open"), tr!("world_map.blender.open_tip")),
+                            (Blender::Read, tr!("world_map.blender.read"), tr!("world_map.blender.read_tip")),
+                            (Blender::StartOver, tr!("world_map.blender.start_over"), tr!("world_map.blender.start_over_tip")),
+                        ] {
+                            if Button::menu(name).show(ui).on_hover_text(tip).clicked() {
+                                blender = Some(action);
+                                ui.close();
+                            }
+                        }
+                    });
                 }
                 controls::hint(ui, tr!("world_map.help"));
             });
@@ -981,10 +1105,27 @@ pub fn show(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView, levels:
     if doc.history.is_open() && !ui.input(|input| input.pointer.any_down()) {
         doc.history.commit(&doc.maps);
     }
+    // Each world opened in Blender has a folder of its own, kept for this ROM or project.
+    let folder = format!("{key}-world{}", view.world + 1);
+    let said = blender.map(|action| match action {
+        Blender::Read => services.read_from_blender(&folder).and_then(|text| take_from_blender(doc, view, &text)),
+        Blender::Open | Blender::StartOver => {
+            let (glb, scene) = blender_files(doc, view).ok_or_else(|| tr!("world_map.blender.not_ready").to_owned())?;
+            let files: [(&str, &[u8]); 4] = [
+                ("world.glb", &glb),
+                ("scene.json", scene.as_bytes()),
+                ("build.py", world_map_blender::BUILD_SCRIPT.as_bytes()),
+                ("read.py", world_map_blender::READ_SCRIPT.as_bytes()),
+            ];
+            let file = services.open_in_blender(&folder, &files, action == Blender::StartOver)?;
+            Ok(tr!("world_map.blender.opened", world = view.world + 1, file = file))
+        }
+    });
     if save {
         doc.sent = Some(doc.maps.clone());
     }
-    save
+    let files = if save { std::mem::take(&mut doc.files).into_iter().collect() } else { Vec::new() };
+    Shown { save, files, said }
 }
 
 #[cfg(test)]

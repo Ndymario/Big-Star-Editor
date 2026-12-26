@@ -921,8 +921,20 @@ impl TabViewer for Viewer<'_, '_> {
                 }
                 let root = &self.session.level_list.root;
                 let levels = self.level_choices.get_or_insert_with(|| crate::world_map::level_choices(root));
-                if crate::world_map::show(ui, doc, view, levels) {
+                // Files kept for this ROM or project are under its name, as far as that is plain letters.
+                let name = self.session.project.as_ref().map_or("", |project| project.name.as_str());
+                let key: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                let shown = crate::world_map::show(ui, doc, view, levels, self.services, &key);
+                if shown.save {
                     self.session.write_world_maps(doc.maps.clone());
+                    for (path, bytes) in shown.files {
+                        self.session.write_file(&path, bytes);
+                    }
+                }
+                match shown.said {
+                    Some(Ok(done)) => self.session.log_line(bigstar_protocol::LogLevel::Info, done),
+                    Some(Err(error)) => self.session.report(error),
+                    None => {}
                 }
             }
         }

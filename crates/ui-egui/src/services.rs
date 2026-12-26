@@ -111,6 +111,24 @@ pub trait Services {
     fn open_folder(&self, _path: &str) -> Result<(), String> {
         Err(tr!("services.this_build_cannot_open_folders").to_owned())
     }
+
+    /// Whether this build can start Blender on this machine: the desktop app can.
+    fn can_use_blender(&self) -> bool {
+        false
+    }
+
+    /// Puts `files` (names and bytes) in the folder kept for `key` and opens Blender on the file to edit there: the
+    /// one already made, or, when there is none or `fresh`, one that the folder's `build.py` builds. Returns where
+    /// that file is.
+    fn open_in_blender(&self, _key: &str, _files: &[(&str, &[u8])], _fresh: bool) -> Result<String, String> {
+        Err(tr!("services.this_build_cannot_use_blender").to_owned())
+    }
+
+    /// Has Blender, without a window, run the `read.py` of the folder kept for `key` on the file edited there, and
+    /// returns what it wrote. Scripts inside that file are not run.
+    fn read_from_blender(&self, _key: &str) -> Result<String, String> {
+        Err(tr!("services.this_build_cannot_use_blender").to_owned())
+    }
 }
 
 /// Files a test hands the frontend, and the ones it saved.
@@ -177,6 +195,23 @@ impl Services for MemoryServices {
 
     fn open_file(&self, _title: &str, _extensions: &[&str]) -> Option<Result<(String, Vec<u8>), String>> {
         self.shelf.lock().ok()?.to_open.pop_front().map(Ok)
+    }
+
+    fn can_use_blender(&self) -> bool {
+        true
+    }
+
+    /// The files are put on the shelf as `key/name`; no program is started.
+    fn open_in_blender(&self, key: &str, files: &[(&str, &[u8])], _fresh: bool) -> Result<String, String> {
+        let mut shelf = self.shelf.lock().map_err(|_| "the shelf is poisoned".to_owned())?;
+        shelf.saved.extend(files.iter().map(|(name, bytes)| (format!("{key}/{name}"), bytes.to_vec())));
+        Ok(format!("{key}/world.blend"))
+    }
+
+    /// What Blender would have written: the next file on the shelf.
+    fn read_from_blender(&self, _key: &str) -> Result<String, String> {
+        let next = self.shelf.lock().ok().and_then(|mut shelf| shelf.to_open.pop_front());
+        next.map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned()).ok_or_else(|| "nothing on the shelf".to_owned())
     }
 
     fn pick_rom(&self, _title: &str) -> Option<String> {

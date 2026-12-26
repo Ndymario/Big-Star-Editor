@@ -1144,7 +1144,7 @@ impl Session {
         }
     }
 
-    fn log_line(&mut self, level: LogLevel, text: String) {
+    pub(crate) fn log_line(&mut self, level: LogLevel, text: String) {
         self.log.push(LogLine { level, text });
         if self.log.len() > LOG_LIMIT {
             self.log.remove(0);

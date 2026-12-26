@@ -42,6 +42,7 @@ mod tileset_editor;
 mod tools;
 mod workspace;
 mod world_map;
+mod world_map_blender;
 mod world_map_model;
 mod zoom_canvas;
 
