@@ -94,24 +94,81 @@ pub struct WorldMapView {
     pub tilt: f32,
     /// Whether the world's own model is drawn under the nodes.
     pub show_model: bool,
-    /// The worlds whose model and paths were asked for, and what came of it.
-    asked: std::collections::HashSet<usize>,
-    scenery: std::collections::HashMap<usize, Scenery>,
-    /// The model as last drawn, and what it was drawn for.
+    /// The files asked for, the models that came of them by path, and by world the curves its paths are walked by,
+    /// by animation number.
+    asked: std::collections::HashSet<String>,
+    models: std::collections::HashMap<String, ModelMesh>,
+    curves: std::collections::HashMap<usize, Vec<Vec<[f32; 3]>>>,
+    /// The models as last drawn, and what they were drawn for.
     drawn: Option<(Drawn, egui::TextureHandle)>,
 }
 
-/// What the game's files say a world looks like.
-#[derive(Default)]
-struct Scenery {
-    mesh: Option<ModelMesh>,
-    /// By animation number, where the player walks along a path.
-    curves: Vec<Vec<[f32; 3]>>,
+/// What a drawing of the models depends on: where each stands, the tilt, the plane point at its top left, the pixels
+/// to a unit, and its size.
+type Drawn = (Vec<(String, [f32; 3])>, f32, Vec2, f32, [usize; 2]);
+
+/// The model files of a world, from 0. The game names most by the world's number, and has some worlds borrow
+/// another's tower, castle and Toad houses.
+// shortcut: the game's own table of these files is in overlay 8 and is not read, so a hack that changed it is drawn
+// with the original choice; read the table when one does.
+struct WorldFiles {
+    ground: String,
+    /// What stands on the ground and sways: trees, cacti, and the like.
+    scenery: Option<String>,
+    tower: String,
+    castles: [String; 2],
+    /// A Toad house's stand, then the red, green and blue houses.
+    house_stand: String,
+    houses: [String; 3],
 }
 
-/// What a drawing of the model depends on: the world, the tilt, the plane point at its top left, the pixels to a
-/// unit, and its size.
-type Drawn = (usize, f32, Vec2, f32, [usize; 2]);
+const MAP_POINT: &str = "map/map_point.nsbmd";
+
+fn world_files(world: usize) -> WorldFiles {
+    let number = world + 1;
+    let lent = if matches!(number, 4 | 6) { 2 } else { number };
+    let castle = format!("map/w{}_castle.nsbmd", if number == 3 { 1 } else { lent });
+    WorldFiles {
+        ground: format!("map/w{number}.nsbmd"),
+        scenery: (number != 6).then(|| format!("map/w{number}_tree.nsbmd")),
+        tower: format!("map/w{lent}_tower.nsbmd"),
+        // The last world's second castle is Bowser's.
+        castles: [castle.clone(), if number == 8 { "map/w8_koppaC.nsbmd".to_owned() } else { castle }],
+        house_stand: format!("map/w{lent}_kinoko_p.nsbmd"),
+        houses: ["r", "g", "b"].map(|color| format!("map/w{lent}_kinoko_{color}.nsbmd")),
+    }
+}
+
+/// Every model a world is drawn with and where it stands, as the game places them: the ground and its scenery, a map
+/// point under each node that has one, the towers and castles, and the Toad houses on their stands.
+fn placements(world: &WorldMap, files: &WorldFiles) -> Vec<(String, [f32; 3])> {
+    let mut placed = vec![(files.ground.clone(), [0.0; 3])];
+    placed.extend(files.scenery.clone().map(|scenery| (scenery, [0.0; 3])));
+    let kind_at = |marker: &WorldMapMarker| usize::try_from(marker.index).ok().and_then(|node| world.nodes.get(node)).map(|node| node.kind);
+    for node in world.nodes.iter().filter(|node| node.bits & 0x008 != 0) {
+        placed.push((MAP_POINT.to_owned(), node.position.map(|part| part as f32)));
+    }
+    for marker in &world.buildings {
+        let model = match kind_at(marker) {
+            Some(13 | 21) => &files.tower,
+            Some(14) => &files.castles[0],
+            Some(22) => &files.castles[1],
+            _ => continue,
+        };
+        placed.push((model.clone(), marker.position.map(fixed)));
+    }
+    for marker in &world.toad_houses {
+        // Node 0 marks the house that comes and goes, of a colour the game picks: it is shown red.
+        let house = match kind_at(marker) {
+            Some(kind @ 17..=19) if marker.index != 0 => files.houses.get(usize::from(kind) - 17),
+            _ if marker.index == 0 => files.houses.first(),
+            _ => None,
+        };
+        placed.push((files.house_stand.clone(), marker.position.map(fixed)));
+        placed.extend(house.map(|house| (house.clone(), marker.position.map(fixed))));
+    }
+    placed
+}
 
 impl Default for WorldMapView {
     fn default() -> Self {
@@ -128,7 +185,8 @@ impl Default for WorldMapView {
             tilt: 55.0,
             show_model: true,
             asked: Default::default(),
-            scenery: Default::default(),
+            models: Default::default(),
+            curves: Default::default(),
             drawn: None,
         }
     }
@@ -141,27 +199,26 @@ impl WorldMapView {
         self.canvas.center() + (Tilt::degrees(self.tilt).plane([x as f32, 0.0, z as f32]) - self.center) * self.zoom
     }
 
-    /// The files of the shown world that have not been asked for yet: its model, and the animations its paths are
-    /// walked by. The game names them by the world's number.
+    /// The files of the shown world that have not been asked for yet: its models, and the animations its paths are
+    /// walked by.
     pub fn files_wanted(&mut self) -> Vec<String> {
-        if !self.asked.insert(self.world) {
-            return Vec::new();
-        }
-        let number = self.world + 1;
-        vec![format!("map/w{number}.nsbmd"), format!("map/w{number}_move.nsbca")]
+        let files = world_files(self.world);
+        let mut wanted = vec![files.ground, format!("map/w{}_move.nsbca", self.world + 1), MAP_POINT.to_owned(), files.tower, files.house_stand];
+        wanted.extend(files.scenery);
+        wanted.extend(files.castles);
+        wanted.extend(files.houses);
+        wanted.retain(|path| self.asked.insert(path.clone()));
+        wanted
     }
 
-    /// Takes a file [`Self::files_wanted`] named. A file that cannot be read leaves the map as a diagram.
+    /// Takes a file [`Self::files_wanted`] named. A file that cannot be read is left out of the picture.
     pub fn take_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        let digits: String = name.chars().skip(1).take_while(char::is_ascii_digit).collect();
-        let Some(world) = digits.parse::<usize>().ok().and_then(|number| number.checked_sub(1)) else { return Ok(()) };
-        let scenery = self.scenery.entry(world).or_default();
-        if name.ends_with(".nsbmd") {
-            scenery.mesh = Some(bigstar_formats::parse_nsbmd_mesh(bytes).map_err(|error| error.message)?);
-            self.drawn = None;
+        if path.ends_with(".nsbmd") {
+            self.models.insert(path.to_owned(), bigstar_formats::parse_nsbmd_mesh(bytes).map_err(|error| error.message)?);
         } else {
-            scenery.curves = bigstar_formats::parse_nsbca_paths(bytes).map_err(|error| error.message)?;
+            let digits: String = path.trim_start_matches("map/w").chars().take_while(char::is_ascii_digit).collect();
+            let Some(world) = digits.parse::<usize>().ok().and_then(|number| number.checked_sub(1)) else { return Ok(()) };
+            self.curves.insert(world, bigstar_formats::parse_nsbca_paths(bytes).map_err(|error| error.message)?);
         }
         Ok(())
     }
@@ -339,7 +396,8 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     painter.rect_filled(rect, 0.0, t.well);
     let Some(world) = doc.maps.worlds.get_mut(view.world) else { return };
     let tilt = Tilt::degrees(view.tilt);
-    let scenery = view.scenery.remove(&view.world).unwrap_or_default();
+    let curves = view.curves.get(&view.world).cloned().unwrap_or_default();
+    let files = world_files(view.world);
 
     let stale = view.fitted.is_none_or(|(world, size)| world != view.world || (size != rect.size() && !view.moved));
     if stale && rect.width() > 1.0 {
@@ -366,7 +424,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
             let close = |(_, line): &(usize, Vec<Vec2>)| {
                 line.windows(2).any(|ends| matches!(ends, [a, b] if distance_to_segment(pointer, to_screen(*a), to_screen(*b)) <= 5.0))
             };
-            routes(world, tilt, &scenery.curves).into_iter().find(close).map(|(path, _)| Picked::Path(path))
+            routes(world, tilt, &curves).into_iter().find(close).map(|(path, _)| Picked::Path(path))
         })
     };
 
@@ -415,12 +473,34 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         view.picked = hit(world, pointer);
     }
     if let Some(pointer) = response.hover_pos() {
-        let (scroll, pinch) = ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
-        let factor = pinch * (scroll * 0.004).exp();
+        // As on a level: a trackpad's two fingers pan the map, a mouse wheel zooms, and so do pinching and two fingers
+        // with Cmd/Ctrl held.
+        let (mut slide, mut factor) = (Vec2::ZERO, 1.0);
+        ui.input(|input| {
+            for event in &input.events {
+                match event {
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, modifiers, .. } if !modifiers.command => slide += *delta,
+                    egui::Event::MouseWheel { unit, delta, .. } => {
+                        let notches = match unit {
+                            egui::MouseWheelUnit::Point => delta.y / 50.0,
+                            egui::MouseWheelUnit::Line => delta.y,
+                            egui::MouseWheelUnit::Page => delta.y * 3.0,
+                        };
+                        factor *= 1.2_f32.powf(notches);
+                    }
+                    egui::Event::Zoom(pinch) => factor *= pinch,
+                    _ => {}
+                }
+            }
+        });
         if factor != 1.0 {
             let before = to_world(pointer);
             view.zoom = (zoom * factor).clamp(0.2, 12.0);
             view.center = before - (pointer - rect.center()) / view.zoom;
+            view.moved = true;
+        }
+        if slide != Vec2::ZERO {
+            view.center -= slide / view.zoom;
             view.moved = true;
         }
         if view.dragging.is_none() && hit(world, pointer).is_some() {
@@ -430,15 +510,18 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
 
     let painter = painter.with_clip_rect(rect);
     // The world's own model, drawn again only when the view of it changes.
-    let model = scenery.mesh.as_ref().filter(|_| view.show_model && rect.width() >= 1.0 && rect.height() >= 1.0);
-    if let Some(mesh) = model {
-        // The view as it is after this frame's panning and zooming.
+    let model = view.models.get(&files.ground).filter(|_| view.show_model && rect.width() >= 1.0 && rect.height() >= 1.0);
+    if model.is_some() {
+        // The view as it is after this frame's panning and zooming, and the models that have arrived.
         let density = ui.ctx().pixels_per_point().min(2.0);
         let size = [(rect.width() * density).round() as usize, (rect.height() * density).round() as usize];
         let origin = view.center - rect.size() / 2.0 / view.zoom;
-        let wanted: Drawn = (view.world, view.tilt, origin, view.zoom * density, size);
+        let mut placed = placements(world, &files);
+        placed.retain(|(path, _)| view.models.contains_key(path));
+        let wanted: Drawn = (placed, view.tilt, origin, view.zoom * density, size);
         if view.drawn.as_ref().is_none_or(|(drawn, _)| *drawn != wanted) {
-            let image = world_map_model::render(mesh, tilt, origin, view.zoom * density, size);
+            let parts: Vec<(&ModelMesh, [f32; 3])> = wanted.0.iter().filter_map(|(path, at)| Some((view.models.get(path)?, *at))).collect();
+            let image = world_map_model::render(&parts, tilt, origin, view.zoom * density, size);
             view.drawn = Some((wanted, ui.ctx().load_texture("world-map-model", image, egui::TextureOptions::LINEAR)));
         }
         if let Some((_, texture)) = &view.drawn {
@@ -448,7 +531,8 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     }
     // Without it, a grid of the 64 units the game's own nodes are spaced by, on the ground.
     let (first, last) = (tilt.ground(to_world(rect.min), 0.0), tilt.ground(to_world(rect.max), 0.0));
-    if model.is_none() && zoom * 64.0 >= 12.0 {
+    let over_model = model.is_some();
+    if !over_model && zoom * 64.0 >= 12.0 {
         let line = Stroke::new(1.0, t.border.gamma_multiply(0.5));
         for step in (first.x / 64.0).floor() as i32..=(last.x / 64.0).ceil() as i32 {
             let x = to_screen(tilt.plane([step as f32 * 64.0, 0.0, 0.0])).x;
@@ -462,7 +546,6 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
 
     let small = egui::FontId::proportional(10.0);
     // Over the model, lines and words are told apart from the ground by a dark edge.
-    let over_model = model.is_some();
     let shade = egui::Color32::from_black_alpha(170);
     let words = |at: Pos2, text: String, font: egui::FontId, color: egui::Color32| {
         if over_model {
@@ -472,7 +555,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         }
         painter.text(at, Align2::CENTER_CENTER, text, font, color);
     };
-    for (path, line) in routes(world, tilt, &scenery.curves) {
+    for (path, line) in routes(world, tilt, &curves) {
         let bits = world.paths.get(path).map_or(0, |record| record.bits);
         let color = match bits {
             bits if bits & 0x02 != 0 => t.warning,
@@ -497,7 +580,13 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         words(middle + vec2(0.0, -8.0), path.to_string(), small.clone(), if over_model { egui::Color32::WHITE } else { t.muted });
     }
 
-    let outline = |picked: Picked| if view.picked == Some(picked) { Stroke::new(2.5, t.primary) } else { Stroke::new(1.0, t.border_strong) };
+    // Over the models, what can be picked is ringed and not covered.
+    let outline = |picked: Picked| match (view.picked == Some(picked), over_model) {
+        (true, _) => Stroke::new(2.5, t.primary),
+        (false, true) => Stroke::new(1.5, egui::Color32::from_white_alpha(170)),
+        (false, false) => Stroke::new(1.0, t.border_strong),
+    };
+    let filled = |color: egui::Color32| if over_model { egui::Color32::TRANSPARENT } else { color };
     for (list, color, picked) in [
         (&world.signs, t.warning, Picked::Sign as fn(usize) -> Picked),
         (&world.buildings, t.danger, Picked::Building),
@@ -506,7 +595,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         for index in 0..list.len() {
             let Some(at) = place(world, picked(index), tilt) else { continue };
             let square = Rect::from_center_size(to_screen(at), Vec2::splat(11.0));
-            painter.rect(square, 2.0, color.gamma_multiply(0.35), outline(picked(index)), egui::StrokeKind::Outside);
+            painter.rect(square, 2.0, filled(color.gamma_multiply(0.35)), outline(picked(index)), egui::StrokeKind::Outside);
         }
     }
     for (index, node) in world.nodes.iter().enumerate() {
@@ -520,13 +609,14 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
             17..=19 | 23 => (9.0, t.success),
             _ => (5.0, t.muted),
         };
-        painter.circle(at, radius, fill, outline(Picked::Node(index)));
-        if let Some(mark) = level_mark(node.kind) {
-            painter.text(at, Align2::CENTER_CENTER, mark, egui::FontId::proportional(12.0), t.inverted);
+        painter.circle(at, radius, filled(fill), outline(Picked::Node(index)));
+        match level_mark(node.kind) {
+            Some(mark) if over_model => words(at - vec2(0.0, radius + 8.0), mark, egui::FontId::proportional(12.0), egui::Color32::WHITE),
+            Some(mark) => drop(painter.text(at, Align2::CENTER_CENTER, mark, egui::FontId::proportional(12.0), t.inverted)),
+            None => {}
         }
         words(at + vec2(0.0, radius + 8.0), index.to_string(), small.clone(), if over_model { egui::Color32::WHITE } else { t.foreground });
     }
-    view.scenery.insert(view.world, scenery);
 }
 
 /// A field of the panel: its name, then the control.

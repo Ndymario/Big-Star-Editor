@@ -3224,4 +3224,23 @@ fn a_world_map_opens_from_the_level_list_is_edited_undone_and_saved() {
     harness.run();
     open(&mut harness);
     assert_eq!(bits(&harness), 0x89);
+
+    // A trackpad's two fingers pan the map and leave its zoom; with Cmd (Ctrl elsewhere) they zoom about the pointer.
+    let spot = |harness: &Harness<'_, BigStarApp>, x: i32| harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(x, 0);
+    let scroll = |harness: &Harness<'_, BigStarApp>, delta: Vec2, modifiers: Modifiers| {
+        harness.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, modifiers, phase: egui::TouchPhase::Move });
+    };
+    let (at, apart) = (spot(&harness, 0), spot(&harness, 100).x - spot(&harness, 0).x);
+    harness.hover_at(at);
+    harness.run();
+    scroll(&harness, Vec2::new(30.0, -20.0), Modifiers::NONE);
+    harness.run();
+    assert!((spot(&harness, 0) - (at + Vec2::new(30.0, -20.0))).length() < 0.01);
+    assert!((spot(&harness, 100).x - spot(&harness, 0).x - apart).abs() < 0.01);
+    harness.hover_at(spot(&harness, 0));
+    harness.run();
+    scroll(&harness, Vec2::new(0.0, 50.0), Modifiers::COMMAND);
+    harness.run();
+    assert!(spot(&harness, 100).x - spot(&harness, 0).x > apart);
+    assert!((spot(&harness, 0) - (at + Vec2::new(30.0, -20.0))).length() < 0.01);
 }

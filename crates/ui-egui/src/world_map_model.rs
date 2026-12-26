@@ -59,18 +59,21 @@ fn sample(material: &ModelMaterial, uv: [f32; 2]) -> [f32; 4] {
     [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, f32::from(a) / 255.0 * material.alpha]
 }
 
-/// The model as a picture of `size` pixels: the plane point `origin` at its top left, `scale` pixels to a unit. Where
-/// nothing is drawn the picture is clear.
-pub fn render(mesh: &ModelMesh, tilt: Tilt, origin: Vec2, scale: f32, size: [usize; 2]) -> egui::ColorImage {
+/// Models, each standing at a place in the world, as a picture of `size` pixels: the plane point `origin` at its top
+/// left, `scale` pixels to a unit. Where nothing is drawn the picture is clear.
+pub fn render(parts: &[(&ModelMesh, [f32; 3])], tilt: Tilt, origin: Vec2, scale: f32, size: [usize; 2]) -> egui::ColorImage {
     let [width, height] = size;
     // Premultiplied colour, and the depth of what is solid there.
     let mut pixels = vec![[0.0f32; 4]; width * height];
     let mut depths = vec![f32::NEG_INFINITY; width * height];
     // What is solid first, so that what is see-through is laid over all of it.
     for see_through in [false, true] {
-        for triangle in &mesh.triangles {
+        for (mesh, triangle, stands) in parts.iter().flat_map(|(mesh, stands)| mesh.triangles.iter().map(move |triangle| (mesh, triangle, stands))) {
             let Some(material) = mesh.materials.get(triangle.material) else { continue };
-            let corner = |vertex: &ModelVertex| ((tilt.plane(vertex.position) - origin) * scale, tilt.depth(vertex.position));
+            let corner = |vertex: &ModelVertex| {
+                let at = [0, 1, 2].map(|axis: usize| vertex.position.get(axis).zip(stands.get(axis)).map_or(0.0, |(part, moved)| part + moved));
+                ((tilt.plane(at) - origin) * scale, tilt.depth(at))
+            };
             let [(a, depth_a), (b, depth_b), (c, depth_c)] = triangle.vertices.each_ref().map(corner);
             let area = (b - a).x * (c - a).y - (b - a).y * (c - a).x;
             if area.abs() < 1e-6 {
@@ -145,7 +148,13 @@ mod tests {
         for vertex in mesh.triangles.iter().flat_map(|triangle| triangle.vertices).filter(|vertex| vertex.position[1] > 0.0) {
             assert_eq!(vertex.color, [1.0; 3]);
         }
-        let image = render(&mesh, Tilt::degrees(90.0), Vec2::ZERO, 1.0, [16, 16]);
+        let image = render(&[(&mesh, [0.0; 3])], Tilt::degrees(90.0), Vec2::ZERO, 1.0, [16, 16]);
+        // Moved four units right, the plain triangle is where the ground showed blue.
+        let moved = ModelMesh { materials: mesh.materials.clone(), triangles: mesh.triangles[..1].to_vec() };
+        assert_eq!(
+            render(&[(&mesh, [0.0; 3]), (&moved, [4.0, 0.0, 0.0])], Tilt::degrees(90.0), Vec2::ZERO, 1.0, [16, 16]).pixels[16 + 5],
+            Color32::WHITE
+        );
         let at = |x: usize, y: usize| image.pixels[y * 16 + x];
         assert_eq!(at(1, 1), Color32::WHITE, "the plain triangle is above the ground");
         // Each texel is four units wide: red, blue, red.
