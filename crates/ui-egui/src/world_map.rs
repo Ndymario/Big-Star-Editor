@@ -79,8 +79,12 @@ pub struct WorldMapView {
     /// The map point at the middle of the canvas, and how many pixels a map unit is.
     center: Vec2,
     zoom: f32,
-    /// The world the view was last fitted to; another one is fitted when first shown.
-    fitted: Option<usize>,
+    /// The world the view was last fitted to and the canvas size then: another world is fitted when first shown, and
+    /// the same one again when the canvas changes size, until the person pans or zooms.
+    fitted: Option<(usize, Vec2)>,
+    moved: bool,
+    /// Where the map was last drawn.
+    canvas: Rect,
     /// What a drag is moving, and where it was grabbed relative to its place.
     dragging: Option<(Picked, Vec2)>,
     /// What the undo step now being made is called.
@@ -89,15 +93,22 @@ pub struct WorldMapView {
 
 impl Default for WorldMapView {
     fn default() -> Self {
-        Self { world: 0, picked: None, center: Vec2::ZERO, zoom: 1.0, fitted: None, dragging: None, step: "" }
+        Self { world: 0, picked: None, center: Vec2::ZERO, zoom: 1.0, fitted: None, moved: false, canvas: Rect::NOTHING, dragging: None, step: "" }
     }
 }
 
 impl WorldMapView {
+    /// Where a map point is on the screen (tests).
+    #[cfg(test)]
+    pub fn screen_of(&self, x: i32, z: i32) -> Pos2 {
+        self.canvas.center() + (vec2(x as f32, z as f32) - self.center) * self.zoom
+    }
+
     pub fn show_world(&mut self, world: usize) {
         if self.world != world {
             self.world = world;
             self.picked = None;
+            self.fitted = None;
         }
     }
 }
@@ -255,15 +266,18 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     let t = Tokens::get(ui.ctx());
     let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let rect = response.rect;
+    view.canvas = rect;
     painter.rect_filled(rect, 0.0, t.well);
     let Some(world) = doc.maps.worlds.get_mut(view.world) else { return };
 
-    if view.fitted != Some(view.world) && rect.width() > 1.0 {
+    let stale = view.fitted.is_none_or(|(world, size)| world != view.world || (size != rect.size() && !view.moved));
+    if stale && rect.width() > 1.0 {
         let points: Vec<Vec2> = (0..world.nodes.len()).filter_map(|index| place(world, Picked::Node(index))).collect();
         let bounds = Rect::from_points(&points.iter().map(|point| point.to_pos2()).collect::<Vec<_>>()).expand(48.0);
         view.zoom = crate::level_view::fit_zoom(rect.size(), bounds).clamp(0.2, 6.0);
         view.center = bounds.center().to_vec2();
-        view.fitted = Some(view.world);
+        view.fitted = Some((view.world, rect.size()));
+        view.moved = false;
     }
     let (center, zoom) = (view.center, view.zoom);
     let to_screen = |point: Vec2| rect.center() + (point - center) * zoom;
@@ -284,8 +298,9 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     };
 
     let pointer = response.interact_pointer_pos().or_else(|| response.hover_pos());
+    // What is grabbed is what the button went down on: by the time a drag is known to be one, the pointer has moved.
     if response.drag_started_by(egui::PointerButton::Primary)
-        && let Some(pointer) = pointer
+        && let Some(pointer) = ui.input(|input| input.pointer.press_origin())
     {
         let grabbed = hit(world, pointer).filter(|picked| !matches!(picked, Picked::Path(_)));
         view.dragging = grabbed.and_then(|picked| Some((picked, place(world, picked)? - to_world(pointer))));
@@ -310,7 +325,10 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
                     marker.position = [snap(at.x), marker.position[1], snap(at.y)];
                 }
             }
-            _ => view.center -= response.drag_delta() / zoom,
+            _ => {
+                view.center -= response.drag_delta() / zoom;
+                view.moved = true;
+            }
         }
     }
     if response.drag_stopped() {
@@ -328,6 +346,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
             let before = to_world(pointer);
             view.zoom = (zoom * factor).clamp(0.2, 12.0);
             view.center = before - (pointer - rect.center()) / view.zoom;
+            view.moved = true;
         }
         if view.dragging.is_none() && hit(world, pointer).is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

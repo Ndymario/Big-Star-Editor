@@ -3205,6 +3205,16 @@ fn a_world_map_opens_from_the_level_list_is_edited_undone_and_saved() {
     harness.state_mut().workspace.world_maps.as_mut().unwrap().0.redo();
     harness.run();
     assert!(harness.state().workspace.world_maps.as_ref().unwrap().0.dirty());
+    // A node dragged on the map lands on the grid of four, and the whole drag is one undo step.
+    let node = |harness: &Harness<'static, BigStarApp>| harness.state().workspace.world_maps.as_ref().unwrap().0.maps.worlds[1].nodes[0].position;
+    assert_eq!(node(&harness), [-288, 0, 0]);
+    let from = harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(-288, 0);
+    let zoom = (harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(-188, 0).x - from.x) / 100.0;
+    let to = from + Vec2::new(30.0 * zoom, 17.0 * zoom);
+    drag(&mut harness, from, to, Modifiers::NONE);
+    assert_eq!(node(&harness), [-256, 0, 16]);
+    harness.state_mut().workspace.world_maps.as_mut().unwrap().0.undo();
+    assert_eq!(node(&harness), [-288, 0, 0]);
     harness.get_all_by_label("Save").last().unwrap().click();
     harness.run();
     harness.run();

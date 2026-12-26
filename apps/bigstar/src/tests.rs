@@ -95,3 +95,67 @@ fn an_edit_in_one_frontend_appears_in_another() {
     two.step_history(true, 1);
     until(&mut [&mut one, &mut two], |s| s[0].level().is_some_and(|view| view.snapshot.objects[0].x == 0 && !view.snapshot.dirty));
 }
+
+/// The world map editor on a real ROM, as the desktop app runs it: opened from the level list, a node's flag set in
+/// the panel, saved, and read back by another host. Runs when `BIGSTAR_NSMB_ROM` names a clean ROM, on a copy of it;
+/// `BIGSTAR_SHOT_DIR` also writes `world-map.png` there.
+#[test]
+fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
+    use bigstar_ui_egui::{BigStarApp, MemoryServices};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    let Ok(rom) = std::env::var("BIGSTAR_NSMB_ROM") else { return };
+    let root = TempDir::new("world-map");
+    let file = root.path().join("nsmb.nds");
+    std::fs::copy(&rom, &file).unwrap();
+    let path = file.to_str().unwrap().to_owned();
+    let local = || {
+        let host = Host::for_local_roms(bigstar_host::HostOptions::default());
+        let info = HostInfo { host_version: "test".to_owned(), workspace_name: host.workspace_name(), has_workspace: false };
+        InProcess::spawn(host.session(), info, None)
+    };
+
+    let shots = std::env::var_os("BIGSTAR_SHOT_DIR").map(std::path::PathBuf::from);
+    let app = BigStarApp::with_connection(Box::new(MemoryServices::default()), Box::new(local()));
+    let builder = Harness::builder().with_size(egui::Vec2::new(1400.0, 800.0)).with_pixels_per_point(1.5).with_max_steps(16);
+    let builder = if shots.is_some() { builder.wgpu() } else { builder };
+    let mut harness = builder.build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
+    let wait = |harness: &mut Harness<'_, BigStarApp>, what: &str, done: &dyn Fn(&mut Harness<'_, BigStarApp>) -> bool| {
+        let start = Instant::now();
+        while !done(harness) {
+            assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+            harness.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&mut harness, "the host", &|h| h.state().session().is_some_and(Session::connected));
+    harness.state_mut().session_mut().unwrap().open_rom(&path);
+    wait(&mut harness, "the level list", &|h| h.query_by_label("World Maps").is_some());
+    harness.step();
+    harness.get_by_label("World Maps").click();
+    wait(&mut harness, "the worlds", &|h| h.query_all_by_label("World 1").count() > 1);
+    harness.get_all_by_label("World 1").next().unwrap().click();
+    wait(&mut harness, "the editor", &|h| h.query_by_label("Roaming enemies").is_some());
+    harness.get_by_label("1 – Level 1").click();
+    wait(&mut harness, "the node's panel", &|h| h.query_by_label("Node 1 – Level 1").is_some());
+    harness.get_by_label("Sets the bridge state").click();
+    harness.step();
+    harness.get_all_by_label("Save").last().unwrap().click();
+    wait(&mut harness, "the save", &|h| h.query_by_label("Saved the world maps into the ROM").is_some());
+    if let Some(dir) = shots {
+        harness.run_ok();
+        harness.render().unwrap().save(dir.join("world-map.png")).unwrap();
+    }
+    drop(harness);
+
+    let mut session = Session::new(Box::new(local()));
+    until(&mut [&mut session], |s| s[0].connected());
+    session.open_rom(&path);
+    until(&mut [&mut session], |s| s[0].project.is_some());
+    session.request_world_maps();
+    until(&mut [&mut session], |s| s[0].world_maps.is_some());
+    let node = &session.world_maps.as_ref().unwrap().worlds[0].nodes[1];
+    assert_eq!((node.level, node.kind, node.position), (0, 1, [-0x120, 0, 0]));
+    assert_ne!(node.bits & 0x80, 0, "the flag set in the panel is in the saved ROM");
+}
