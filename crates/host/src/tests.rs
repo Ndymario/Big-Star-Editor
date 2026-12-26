@@ -2019,6 +2019,36 @@ fn a_real_roms_world_maps_are_read_and_saved() {
     assert_eq!((after.ram_address, after.ram_size, after.file_id), (before.ram_address, before.ram_size, before.file_id));
 }
 
+/// A real NCPatcher project, named by `BIGSTAR_WORLD_MAP_PROJECT` and changed where it lies, so a scratch copy: its
+/// world map module is turned on, the maps read the same after it, and a node, a path and a route step are added.
+/// The build that proves the result is run by hand. Skipped without one.
+#[test]
+fn a_real_projects_world_maps_grow_with_the_module() {
+    let Some(project) = std::env::var_os("BIGSTAR_WORLD_MAP_PROJECT").map(std::path::PathBuf::from) else { return };
+    let options = crate::HostOptions { mount_virtual_rom: false, ..crate::HostOptions::default() };
+    let mut session = Host::with_options(project.parent().unwrap(), options).unwrap().session();
+    session.handle(Request::OpenProject { path: project.file_name().unwrap().to_string_lossy().into_owned() }).unwrap();
+    let Response::WorldMaps(before) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    session.handle(Request::GrowWorldMaps).unwrap();
+    let Response::WorldMaps(mut maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    assert_eq!(maps.room, Some(true));
+    assert_eq!(maps.worlds, before.worlds);
+    if std::env::var_os("BIGSTAR_WORLD_MAP_ADD").is_none() {
+        return;
+    }
+
+    // A node above 1-1, reached by a new path that plays the walk of the path out of the start.
+    let world = &mut maps.worlds[0];
+    let (node, path) = (world.nodes.len() as u8, world.paths.len() as u8);
+    world.nodes.push(bigstar_formats::WorldMapNode { level: 0xB9, kind: 20, position: [-0x120, 0, -0x40], ..Default::default() });
+    world.paths.push(bigstar_formats::WorldMapPath { animation: 0, cost: 0, bits: 0 });
+    world.nodes[1].exits.push(bigstar_formats::WorldMapExit { destination: node, path, bits: 2 });
+    world.nodes[node as usize].exits.push(bigstar_formats::WorldMapExit { destination: 1, path, bits: 0x40 });
+    world.routes[0].push(bigstar_formats::WorldMapStep { path: 19, bits: 0x08 });
+    session.handle(Request::WriteWorldMaps { maps: maps.clone() }).unwrap();
+    assert_eq!(session.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(maps));
+}
+
 /// A real ROM, named by `BIGSTAR_NSMB_ROM`, uploaded and downloaded in pieces of the size frontends send: untouched, it
 /// comes back byte for byte. Skipped without one.
 #[test]

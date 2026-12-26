@@ -371,6 +371,7 @@ impl Shared {
             Request::WriteFiles { files } => self.write_files(&files),
             Request::WorldMaps => self.world_maps(),
             Request::WriteWorldMaps { maps } => self.write_world_maps(&maps),
+            Request::GrowWorldMaps => self.grow_world_maps(),
             Request::BuildConfig => self.ncpatcher_only().and_then(|()| self.build_config()),
             Request::SetPreferences { autosave_minutes, backups_kept } => {
                 self.ncpatcher_only().and_then(|()| self.set_preferences(autosave_minutes, backups_kept))

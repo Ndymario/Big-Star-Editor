@@ -1097,6 +1097,40 @@ fn world_maps_are_found_read_and_written_in_place() {
     assert!(parse_world_maps(&[0u8; 0x400], base).is_err());
 }
 
+#[test]
+fn world_maps_grow_into_new_tables_after_the_overlay() {
+    let base = 0x020C_C2E0;
+    let overlay = world_map_overlay(base);
+    let mut maps = parse_world_maps(&overlay, base).unwrap();
+    // Unchanged, the new tables read back as the old ones.
+    let same = grow_world_maps(&overlay, base, &maps).unwrap();
+    assert_eq!(parse_world_maps(&same.image, base).unwrap(), maps);
+
+    let world = &mut maps.worlds[4];
+    world.nodes.push(WorldMapNode { kind: 20, position: [64, 0, 0], ..Default::default() });
+    world.paths.push(WorldMapPath { animation: 1, ..Default::default() });
+    world.nodes[0].exits.push(WorldMapExit { destination: 2, path: 1, bits: 1 });
+    world.signs.push(WorldMapMarker { index: 1, position: [1, 2, 3] });
+    world.routes.push(vec![WorldMapStep { path: 1, bits: 0x10 }]);
+    world.routes[0].push(WorldMapStep::default());
+    let grown = grow_world_maps(&overlay, base, &maps).unwrap();
+    assert_eq!(parse_world_maps(&grown.image, base).unwrap(), maps);
+    // Every word that points into the new tables is listed, and nothing before them changed but the table of worlds.
+    assert!(grown.pointers.iter().all(|at| u32::from_le_bytes(grown.image[*at..at + 4].try_into().unwrap()) >= base + grown.start as u32));
+    let changed = (0..overlay.len()).filter(|at| overlay[*at] != grown.image[*at]);
+    assert!(
+        changed.clone().count() > 0 && changed.max().unwrap() - (0..overlay.len()).find(|at| overlay[*at] != grown.image[*at]).unwrap() < 8 * 0x28
+    );
+
+    // No more than the game has room for, and nothing the world does not have.
+    let mut crowded = maps.clone();
+    crowded.worlds[0].nodes.resize(26, WorldMapNode::default());
+    assert!(grow_world_maps(&overlay, base, &crowded).is_err());
+    let mut astray = maps.clone();
+    astray.worlds[0].routes[0][0].path = 9;
+    assert!(grow_world_maps(&overlay, base, &astray).is_err());
+}
+
 /// What apicula makes of the game's own world maps; runs when `BIGSTAR_NSMB_ROM` names a ROM.
 #[test]
 fn a_real_world_map_model_and_its_paths_are_read() {

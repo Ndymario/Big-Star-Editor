@@ -106,6 +106,10 @@ pub struct WorldMap {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldMaps {
     pub worlds: Vec<WorldMap>,
+    /// Whether the lists may change length: `None` in a ROM edited directly, which has no build to place new tables;
+    /// in a project, whether its world map module is on. Told by the host, and never written.
+    #[serde(default)]
+    pub room: Option<bool>,
 }
 
 fn parse_error(message: impl Into<String>) -> Error {
@@ -166,11 +170,16 @@ impl Overlay<'_> {
         })
     }
 
-    fn layouts(&self) -> Result<Vec<Layout>> {
-        let table = (0..self.length.saturating_sub(WORLD_MAP_COUNT * TABLE_RECORD))
+    /// Where the table of the eight worlds is.
+    fn table(&self) -> Result<usize> {
+        (0..self.length.saturating_sub(WORLD_MAP_COUNT * TABLE_RECORD))
             .step_by(4)
             .find(|offset| self.looks_like_table(*offset))
-            .ok_or_else(|| parse_error("the world map tables are not in this overlay"))?;
+            .ok_or_else(|| parse_error("the world map tables are not in this overlay"))
+    }
+
+    fn layouts(&self) -> Result<Vec<Layout>> {
+        let table = self.table()?;
         (0..WORLD_MAP_COUNT)
             .map(|world| {
                 let record = table + world * TABLE_RECORD;
@@ -276,7 +285,7 @@ impl Overlay<'_> {
 /// Reads the eight world maps out of the decompressed world map overlay, which the game loads at `ram_address`.
 pub fn parse_world_maps(overlay: &[u8], ram_address: u32) -> Result<WorldMaps> {
     let overlay = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address };
-    Ok(WorldMaps { worlds: overlay.layouts()?.iter().map(|layout| overlay.world(layout)).collect::<Result<_>>()? })
+    Ok(WorldMaps { worlds: overlay.layouts()?.iter().map(|layout| overlay.world(layout)).collect::<Result<_>>()?, room: None })
 }
 
 /// How many files the game names for each world.
@@ -338,6 +347,31 @@ fn put_markers(data: &mut [u8], offset: usize, markers: &[WorldMapMarker]) -> Re
     Ok(())
 }
 
+/// Refuses a world that names a node or a path it does not have: the game reads its tables without checking.
+fn check_names(number: usize, world: &WorldMap) -> Result<()> {
+    let node_in_range = |node: i64| (0..world.nodes.len() as i64).contains(&node);
+    let path_in_range = |path: i64| (0..world.paths.len() as i64).contains(&path);
+    for (index, node) in world.nodes.iter().enumerate() {
+        let exits_fit = node.exits.iter().all(|exit| node_in_range(exit.destination.into()) && path_in_range(exit.path.into()));
+        let reveals_fit = node.reveal_paths.iter().flatten().all(|path| path_in_range((*path).into()))
+            && node.reveal_focus.iter().all(|node| node_in_range((*node).into()));
+        if !exits_fit || !reveals_fit || !node_in_range(node.camera_node.into()) {
+            return Err(invalid(format!("Node {index} of World {number} names a node or a path the world does not have")));
+        }
+    }
+    // A sign on path 0 would end the list of signs, as the game reads it.
+    let markers_fit = world.signs.iter().all(|sign| sign.index != 0 && path_in_range(sign.index.into()))
+        && world.buildings.iter().chain(&world.toad_houses).all(|marker| node_in_range(marker.index.into()));
+    // A step on a path the world does not have would play an animation that is not there.
+    if !world.routes.iter().flatten().all(|step| path_in_range(step.path.into())) {
+        return Err(invalid(format!("A route of World {number} names a path the world does not have")));
+    }
+    if !markers_fit {
+        return Err(invalid(format!("A sign or building of World {number} names a node or a path the world does not have")));
+    }
+    Ok(())
+}
+
 /// Writes `maps` over the tables in `overlay`. Refused unless every list is as long as the one it replaces and no
 /// value would end a list early or point past one: the tables cannot grow, and the game reads them without checking.
 pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) -> Result<()> {
@@ -371,26 +405,7 @@ pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) 
                 "World {number} cannot gain or lose nodes, paths, exits, signs, buildings or steps of a route: its tables keep their sizes"
             )));
         }
-        let node_in_range = |node: i64| (0..world.nodes.len() as i64).contains(&node);
-        let path_in_range = |path: i64| (0..world.paths.len() as i64).contains(&path);
-        for (index, node) in world.nodes.iter().enumerate() {
-            let exits_fit = node.exits.iter().all(|exit| node_in_range(exit.destination.into()) && path_in_range(exit.path.into()));
-            let reveals_fit = node.reveal_paths.iter().flatten().all(|path| path_in_range((*path).into()))
-                && node.reveal_focus.iter().all(|node| node_in_range((*node).into()));
-            if !exits_fit || !reveals_fit || !node_in_range(node.camera_node.into()) {
-                return Err(invalid(format!("Node {index} of World {number} names a node or a path the world does not have")));
-            }
-        }
-        // A sign on path 0 would end the list of signs, as the game reads it.
-        let markers_fit = world.signs.iter().all(|sign| sign.index != 0 && path_in_range(sign.index.into()))
-            && world.buildings.iter().chain(&world.toad_houses).all(|marker| node_in_range(marker.index.into()));
-        // A step on a path the world does not have would play an animation that is not there.
-        if !world.routes.iter().flatten().all(|step| path_in_range(step.path.into())) {
-            return Err(invalid(format!("A route of World {number} names a path the world does not have")));
-        }
-        if !markers_fit {
-            return Err(invalid(format!("A sign or building of World {number} names a node or a path the world does not have")));
-        }
+        check_names(number, world)?;
 
         for (index, (node, exits)) in world.nodes.iter().zip(exits).enumerate() {
             let record = layout.nodes + index * NODE_RECORD;
@@ -422,4 +437,115 @@ pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) 
         }
     }
     Ok(())
+}
+
+/// The world maps with their tables written anew after the overlay, where they have room to grow.
+pub struct GrownWorldMaps {
+    /// The overlay, its table of worlds pointing at the new tables, which follow it from `start`.
+    pub image: Vec<u8>,
+    pub start: usize,
+    /// Where in `image` each word is that points at or after `start`: what a build has to place.
+    pub pointers: Vec<usize>,
+}
+
+/// New tables being laid out after the overlay.
+struct Growing {
+    image: Vec<u8>,
+    ram_address: u32,
+    pointers: Vec<usize>,
+}
+
+impl Growing {
+    /// Adds a table on a word boundary; `links` are the words of it that point at tables added before, by their
+    /// place in `bytes` and where they point. Returns where the table is.
+    fn table(&mut self, mut bytes: Vec<u8>, links: &[(usize, usize)]) -> Result<usize> {
+        self.image.resize(self.image.len().next_multiple_of(4), 0);
+        let at = self.image.len();
+        for (word, target) in links {
+            put(&mut bytes, *word, &(self.ram_address + *target as u32).to_le_bytes())?;
+            self.pointers.push(at + word);
+        }
+        self.image.extend(bytes);
+        Ok(at)
+    }
+}
+
+fn marker_bytes(markers: &[WorldMapMarker], end: i32) -> Vec<u8> {
+    let ended = markers.iter().copied().chain([WorldMapMarker { index: end, position: [0; 3] }]);
+    ended.flat_map(|marker| [marker.index].into_iter().chain(marker.position)).flat_map(i32::to_le_bytes).collect()
+}
+
+/// Writes `maps` as new tables after `overlay`, the clean game's, and points its table of worlds at them. The lists
+/// may be any length the game has room for while it runs and in its save file: 25 nodes, 30 paths, 5 signs,
+/// 4 buildings, 8 Toad houses and 5 routes a world. A build has to place the new tables, so this is for a project.
+pub fn grow_world_maps(overlay: &[u8], ram_address: u32, maps: &WorldMaps) -> Result<GrownWorldMaps> {
+    let table = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address }.table()?;
+    if maps.worlds.len() != WORLD_MAP_COUNT {
+        return Err(invalid("the game has eight world maps"));
+    }
+    let mut image = overlay.to_vec();
+    image.resize(image.len().next_multiple_of(4), 0);
+    let start = image.len();
+    let mut growing = Growing { image, ram_address, pointers: Vec::new() };
+    for (index, world) in maps.worlds.iter().enumerate() {
+        let number = index + 1;
+        let limits = [
+            (world.nodes.len(), 1, WORLD_MAP_MAX_NODES, "nodes"),
+            (world.paths.len(), 1, WORLD_MAP_MAX_PATHS, "paths"),
+            (world.signs.len(), 0, MAX_SIGNS, "signs"),
+            (world.buildings.len(), 0, MAX_BUILDINGS, "towers and castles"),
+            (world.toad_houses.len(), 0, MAX_TOAD_HOUSES, "Toad houses"),
+            (world.routes.len(), 0, MAX_ROUTES, "routes"),
+            (world.nodes.iter().map(|node| node.exits.len()).max().unwrap_or(0), 0, MAX_EXITS, "exits on a node"),
+            (world.routes.iter().map(Vec::len).max().unwrap_or(0), 0, MAX_STEPS, "steps in a route"),
+        ];
+        if let Some((count, least, most, what)) = limits.into_iter().find(|(count, least, most, _)| !(*least..=*most).contains(count)) {
+            return Err(invalid(format!("World {number} has {count} {what}: the game has room for {least} to {most}")));
+        }
+        check_names(number, world)?;
+
+        let mut nodes = Vec::new();
+        let mut links = Vec::new();
+        for node in &world.nodes {
+            let ended = node.exits.iter().copied().chain([WorldMapExit { destination: EXIT_END, ..Default::default() }]);
+            let exits = ended.flat_map(|exit| [[exit.destination, exit.path], exit.bits.to_le_bytes()]).flatten().collect();
+            links.push((nodes.len(), growing.table(exits, &[])?));
+            nodes.extend([0; 4]);
+            nodes.extend(node.level.to_le_bytes());
+            nodes.extend([node.camera_node, node.kind]);
+            nodes.extend(node.bits.to_le_bytes());
+            nodes.extend([0; 2]);
+        }
+        let nodes = growing.table(nodes, &links)?;
+        let paths = growing.table(world.paths.iter().flat_map(|path| [path.animation, path.cost, path.bits, 0]).collect(), &[])?;
+        let roaming = growing.table(world.roaming.as_flattened().to_vec(), &[])?;
+        let mut places = Vec::new();
+        for node in &world.nodes {
+            places.extend(node.reveal_paths.as_flattened());
+            places.extend(node.reveal_focus.into_iter().flat_map(u16::to_le_bytes));
+            places.extend(node.position.into_iter().flat_map(i32::to_le_bytes));
+        }
+        let places = growing.table(places, &[])?;
+        let signs = growing.table(marker_bytes(&world.signs, 0), &[])?;
+        let buildings = growing.table(marker_bytes(&world.buildings, -1), &[])?;
+        let toad_houses = growing.table(marker_bytes(&world.toad_houses, -1), &[])?;
+        let mut links = Vec::new();
+        for (route, steps) in world.routes.iter().enumerate() {
+            let ended = steps.iter().copied().chain([WorldMapStep { path: EXIT_END, bits: 0 }]);
+            links.push((route * 4, growing.table(ended.flat_map(|step| [step.path, step.bits]).collect(), &[])?));
+        }
+        // The list of routes ends at a word that points nowhere.
+        let routes = growing.table(vec![0; links.len() * 4 + 4], &links)?;
+
+        let record = table + index * TABLE_RECORD;
+        for (word, target) in [nodes, paths, roaming, places, signs, buildings, toad_houses, routes].into_iter().enumerate() {
+            put(&mut growing.image, record + word * 4, &(ram_address + target as u32).to_le_bytes())?;
+            growing.pointers.push(record + word * 4);
+        }
+        put(&mut growing.image, record + 0x20, &(world.nodes.len() as u16).to_le_bytes())?;
+        put(&mut growing.image, record + 0x22, &(world.paths.len() as u16).to_le_bytes())?;
+        put(&mut growing.image, record + 0x24, &world.flags.to_le_bytes())?;
+    }
+    growing.pointers.sort_unstable();
+    Ok(GrownWorldMaps { image: growing.image, start, pointers: growing.pointers })
 }

@@ -194,7 +194,7 @@ fn demo_world_maps() -> bigstar_formats::WorldMaps {
             files: Vec::new(),
         }
     };
-    WorldMaps { worlds: (0..8).map(world).collect() }
+    WorldMaps { worlds: (0..8).map(world).collect(), room: None }
 }
 
 /// A version 1 banner: a round 32×32 icon in three colours and six titles.
