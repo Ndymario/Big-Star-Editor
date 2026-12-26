@@ -8,8 +8,15 @@
 //! Those patches change the game's tables where they are, so no list can change length. A project that turns on the
 //! world map module gets the tables written anew instead, as data of the module's own that the build places, with the
 //! game's table of worlds pointed at them: the same file, in the module, and the only one that patches the maps.
+//!
+//! The save file has 25 node flags and 30 path flags a world, and the game is compiled around those two numbers. The
+//! module's save patch, a second source file that is there or not, changes the game's code so that a world holds
+//! more: see the head of that file. It is written for the USA game, and added only where every word it replaces is
+//! the USA game's and no source of the project hooks the same place.
 
-use bigstar_formats::{WORLD_MAP_OVERLAY, WorldMaps, grow_world_maps, parse_world_maps, world_map_files, write_world_maps};
+use bigstar_formats::{
+    WORLD_MAP_MAX_NODES, WORLD_MAP_MAX_PATHS, WORLD_MAP_OVERLAY, WorldMaps, grow_world_maps, parse_world_maps, world_map_files, write_world_maps,
+};
 use bigstar_project::overlay_address;
 
 use std::collections::HashMap;
@@ -30,6 +37,10 @@ targets:
   - arm9:
       sources: \"source9/*\"
 ";
+/// The save patch, a file of the module beside the maps'. Experimental.
+const SAVE_FILE: &str = "bigstar_world_map_save.s";
+const SAVE_PATCH: &str = include_str!("world_map_save_usa.s");
+
 /// What the new tables are called in the patch file. Words that point into them are written by this name, for the
 /// build to place.
 const TABLES: &str = "bigstar_world_maps";
@@ -109,6 +120,85 @@ fn write_patches(clean: &[u8], edited: &[u8], ram_address: u32, pointers: &[usiz
     (text.len() > PATCH_HEADER.len()).then_some(text)
 }
 
+/// Every place a source text hooks or overwrites, as NCPatcher's marks name them: the address and, in an overlay, its
+/// number.
+fn hooked(text: &str) -> Vec<(u32, Option<u32>)> {
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices("ncp_") {
+        let rest = text.get(at..).unwrap_or_default();
+        let Some((open, close)) = rest.find('(').zip(rest.find(')')) else { continue };
+        if open > 16 || close < open {
+            continue;
+        }
+        let number = |text: &str| {
+            let text = text.trim();
+            let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
+            hex.map_or_else(|| text.parse().ok(), |hex| u32::from_str_radix(hex, 16).ok())
+        };
+        let mut arguments = rest.get(open + 1..close).unwrap_or_default().split(',');
+        // An address of the game: anything else in the brackets is not a place.
+        if let Some(address) = arguments.next().and_then(number).filter(|address| *address >= 0x0100_0000) {
+            found.push((address, arguments.next().and_then(number)));
+        }
+    }
+    found
+}
+
+/// The ARM9 program as the game runs it, each part by where it is loaded: the parts its startup code moves, then the
+/// rest, decompressed.
+fn arm9_parts(rom: &mut RomReader) -> Result<Vec<(u32, Vec<u8>)>> {
+    let bad = || Error::new(ErrorCode::ParseError, "the ROM's ARM9 program is not laid out as the SDK's");
+    let base = rom.header().arm9.ram_address;
+    let mut data = rom.read_arm9()?;
+    let word = |data: &[u8], at: usize| data.get(at..at + 4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_le_bytes);
+    // The SDK's list of the program's parts ends in two words that are always the same.
+    let marks = (0..data.len()).step_by(4).find(|at| word(&data, *at) == Some(0xDEC0_0621) && word(&data, at + 4) == Some(0x2106_C0DE));
+    let list = marks.and_then(|at| at.checked_sub(0x1C)).ok_or_else(bad)?;
+    let field = |index: usize| word(&data, list + index * 4).unwrap_or(0);
+    let (first, last, moved, packed) = (field(0), field(1), field(2), field(5));
+    if packed != 0 {
+        let end = packed.checked_sub(base).ok_or_else(bad)? as usize;
+        data = decompress_blz_overlay(data.get(..end).ok_or_else(bad)?)?;
+    }
+    let offset = |address: u32| address.checked_sub(base).map(|offset| offset as usize).ok_or_else(bad);
+    let mut at = offset(moved)?;
+    let mut parts = Vec::new();
+    for entry in (offset(first)?..offset(last)?).step_by(12) {
+        let (address, size) = (word(&data, entry).ok_or_else(bad)?, word(&data, entry + 4).ok_or_else(bad)? as usize);
+        parts.push((address, data.get(at..at + size).ok_or_else(bad)?.to_vec()));
+        at += size;
+    }
+    data.truncate(offset(moved)?);
+    parts.push((base, data));
+    Ok(parts)
+}
+
+/// A number that stands for the game's own words at every place the save patch changes, in the order the patch
+/// names them: the patch says what it is for the USA game.
+fn save_patch_check(rom: &mut RomReader) -> Result<u32> {
+    let arm9 = arm9_parts(rom)?;
+    let mut check: u32 = 0x811C_9DC5;
+    for (address, overlay) in hooked(SAVE_PATCH) {
+        // The reader keeps the overlays it has read.
+        let loaded = match overlay {
+            Some(number) => {
+                let entry = rom.overlay_entry(number).ok_or_else(|| not_found(format!("the ROM has no overlay {number}")))?;
+                Some((entry.ram_address, rom.read_overlay(number)?))
+            }
+            None => None,
+        };
+        let part = match &loaded {
+            Some((start, bytes)) => Some((*start, bytes)),
+            None => arm9.iter().find(|(start, bytes)| (*start..*start + bytes.len() as u32).contains(&address)).map(|(start, bytes)| (*start, bytes)),
+        };
+        let word = part.and_then(|(start, bytes)| bytes.get((address.checked_sub(start)?) as usize..)?.get(..4));
+        for byte in word.ok_or_else(|| Error::new(ErrorCode::OutOfBounds, format!("the ROM has nothing at {address:#010X}")))? {
+            check = (check ^ u32::from(*byte)).wrapping_mul(0x0100_0193);
+        }
+    }
+    Ok(check)
+}
+
 /// The directories the enabled modules compile ARM9 sources from, the active module's first and the shallowest of a
 /// module first: where the patch file is looked for, and the first is where a new one goes.
 fn source_directories(open: &OpenProject) -> Vec<PathBuf> {
@@ -138,6 +228,8 @@ struct MapOverlay {
     left: Option<PathBuf>,
     /// Whether the project's world map module is on, so that the tables are written anew and can grow.
     grown: bool,
+    /// With the module on: whether its save patch is there.
+    more: Option<bool>,
     /// The ROM's files by the number the game knows each by: it counts them from the first that has a name.
     files: HashMap<u32, String>,
 }
@@ -157,7 +249,15 @@ impl Shared {
                 Some(bytes) => bytes,
                 None => rom.read_overlay(WORLD_MAP_OVERLAY)?,
             };
-            return Ok(MapOverlay { bytes, ram_address: entry.ram_address, project: None, left: None, grown: false, files: numbered_files(rom) });
+            return Ok(MapOverlay {
+                bytes,
+                ram_address: entry.ram_address,
+                project: None,
+                left: None,
+                grown: false,
+                more: None,
+                files: numbered_files(rom),
+            });
         }
         self.ensure_patcher(open);
         let mut rom = layers::clean_rom(open).ok_or_else(|| not_found("the project has no clean ROM to read the world maps from"))?;
@@ -191,6 +291,7 @@ impl Shared {
             }
         }
         let grown = own.is_some();
+        let more = module.as_ref().map(|directory| directory.join(SAVE_FILE).is_file());
         let target = own.or(existing).or_else(|| directories.first().map(|directory| directory.join(PATCH_FILE)));
         let left = elsewhere.filter(|_| grown);
         Ok(MapOverlay {
@@ -199,6 +300,7 @@ impl Shared {
             project: Some((clean, target.unwrap_or_default())),
             left,
             grown,
+            more,
             files: numbered_files(&rom),
         })
     }
@@ -206,9 +308,10 @@ impl Shared {
     pub(super) fn world_maps(&self) -> Result<Response> {
         let mut state = lock(&self.state);
         let open = state.open.as_mut().ok_or_else(no_project)?;
-        let MapOverlay { bytes: overlay, ram_address, files, project, grown, .. } = self.world_map_overlay(open)?;
+        let MapOverlay { bytes: overlay, ram_address, files, project, grown, more, .. } = self.world_map_overlay(open)?;
         let mut maps = parse_world_maps(&overlay, ram_address)?;
         maps.room = project.map(|_| grown);
+        maps.more = more;
         // What each world is drawn with; without the table the editor draws by the original game's.
         for (world, files) in maps.worlds.iter_mut().zip(world_map_files(&overlay, |number| files.get(&number).cloned()).unwrap_or_default()) {
             world.files = files;
@@ -219,10 +322,12 @@ impl Shared {
     pub(super) fn write_world_maps(&self, maps: &WorldMaps) -> Result<Response> {
         let mut state = lock(&self.state);
         let open = state.open.as_mut().ok_or_else(no_project)?;
-        let MapOverlay { bytes: mut overlay, ram_address, project, left, grown, .. } = self.world_map_overlay(open)?;
+        let MapOverlay { bytes: mut overlay, ram_address, project, left, grown, more, .. } = self.world_map_overlay(open)?;
         let mut pointers = Vec::new();
         match &project {
             Some((clean, _)) if grown => {
+                // How much a world may hold is the project's to say, not the sender's.
+                let maps = &WorldMaps { more, ..maps.clone() };
                 let tables = grow_world_maps(clean, ram_address, maps)?;
                 (overlay, pointers) = (tables.image, tables.pointers);
             }
@@ -306,6 +411,60 @@ impl Shared {
         self.log(LogLevel::Info, format!("Turned on the world map module, modules/{MODULE_KEY}: the maps' lists can now grow"));
         self.write_world_maps(&maps)
     }
+
+    /// Adds the module's save patch, or takes it away. It goes in only where it is known to fit: every word it
+    /// replaces is the USA game's, and no source of the project hooks the same place.
+    pub(super) fn set_world_map_save_patch(&self, on: bool) -> Result<Response> {
+        let mut state = lock(&self.state);
+        let open = state.open.as_mut().ok_or_else(no_project)?;
+        let MapOverlay { bytes, ram_address, grown, .. } = self.world_map_overlay(open)?;
+        let module = open.patcher.as_ref().and_then(|(graph, _)| graph.find(MODULE_KEY)).filter(|_| grown).map(|module| module.dir.join("source9"));
+        let file = module.ok_or_else(|| invalid("Turn on the world map module first: the save patch is a part of it."))?.join(SAVE_FILE);
+        if !on {
+            let maps = parse_world_maps(&bytes, ram_address)?;
+            let over = |world: &bigstar_formats::WorldMap| world.nodes.len() > WORLD_MAP_MAX_NODES || world.paths.len() > WORLD_MAP_MAX_PATHS;
+            if let Some(world) = maps.worlds.iter().position(over) {
+                return Err(invalid(format!(
+                    "World {} has more than {WORLD_MAP_MAX_NODES} nodes or {WORLD_MAP_MAX_PATHS} paths, which only the save patch makes room for. Remove them first.",
+                    world + 1
+                )));
+            }
+            if file.is_file() {
+                std::fs::remove_file(&file).map_err(|_| Error::new(ErrorCode::IoError, format!("could not remove {}", file.display())))?;
+            }
+            drop(state);
+            self.log(LogLevel::Info, "Took the save patch out of the world map module");
+            return Ok(Response::Done);
+        }
+        let mut rom = layers::clean_rom(open).ok_or_else(|| not_found("the project has no clean ROM to check the save patch against"))?;
+        let wanted = SAVE_PATCH.lines().find_map(|line| line.strip_prefix("// check: 0x")).and_then(|hex| u32::from_str_radix(hex.trim(), 16).ok());
+        if wanted != save_patch_check(&mut rom).ok() {
+            return Err(invalid(
+                "The save patch is written for the USA game, and the project's clean ROM has other code where the patch goes. It was not added.",
+            ));
+        }
+        let ours = hooked(SAVE_PATCH);
+        for directory in source_directories(open) {
+            for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if !path.is_file() || path.file_name().is_some_and(|name| name == SAVE_FILE) {
+                    continue;
+                }
+                // A source that is not text hooks nothing.
+                let text = String::from_utf8(read_file(&path).unwrap_or_default()).unwrap_or_default();
+                if let Some((address, _)) = hooked(&text).into_iter().find(|place| ours.contains(place)) {
+                    return Err(invalid(format!(
+                        "{} changes the game at {address:#010X}, where the save patch goes too. The two cannot both be built, so the patch was not added.",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        write_file_atomically(&file, SAVE_PATCH.as_bytes())?;
+        drop(state);
+        self.log(LogLevel::Info, format!("Added the save patch to the world map module: {}", file.display()));
+        Ok(Response::Done)
+    }
 }
 
 /// `ncpatcher.yaml` with the world map module added to the end of `modules: enabled:`, when that is a list of one
@@ -356,6 +515,28 @@ mod tests {
         assert!(text.contains("ncp_over(0x020CC2E4, 8)\n\t.word bigstar_world_maps + 0x4\nncp_endover()"));
         let patches = parse_patches(&text, base + 16).unwrap();
         assert_eq!(patches, [(base + 16, edited[16..].to_vec()), (base + 4, edited[4..8].to_vec())]);
+    }
+
+    #[test]
+    fn the_places_a_source_hooks_are_found() {
+        let text = "ncp_jump(0x020CEF84, 8)\nncp_call(0x02012F4C) int f() {}\nncp_set_call(0x020CFC9C, 8, load)\nncp_endover()\nncp_repl(0x02012EB4, \"B 0x02012EBC\")";
+        assert_eq!(hooked(text), [(0x020C_EF84, Some(8)), (0x0201_2F4C, None), (0x020C_FC9C, Some(8)), (0x0201_2EB4, None)]);
+        // The save patch names each place it changes once, and says what the game has there.
+        let mut places = hooked(SAVE_PATCH);
+        assert_eq!(places.len(), 120);
+        places.sort();
+        places.dedup();
+        assert_eq!(places.len(), 120);
+        assert!(SAVE_PATCH.lines().any(|line| line.starts_with("// check: 0x")));
+    }
+
+    /// Runs when `BIGSTAR_NSMB_ROM` names a ROM: the save patch fits the USA game and no other.
+    #[test]
+    fn the_save_patch_fits_the_usa_game_alone() {
+        let Ok(rom) = std::env::var("BIGSTAR_NSMB_ROM") else { return };
+        let mut rom = RomReader::open(rom).unwrap();
+        let wanted = SAVE_PATCH.lines().find_map(|line| line.strip_prefix("// check: 0x")).map(|hex| u32::from_str_radix(hex, 16).unwrap());
+        assert_eq!(save_patch_check(&mut rom).ok() == wanted, rom.header().game_code == "A2DE");
     }
 
     #[test]

@@ -74,3 +74,25 @@ game then reads its own tables again.
 
 A new path's walk is added to the world's `move` file as a straight line, to be reshaped in Blender. The game keeps a
 path closed until a node's list of paths to reveal names it.
+
+### The save patch (experimental)
+
+The save file has one flag byte for each node and path, 25 and 30 to a world, and the game's code is compiled around
+those two numbers. **Allow 50 nodes and 60 paths** adds a second file to the module, `bigstar_world_map_save.s`, which
+changes the game's code at 120 places so that a world holds 50 nodes and 60 paths. It is for the USA game: the editor
+adds it only where the clean ROM has the USA game's own words at every one of those places, and where no source of the
+project hooks one of them.
+
+- The save file itself is not changed. The flags of nodes 25 to 49 and paths 30 to 59 are kept in the module and saved
+  in three blocks of the save chip the game leaves unused (18, 22 and 26, one a save file), each written twice with a
+  checksum as the game writes its own.
+- A save made without the patch loads with it: a block that is missing or damaged means nothing is open past the old
+  limits, not that the save is bad.
+- A save made with the patch loads without it, and in the unmodified game: what was opened past the old limits is not
+  seen there, and comes back with the patch unless the file was erased or copied over meanwhile.
+- A project's own code that reads the node and path flags from the save file sees the first 25 and 30 only. The coop
+  project sends the save file to the second player that way, so its second player would not see the rest.
+- The lower screen's map takes each world's node positions from fixed lists in the game, which the editor does not
+  write yet: a node added to a world is drawn there in the wrong place.
+
+**Go back to 25 nodes and 30 paths** removes the file, once no world has more than that.

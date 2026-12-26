@@ -12,9 +12,12 @@ use serde::{Deserialize, Serialize};
 pub const WORLD_MAP_COUNT: usize = 8;
 /// The overlay the world map scene and its tables are in.
 pub const WORLD_MAP_OVERLAY: u32 = 8;
-/// The save file keeps this many node and path flags for a world, so no world has more.
+/// The save file keeps this many node and path flags for a world, so no world has more without the save patch.
 pub const WORLD_MAP_MAX_NODES: usize = 25;
 pub const WORLD_MAP_MAX_PATHS: usize = 30;
+/// What a world holds with the world map module's save patch, which keeps the flags past the save file's itself.
+pub const WORLD_MAP_MORE_NODES: usize = 50;
+pub const WORLD_MAP_MORE_PATHS: usize = 60;
 /// A node's `level` when it opens no level: one past the game's last area.
 pub const WORLD_MAP_NO_LEVEL: u16 = 0xB9;
 
@@ -111,6 +114,17 @@ pub struct WorldMaps {
     /// in a project, whether its world map module is on. Told by the host, and never written.
     #[serde(default)]
     pub room: Option<bool>,
+    /// Whether the module's save patch is on, so that a world holds more nodes and paths than the save file has
+    /// flags for: `None` where there is no module to carry it. Told by the host, and never written.
+    #[serde(default)]
+    pub more: Option<bool>,
+}
+
+impl WorldMaps {
+    /// The most nodes and paths a world may have.
+    pub fn most(&self) -> (usize, usize) {
+        if self.more == Some(true) { (WORLD_MAP_MORE_NODES, WORLD_MAP_MORE_PATHS) } else { (WORLD_MAP_MAX_NODES, WORLD_MAP_MAX_PATHS) }
+    }
 }
 
 fn parse_error(message: impl Into<String>) -> Error {
@@ -167,7 +181,7 @@ impl Overlay<'_> {
             let pointers = (0..8).all(|i| self.reader.u32(record + i * 4).is_ok_and(|pointer| self.offset_of(pointer).is_some()));
             let nodes = self.reader.u16(record + 0x20).unwrap_or(0) as usize;
             let paths = self.reader.u16(record + 0x22).unwrap_or(0) as usize;
-            pointers && (1..=WORLD_MAP_MAX_NODES).contains(&nodes) && (1..=WORLD_MAP_MAX_PATHS).contains(&paths)
+            pointers && (1..=WORLD_MAP_MORE_NODES).contains(&nodes) && (1..=WORLD_MAP_MORE_PATHS).contains(&paths)
         })
     }
 
@@ -288,7 +302,7 @@ impl Overlay<'_> {
 /// Reads the eight world maps out of the decompressed world map overlay, which the game loads at `ram_address`.
 pub fn parse_world_maps(overlay: &[u8], ram_address: u32) -> Result<WorldMaps> {
     let overlay = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address };
-    Ok(WorldMaps { worlds: overlay.layouts()?.iter().map(|layout| overlay.world(layout)).collect::<Result<_>>()?, room: None })
+    Ok(WorldMaps { worlds: overlay.layouts()?.iter().map(|layout| overlay.world(layout)).collect::<Result<_>>()?, room: None, more: None })
 }
 
 /// How many files the game names for each world.
@@ -479,8 +493,8 @@ fn marker_bytes(markers: &[WorldMapMarker], end: i32) -> Vec<u8> {
 }
 
 /// Writes `maps` as new tables after `overlay`, the clean game's, and points its table of worlds at them. The lists
-/// may be any length the game has room for while it runs and in its save file: 25 nodes, 30 paths, 5 signs,
-/// 4 buildings, 8 Toad houses and 5 routes a world. A build has to place the new tables, so this is for a project.
+/// may be any length the game has room for while it runs and in its save file: 25 nodes and 30 paths, or what
+/// [`WorldMaps::most`] says with the save patch, and 5 signs, 4 buildings, 8 Toad houses and 5 routes a world. A build has to place the new tables, so this is for a project.
 pub fn grow_world_maps(overlay: &[u8], ram_address: u32, maps: &WorldMaps) -> Result<GrownWorldMaps> {
     let table = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address }.table()?;
     if maps.worlds.len() != WORLD_MAP_COUNT {
@@ -489,12 +503,13 @@ pub fn grow_world_maps(overlay: &[u8], ram_address: u32, maps: &WorldMaps) -> Re
     let mut image = overlay.to_vec();
     image.resize(image.len().next_multiple_of(4), 0);
     let start = image.len();
+    let (most_nodes, most_paths) = maps.most();
     let mut growing = Growing { image, ram_address, pointers: Vec::new() };
     for (index, world) in maps.worlds.iter().enumerate() {
         let number = index + 1;
         let limits = [
-            (world.nodes.len(), 1, WORLD_MAP_MAX_NODES, "nodes"),
-            (world.paths.len(), 1, WORLD_MAP_MAX_PATHS, "paths"),
+            (world.nodes.len(), 1, most_nodes, "nodes"),
+            (world.paths.len(), 1, most_paths, "paths"),
             (world.signs.len(), 0, WORLD_MAP_MAX_SIGNS, "signs"),
             (world.buildings.len(), 0, WORLD_MAP_MAX_BUILDINGS, "towers and castles"),
             (world.toad_houses.len(), 0, WORLD_MAP_MAX_TOAD_HOUSES, "Toad houses"),

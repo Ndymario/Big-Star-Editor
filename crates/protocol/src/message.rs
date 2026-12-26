@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::graphics::{ActorCatalog, ActorDraw, ActorInput, LevelGraphics, ProjectSettings, TextureData, TextureId};
 
 /// Bumped whenever a message changes shape. The host refuses a frontend that disagrees.
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 
 pub type RequestId = u64;
 
@@ -222,6 +222,12 @@ pub enum Request {
     /// Turns on the project's world map module, which the editor writes: with it a build places the maps' tables
     /// anew, so their lists can change length. Answered with `Done`; the maps then say they have room.
     GrowWorldMaps,
+    /// Adds the world map module's save patch to the project, or takes it away: with it a world holds more nodes
+    /// and paths than the save file has flags for. Experimental, and for the USA game. Answered with `Done`; the
+    /// maps then say whether they have more.
+    SetWorldMapSavePatch {
+        on: bool,
+    },
     /// What NCPatcher configuration the project has, so a legacy one can be offered for migration before a build.
     BuildConfig,
     /// Converts a legacy `ncpatcher.json` to `ncpatcher.yaml`, leaving the original where it is.

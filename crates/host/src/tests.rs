@@ -2055,6 +2055,40 @@ fn a_real_projects_world_maps_grow_with_the_module() {
     }
     session.handle(Request::WriteWorldMaps { maps: maps.clone() }).unwrap();
     assert_eq!(session.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(maps));
+    if std::env::var_os("BIGSTAR_WORLD_MAP_MORE").is_none() {
+        return;
+    }
+
+    // The save patch, for a USA project: World 1 is filled to the save file's 25 nodes and 30 paths, then node 25
+    // is joined to the start by path 30 and node 26 to that by path 31, both open from the first.
+    session.handle(Request::SetWorldMapSavePatch { on: true }).unwrap();
+    let Response::WorldMaps(mut maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    assert_eq!(maps.more, Some(true));
+    let world = &mut maps.worlds[0];
+    let [x, y, z] = world.nodes[0].position;
+    let animation = world.paths.last().unwrap().animation;
+    while world.nodes.len() < 25 {
+        let along = world.nodes.len() as i32 * 0x20;
+        world.nodes.push(bigstar_formats::WorldMapNode { level: 0xB9, kind: 20, position: [x + along, y, z + 0x80], ..Default::default() });
+    }
+    world.paths.resize(30, bigstar_formats::WorldMapPath { animation, cost: 0, bits: 0 });
+    for from in [0, 25] {
+        let (node, path) = (world.nodes.len() as u8, world.paths.len() as u8);
+        world.nodes.push(bigstar_formats::WorldMapNode {
+            level: 0xB9,
+            kind: 20,
+            position: [x - 0x40 * (i32::from(node) - 24), y, z],
+            ..Default::default()
+        });
+        world.paths.push(bigstar_formats::WorldMapPath { animation, cost: 0, bits: 0 });
+        world.nodes[from].exits.push(bigstar_formats::WorldMapExit { destination: node, path, bits: 3 });
+        world.nodes[node as usize].exits.push(bigstar_formats::WorldMapExit { destination: from as u8, path, bits: 1 | 0x40 });
+        *world.nodes[0].reveal_paths[0].iter_mut().find(|path| **path == 0).unwrap() = path;
+    }
+    session.handle(Request::WriteWorldMaps { maps: maps.clone() }).unwrap();
+    assert_eq!(session.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(maps));
+    // What only the patch makes room for keeps it on.
+    assert!(session.handle(Request::SetWorldMapSavePatch { on: false }).is_err());
 }
 
 /// A real ROM, named by `BIGSTAR_NSMB_ROM`, uploaded and downloaded in pieces of the size frontends send: untouched, it

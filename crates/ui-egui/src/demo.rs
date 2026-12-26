@@ -194,7 +194,7 @@ fn demo_world_maps() -> bigstar_formats::WorldMaps {
             files: Vec::new(),
         }
     };
-    WorldMaps { worlds: (0..8).map(world).collect(), room: Some(false) }
+    WorldMaps { worlds: (0..8).map(world).collect(), room: Some(false), more: None }
 }
 
 /// A version 1 banner: a round 32×32 icon in three colours and six titles.
@@ -1212,6 +1212,11 @@ impl DemoConnection {
             }
             Request::GrowWorldMaps => {
                 self.world_maps.room = Some(true);
+                self.world_maps.more = Some(false);
+                Ok(Response::Done)
+            }
+            Request::SetWorldMapSavePatch { on } => {
+                self.world_maps.more = Some(on);
                 Ok(Response::Done)
             }
             Request::GetTextures { ids } => Ok(Response::Textures(ids.iter().filter_map(|id| self.textures.get(id).cloned()).collect())),

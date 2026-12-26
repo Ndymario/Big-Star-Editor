@@ -59,6 +59,7 @@ enum Pending {
     WorldMaps,
     WorldMapsWrite,
     WorldMapsGrow,
+    WorldMapsMore(bool),
     TilesetResources,
     BuildConfig,
     Migrate,
@@ -214,6 +215,8 @@ pub struct Session {
     pub world_maps_saved: bool,
     /// The host turned the project's world map module on.
     pub world_maps_grown: bool,
+    /// The host added the world map module's save patch (`true`) or took it away.
+    pub world_maps_more: Option<bool>,
     /// Grows when the project goes, so a document of the old one is told apart.
     pub project_epoch: u64,
     /// A level's tilesets and backgrounds as files, once asked for.
@@ -287,6 +290,7 @@ impl Session {
             world_maps: None,
             world_maps_saved: false,
             world_maps_grown: false,
+            world_maps_more: None,
             project_epoch: 0,
             tileset_resources: None,
             build: BuildState::default(),
@@ -665,6 +669,11 @@ impl Session {
         self.request(Request::GrowWorldMaps, Pending::WorldMapsGrow);
     }
 
+    /// Asks for the world map module's save patch to be added or taken away; `world_maps_more` says when it is.
+    pub fn set_world_map_save_patch(&mut self, on: bool) {
+        self.request(Request::SetWorldMapSavePatch { on }, Pending::WorldMapsMore(on));
+    }
+
     pub fn write_world_maps(&mut self, maps: bigstar_formats::WorldMaps) {
         self.request(Request::WriteWorldMaps { maps: Box::new(maps) }, Pending::WorldMapsWrite);
     }
@@ -893,6 +902,7 @@ impl Session {
             (Pending::BannerWrite, Response::Done) => self.note_saved(),
             (Pending::WorldMaps, Response::WorldMaps(maps)) => self.world_maps = Some(*maps),
             (Pending::WorldMapsGrow, Response::Done) => self.world_maps_grown = true,
+            (Pending::WorldMapsMore(on), Response::Done) => self.world_maps_more = Some(on),
             (Pending::WorldMapsWrite, Response::Done) => {
                 self.world_maps_saved = true;
                 self.note_saved();
@@ -1045,6 +1055,7 @@ impl Session {
         self.world_maps = None;
         self.world_maps_saved = false;
         self.world_maps_grown = false;
+        self.world_maps_more = None;
         self.undownloaded = false;
         self.downloading = None;
         self.level_list = LevelListing::default();

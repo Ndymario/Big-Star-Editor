@@ -551,6 +551,11 @@ impl Workspace {
         {
             doc.note_room();
         }
+        if let Some(on) = session.world_maps_more.take()
+            && let Some((doc, _)) = &mut self.world_maps
+        {
+            doc.note_more(on);
+        }
         let world_maps = self.world_maps.is_some();
         let files = &self.files;
         let tilesets = &self.tilesets;
@@ -932,6 +937,9 @@ impl TabViewer for Viewer<'_, '_> {
                 let shown = crate::world_map::show(ui, doc, view, levels, self.services, &key);
                 if shown.grow {
                     self.session.grow_world_maps();
+                }
+                if let Some(on) = shown.more {
+                    self.session.set_world_map_save_patch(on);
                 }
                 if shown.save {
                     self.session.write_world_maps(doc.maps.clone());

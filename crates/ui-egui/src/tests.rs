@@ -3245,6 +3245,23 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     harness.run();
     assert_eq!(nodes(&harness), before);
 
+    // The module's save patch makes room for more of both, and can be taken away again.
+    harness.state_mut().workspace.world_maps.as_mut().unwrap().1.picked = None;
+    harness.run();
+    let most = |harness: &Harness<'static, BigStarApp>| harness.state().workspace.world_maps.as_ref().unwrap().0.maps.most();
+    assert_eq!(most(&harness), (25, 30));
+    harness.get_by_label("Allow 50 nodes and 60 paths (experimental)").click();
+    harness.run();
+    harness.run();
+    harness.run();
+    assert_eq!(most(&harness), (50, 60));
+    assert!(!harness.state().workspace.world_maps.as_ref().unwrap().0.dirty(), "the save patch is not an edit");
+    harness.get_by_label("Go back to 25 nodes and 30 paths").click();
+    harness.run();
+    harness.run();
+    harness.run();
+    assert_eq!(most(&harness), (25, 30));
+
     // A trackpad's two fingers pan the map and leave its zoom; with Cmd (Ctrl elsewhere) they zoom about the pointer.
     let spot = |harness: &Harness<'_, BigStarApp>, x: i32| harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(x, 0);
     let scroll = |harness: &Harness<'_, BigStarApp>, delta: Vec2, modifiers: Modifiers| {

@@ -1126,6 +1126,10 @@ fn world_maps_grow_into_new_tables_after_the_overlay() {
     let mut crowded = maps.clone();
     crowded.worlds[0].nodes.resize(26, WorldMapNode::default());
     assert!(grow_world_maps(&overlay, base, &crowded).is_err());
+    // The save patch makes room for more.
+    crowded.more = Some(true);
+    let more = grow_world_maps(&overlay, base, &crowded).unwrap();
+    assert_eq!(parse_world_maps(&more.image, base).unwrap().worlds[0].nodes.len(), 26);
     let mut astray = maps.clone();
     astray.worlds[0].routes[0][0].path = 9;
     assert!(grow_world_maps(&overlay, base, &astray).is_err());
