@@ -271,13 +271,15 @@ fn facings(places: &[Vec<i32>; 3]) -> Option<Vec<usize>> {
 
 /// `original`, a world's `move` file, with the walk of each animation replaced by `moves`: the place at every frame,
 /// so a walk with more places takes longer. A walk whose places are as they were is left exactly as it was; one that
-/// changed faces the way it goes, in the four directions the game's maps use. Written for the same number of
-/// animations, in the same order, with their names.
+/// changed faces the way it goes, in the four directions the game's maps use. The animations keep their order and
+/// their names; walks given past the last of them are added as new animations, made like the first.
 pub fn write_nsbca_paths(original: &[u8], moves: &[Vec<[f32; 3]>]) -> Result<Vec<u8>> {
     let mut file = read(original)?;
-    if moves.len() != file.walks.len() {
-        return Err(bad("it does not hold as many walks as were given"));
+    if moves.len() < file.walks.len() {
+        return Err(bad("it holds more walks than were given"));
     }
+    let added = moves.len() - file.walks.len();
+    add_walks(&mut file, added)?;
     for (walk, points) in file.walks.iter_mut().zip(moves) {
         let fixed = |axis: usize| -> Result<Vec<i32>> {
             points
@@ -309,6 +311,56 @@ pub fn write_nsbca_paths(original: &[u8], moves: &[Vec<[f32; 3]>]) -> Result<Vec
         walk.places = places;
     }
     write(&file)
+}
+
+/// Adds `count` animations to the end of the file's list, each like the first and with no places yet.
+fn add_walks(file: &mut MoveFile, count: usize) -> Result<()> {
+    let (Some(first), true) = (file.walks.first(), count > 0) else { return Ok(()) };
+    let known = file.walks.len();
+    let template = Walk {
+        kept: first.kept.clone(),
+        flags: first.flags,
+        joint: first.joint.clone(),
+        places: Default::default(),
+        turns: first.turns.as_ref().map(|_| Vec::new()),
+    };
+    // The list: a count and its size, a node of the name search for each entry and one more, then offsets and names.
+    let list = file.section + 8;
+    let names = file.offsets + 4 * known;
+    if file.start.len() != names + 16 * known || known + count > 0xff {
+        return Err(bad("its list of animations has no room that is understood"));
+    }
+    let old = Bytes(&file.start);
+    let grown = |at: usize, by: usize| -> Result<[u8; 2]> { Ok((old.u16(at)? + by as u16).to_le_bytes()) };
+    let mut start = old.slice(0, list)?.to_vec();
+    start.extend([*old.slice(list, 1)?.first().unwrap_or(&0), (known + count) as u8]);
+    start.extend(grown(list + 2, 24 * count)?);
+    start.extend_from_slice(old.slice(list + 4, 2)?);
+    start.extend(grown(list + 6, 4 * count)?);
+    start.extend_from_slice(old.slice(list + 8, 4 * (known + 1))?);
+    // shortcut: the added names are not put in the name search, as the game plays a walk by its number; build the
+    // search's nodes if something ever has to find one by name.
+    start.resize(start.len() + 4 * count, 0);
+    start.extend_from_slice(old.slice(file.offsets - 4, 2)?);
+    start.extend(grown(file.offsets - 2, 4 * count)?);
+    start.extend_from_slice(old.slice(file.offsets, 4 * known)?);
+    start.resize(start.len() + 4 * count, 0);
+    start.extend_from_slice(old.slice(names, 16 * known)?);
+    for index in known..known + count {
+        let mut name = format!("added{index:02}").into_bytes();
+        name.resize(16, 0);
+        start.extend(name);
+    }
+    file.offsets += 4 * count;
+    file.start = start;
+    file.walks.extend((0..count).map(|_| Walk {
+        kept: template.kept.clone(),
+        flags: template.flags,
+        joint: template.joint.clone(),
+        places: Default::default(),
+        turns: template.turns.clone(),
+    }));
+    Ok(())
 }
 
 fn pooled_turn(turns: &mut Vec<[u8; 6]>, turn: [u8; 6]) -> usize {
@@ -377,6 +429,14 @@ mod tests {
         assert_eq!((read.turns.len(), read.walks[0].turns.as_deref(), &read.walks[1].turns), (2, Some(&[0x8001; 4][..]), &None));
         assert_eq!(read.turns[1], FACINGS[3]);
         assert_eq!(write_nsbca_paths(&written, &crate::parse_nsbca_paths(&written).unwrap()).unwrap(), written);
+
+        // A walk past the last is a new animation, and the others are as they were.
+        let mut more = moves.clone();
+        more.push(vec![[0.0, 6.0, 0.0], [0.0, 6.0, 4.0], [0.0, 6.0, 8.0]]);
+        let added = write_nsbca_paths(&file, &more).unwrap();
+        assert_eq!(crate::parse_nsbca_paths(&added).unwrap(), more);
+        assert_eq!(super::read(&added).unwrap().walks[2].turns.as_deref(), Some(&[0x8001; 3][..]));
+        assert_eq!(write_nsbca_paths(&added, &more).unwrap(), added);
 
         assert!(write_nsbca_paths(&file, &moves[..1]).is_err());
         assert!(write_nsbca_paths(&file[..150], &moves).is_err());

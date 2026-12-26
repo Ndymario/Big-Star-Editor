@@ -58,6 +58,7 @@ enum Pending {
     BannerWrite,
     WorldMaps,
     WorldMapsWrite,
+    WorldMapsGrow,
     TilesetResources,
     BuildConfig,
     Migrate,
@@ -211,6 +212,8 @@ pub struct Session {
     /// The world maps, once asked for, and whether the last ones sent were written.
     pub world_maps: Option<bigstar_formats::WorldMaps>,
     pub world_maps_saved: bool,
+    /// The host turned the project's world map module on.
+    pub world_maps_grown: bool,
     /// Grows when the project goes, so a document of the old one is told apart.
     pub project_epoch: u64,
     /// A level's tilesets and backgrounds as files, once asked for.
@@ -283,6 +286,7 @@ impl Session {
             open_world: None,
             world_maps: None,
             world_maps_saved: false,
+            world_maps_grown: false,
             project_epoch: 0,
             tileset_resources: None,
             build: BuildState::default(),
@@ -656,6 +660,11 @@ impl Session {
         }
     }
 
+    /// Asks for the project's world map module to be turned on; `world_maps_grown` says when it is.
+    pub fn grow_world_maps(&mut self) {
+        self.request(Request::GrowWorldMaps, Pending::WorldMapsGrow);
+    }
+
     pub fn write_world_maps(&mut self, maps: bigstar_formats::WorldMaps) {
         self.request(Request::WriteWorldMaps { maps: Box::new(maps) }, Pending::WorldMapsWrite);
     }
@@ -883,6 +892,7 @@ impl Session {
             (Pending::Banner, Response::Banner { bytes, target }) => self.banner = Some((bytes, target)),
             (Pending::BannerWrite, Response::Done) => self.note_saved(),
             (Pending::WorldMaps, Response::WorldMaps(maps)) => self.world_maps = Some(*maps),
+            (Pending::WorldMapsGrow, Response::Done) => self.world_maps_grown = true,
             (Pending::WorldMapsWrite, Response::Done) => {
                 self.world_maps_saved = true;
                 self.note_saved();
@@ -1034,6 +1044,7 @@ impl Session {
         self.open_world = None;
         self.world_maps = None;
         self.world_maps_saved = false;
+        self.world_maps_grown = false;
         self.undownloaded = false;
         self.downloading = None;
         self.level_list = LevelListing::default();

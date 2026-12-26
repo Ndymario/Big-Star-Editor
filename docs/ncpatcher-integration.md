@@ -8,7 +8,8 @@ itself, invoke a shell, or change the editor process's working directory.
 
 A Big Star project is an NCPatcher project directory: one with an
 `ncpatcher.yaml` (or `.yml`), and `modules/`. Big Star writes no project file of
-its own. `ncpatcher.yaml` need name no input ROM -- where the clean ROM lies
+its own, and changes `ncpatcher.yaml` only to add its world map module to `modules.enabled` when asked
+(see [project-format.md](project-format.md#world-maps)). `ncpatcher.yaml` need name no input ROM -- where the clean ROM lies
 differs from machine to machine -- so the editor keeps it in the project's
 `.bigstar/workspace.json` and passes it as `--rom` on every command that reads
 the configuration. NCPatcher accepts a `rom:` section without `file` or `dir`

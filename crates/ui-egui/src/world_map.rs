@@ -1,11 +1,15 @@
 //! The world map editor: the eight worlds' nodes, the paths between them and what stands beside them, on a map seen
 //! from above, with the picked thing's fields in a panel.
 //!
-//! The game's tables keep their sizes, so nothing here adds or removes a node, a path or an exit; every edit changes a
-//! field of a record that is already there. The map is a diagram: nodes are where the game puts them, but a path is
-//! drawn straight between its ends, since the curve walked along it is an animation in the world's model files.
+//! The game's tables keep their sizes, so in a ROM every edit changes a field of a record that is already there. A
+//! project that turns on its world map module has the tables written anew by its build, and there nodes, paths,
+//! exits, signs, buildings and the steps of a route are added and removed too, up to what the game has room for.
 
-use bigstar_formats::{ModelMesh, WORLD_MAP_NO_LEVEL, WorldMap, WorldMapMarker, WorldMapNode, WorldMaps};
+use bigstar_formats::{
+    ModelMesh, WORLD_MAP_MAX_BUILDINGS, WORLD_MAP_MAX_EXITS, WORLD_MAP_MAX_NODES, WORLD_MAP_MAX_PATHS, WORLD_MAP_MAX_ROUTES, WORLD_MAP_MAX_SIGNS,
+    WORLD_MAP_MAX_STEPS, WORLD_MAP_MAX_TOAD_HOUSES, WORLD_MAP_NO_LEVEL, WorldMap, WorldMapExit, WorldMapMarker, WorldMapNode, WorldMapPath,
+    WorldMapStep, WorldMaps,
+};
 use bigstar_protocol::LevelGroup;
 use egui::{Align2, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
@@ -46,6 +50,12 @@ impl WorldMapDoc {
 
     pub fn dirty(&self) -> bool {
         self.maps != self.saved || !self.files.is_empty()
+    }
+
+    /// The host turned the project's world map module on: the lists can change length.
+    pub fn note_room(&mut self) {
+        self.maps.room = Some(true);
+        self.saved.room = Some(true);
     }
 
     /// The host wrote what Save sent.
@@ -99,6 +109,8 @@ pub struct WorldMapView {
     pub show_model: bool,
     /// Whether the paths only Bowser Jr. takes are drawn.
     pub show_routes: bool,
+    /// The node the picked node's panel offers to join it to.
+    join_to: u8,
     /// The files asked for, and by path the models that came of them and the curves paths are walked by, by
     /// animation number.
     asked: std::collections::HashSet<String>,
@@ -255,6 +267,7 @@ impl Default for WorldMapView {
             tilt: 55.0,
             show_model: true,
             show_routes: true,
+            join_to: 0,
             asked: Default::default(),
             models: Default::default(),
             curves: Default::default(),
@@ -458,6 +471,112 @@ fn marker_mut(world: &mut WorldMap, picked: Picked) -> Option<&mut WorldMapMarke
         Picked::ToadHouse(index) => world.toad_houses.get_mut(index),
         _ => None,
     }
+}
+
+/// What a panel asks for that changes how long a list is.
+enum Change {
+    /// A new path between two nodes, with an exit at each end.
+    Join(usize, usize),
+    RemoveNode(usize),
+    RemovePath(usize),
+    RemoveMarker(Picked),
+}
+
+/// A number that named one of a list, after entry `removed` left it; `None` when it named that entry.
+fn renumbered<N: Copy + Into<i64> + TryFrom<i64>>(value: N, removed: usize) -> Option<N> {
+    let (value, removed) = (value.into(), removed as i64);
+    N::try_from(value - i64::from(value > removed)).ok().filter(|_| value != removed)
+}
+
+/// Takes node `index` out of the world, with the exits that led to it and what stood on it. Every later node moves
+/// down a number, so whatever names a node is renumbered; what named this one names the start instead.
+fn remove_node(world: &mut WorldMap, index: usize) {
+    if index == 0 || index >= world.nodes.len() {
+        return;
+    }
+    world.nodes.remove(index);
+    for node in &mut world.nodes {
+        node.exits.retain_mut(|exit| renumbered(exit.destination, index).map(|to| exit.destination = to).is_some());
+        node.camera_node = renumbered(node.camera_node, index).unwrap_or(0);
+        for focus in &mut node.reveal_focus {
+            *focus = renumbered(*focus, index).unwrap_or(0);
+        }
+    }
+    for [node, _] in &mut world.roaming {
+        *node = renumbered(*node, index).unwrap_or(0);
+    }
+    for markers in [&mut world.buildings, &mut world.toad_houses] {
+        markers.retain_mut(|marker| renumbered(marker.index, index).map(|node| marker.index = node).is_some());
+    }
+}
+
+/// Takes path `index` out of the world, with the exits, signs and route steps that used it. Its walk stays in the
+/// world's `move` file, played by nothing.
+fn remove_path(world: &mut WorldMap, index: usize) {
+    if index == 0 || index >= world.paths.len() {
+        return;
+    }
+    world.paths.remove(index);
+    for node in &mut world.nodes {
+        node.exits.retain_mut(|exit| renumbered(exit.path, index).map(|path| exit.path = path).is_some());
+        for set in &mut node.reveal_paths {
+            // A set ends at its first 0, so what is left closes up.
+            let mut kept: Vec<u8> = set.iter().filter(|path| **path != 0).filter_map(|path| renumbered(*path, index)).collect();
+            kept.resize(set.len(), 0);
+            set.copy_from_slice(&kept);
+        }
+    }
+    world.signs.retain_mut(|sign| renumbered(sign.index, index).map(|path| sign.index = path).is_some());
+    for route in &mut world.routes {
+        route.retain_mut(|step| renumbered(step.path, index).map(|path| step.path = path).is_some());
+    }
+}
+
+/// The straight walk from one node to another: a place for every frame, at the pace the game's own walks keep and
+/// the height `above` the ground they keep.
+fn straight_walk(from: [i32; 3], to: [i32; 3], above: f32) -> Vec<[f32; 3]> {
+    let [across, along] = [(to[0] - from[0]) as f32, (to[2] - from[2]) as f32];
+    // The game's walks cover 64 units in 25 frames.
+    let frames = ((across.hypot(along) * 25.0 / 64.0).round() as usize).clamp(2, bigstar_formats::NSBCA_MAX_FRAMES);
+    (0..frames)
+        .map(|frame| {
+            let part = frame as f32 / (frames - 1) as f32;
+            [from[0] as f32 + across * part, from[1] as f32 + above + (to[1] - from[1]) as f32 * part, from[2] as f32 + along * part]
+        })
+        .collect()
+}
+
+/// Joins nodes `from` and `to` by a new path that plays walk `animation`, with an exit at each end: the one at
+/// `from` by the direction `to` lies in, the one back the other way along the same walk. Returns the path's number.
+fn join(world: &mut WorldMap, from: usize, to: usize, animation: u8) -> Option<usize> {
+    let (a, b) = (world.nodes.get(from)?.position, world.nodes.get(to)?.position);
+    let room = |node: usize| world.nodes.get(node).is_some_and(|node| node.exits.len() < WORLD_MAP_MAX_EXITS);
+    if from == to || world.paths.len() >= WORLD_MAP_MAX_PATHS || !room(from) || !room(to) {
+        return None;
+    }
+    // 0 down (towards the viewer), 1 right, 2 up, 3 left: the way the other node lies, or when an exit of the node
+    // already goes that way, the way it lies along the other axis.
+    let direction = |world: &WorldMap, node: usize, across: i32, along: i32| -> u16 {
+        let sideways = if across > 0 { 1 } else { 3 };
+        let lengthways = if along > 0 { 0 } else { 2 };
+        let ways = if across.abs() >= along.abs() { [sideways, lengthways] } else { [lengthways, sideways] };
+        let taken = |way: &u16| world.nodes.get(node).is_some_and(|node| node.exits.iter().any(|exit| exit.bits & 0x13 == *way));
+        ways.into_iter().find(|way| !taken(way)).unwrap_or(ways[0])
+    };
+    let (across, along) = (b[0] - a[0], b[2] - a[2]);
+    let (there, back) = (direction(world, from, across, along), direction(world, to, -across, -along));
+    let path = world.paths.len();
+    world.paths.push(WorldMapPath { animation, cost: 0, bits: 0 });
+    world.nodes.get_mut(from)?.exits.push(WorldMapExit { destination: to as u8, path: path as u8, bits: there });
+    world.nodes.get_mut(to)?.exits.push(WorldMapExit { destination: from as u8, path: path as u8, bits: back | 0x40 });
+    Some(path)
+}
+
+/// A node added beside the last one: a junction that opens no level, to be moved and joined.
+fn add_node(world: &mut WorldMap) -> usize {
+    let [x, y, z] = world.nodes.last().map_or([0; 3], |node| node.position);
+    world.nodes.push(WorldMapNode { level: WORLD_MAP_NO_LEVEL, kind: 20, position: [x, y, z + 64], ..Default::default() });
+    world.nodes.len() - 1
 }
 
 fn index_of(picked: Picked) -> usize {
@@ -822,7 +941,7 @@ fn position_fields(ui: &mut Ui, position: &mut [i32; 3], fixed_point: bool) {
     }
 }
 
-fn node_panel(ui: &mut Ui, world: &mut WorldMap, index: usize, levels: &[(u16, String)]) {
+fn node_panel(ui: &mut Ui, world: &mut WorldMap, index: usize, levels: &[(u16, String)], room: bool, join_to: &mut u8, change: &mut Option<Change>) {
     let (nodes, paths) = (world.nodes.len(), world.paths.len());
     let Some(node) = world.nodes.get_mut(index) else { return };
     controls::title(ui, &tr!("world_map.node_title", index, kind = kind_name(node.kind)));
@@ -851,6 +970,7 @@ fn node_panel(ui: &mut Ui, world: &mut WorldMap, index: usize, levels: &[(u16, S
         if node.exits.is_empty() {
             ui.weak(tr!("world_map.no_exits"));
         }
+        let mut removed = None;
         for (number, exit) in node.exits.iter_mut().enumerate() {
             ui.push_id(number, |ui| {
                 fields(ui, "world-map-exit", |ui| {
@@ -864,7 +984,23 @@ fn node_panel(ui: &mut Ui, world: &mut WorldMap, index: usize, levels: &[(u16, S
                     });
                 });
                 bit_fields(ui, &mut exit.bits, &EXIT_BITS);
+                if room && Button::new(tr!("world_map.remove_exit")).small().show(ui).clicked() {
+                    removed = Some(number);
+                }
                 ui.separator();
+            });
+        }
+        if let Some(number) = removed {
+            node.exits.remove(number);
+        }
+        if room {
+            ui.horizontal(|ui| {
+                ui.label(tr!("world_map.join_to"));
+                index_field(ui, join_to, nodes);
+                let can = usize::from(*join_to) != index && paths < WORLD_MAP_MAX_PATHS && node.exits.len() < WORLD_MAP_MAX_EXITS;
+                if Button::new(tr!("world_map.join")).enabled(can).show(ui).on_hover_text(tr!("world_map.join_tip")).clicked() {
+                    *change = Some(Change::Join(index, (*join_to).into()));
+                }
             });
         }
     });
@@ -886,9 +1022,16 @@ fn node_panel(ui: &mut Ui, world: &mut WorldMap, index: usize, levels: &[(u16, S
             });
         }
     });
+    // The start stays: the game puts the player on node 0.
+    if room && index > 0 {
+        ui.add_space(6.0);
+        if Button::new(tr!("world_map.remove_node")).show(ui).on_hover_text(tr!("world_map.remove_node_tip")).clicked() {
+            *change = Some(Change::RemoveNode(index));
+        }
+    }
 }
 
-fn path_panel(ui: &mut Ui, world: &mut WorldMap, index: usize) {
+fn path_panel(ui: &mut Ui, world: &mut WorldMap, index: usize, room: bool, change: &mut Option<Change>) {
     let users: Vec<String> = world
         .nodes
         .iter()
@@ -928,9 +1071,16 @@ fn path_panel(ui: &mut Ui, world: &mut WorldMap, index: usize) {
             ui.label(user);
         }
     });
+    // Path 0 stays: that number ends the game's lists of paths.
+    if room && index > 0 {
+        ui.add_space(6.0);
+        if Button::new(tr!("world_map.remove_path")).show(ui).on_hover_text(tr!("world_map.remove_path_tip")).clicked() {
+            *change = Some(Change::RemovePath(index));
+        }
+    }
 }
 
-fn marker_panel(ui: &mut Ui, world: &mut WorldMap, picked: Picked) {
+fn marker_panel(ui: &mut Ui, world: &mut WorldMap, picked: Picked, room: bool, change: &mut Option<Change>) {
     let (nodes, paths) = (world.nodes.len(), world.paths.len());
     let Some(marker) = marker_mut(world, picked) else { return };
     let (title, of, count, first) = match picked {
@@ -949,12 +1099,37 @@ fn marker_panel(ui: &mut Ui, world: &mut WorldMap, picked: Picked) {
     if matches!(picked, Picked::Building(_)) {
         ui.weak(tr!("world_map.building_tip"));
     }
+    if room {
+        ui.add_space(6.0);
+        if Button::new(tr!("world_map.remove_marker")).show(ui).clicked() {
+            *change = Some(Change::RemoveMarker(picked));
+        }
+    }
 }
 
 /// The panel with nothing picked: what belongs to the whole world, and every node and path by number, since a path no
 /// exit takes cannot be picked on the map.
-fn world_panel(ui: &mut Ui, world: &mut WorldMap, picked: &mut Option<Picked>) {
+/// `room` is whether the lists may change length, as the host says: `None` in a ROM. Returns whether the project's
+/// world map module is asked for; `clean` is whether there is nothing unsaved, which it waits for.
+fn world_panel(ui: &mut Ui, world: &mut WorldMap, picked: &mut Option<Picked>, room: Option<bool>, clean: bool) -> bool {
     let nodes = world.nodes.len();
+    let mut grow = false;
+    controls::section(ui, tr!("world_map.room"), |ui| match room {
+        None => {
+            ui.weak(tr!("world_map.room_rom"));
+        }
+        Some(false) => {
+            ui.weak(tr!("world_map.room_off"));
+            let button = Button::new(tr!("world_map.room_turn_on")).enabled(clean);
+            grow =
+                button.show(ui).on_hover_text(tr!("world_map.room_turn_on_tip")).on_disabled_hover_text(tr!("world_map.room_save_first")).clicked();
+        }
+        Some(true) => {
+            ui.weak(tr!("world_map.room_on", nodes = WORLD_MAP_MAX_NODES, paths = WORLD_MAP_MAX_PATHS));
+        }
+    });
+    ui.add_space(6.0);
+    let room = room == Some(true);
     controls::section(ui, tr!("world_map.roaming"), |ui| {
         for (number, enemy) in world.roaming.iter_mut().enumerate() {
             let [node, kind] = enemy;
@@ -982,6 +1157,16 @@ fn world_panel(ui: &mut Ui, world: &mut WorldMap, picked: &mut Option<Picked>) {
                 *picked = Some(Picked::Node(index));
             }
         }
+        if room
+            && Button::new(tr!("world_map.add_node"))
+                .small()
+                .enabled(nodes < WORLD_MAP_MAX_NODES)
+                .show(ui)
+                .on_hover_text(tr!("world_map.add_node_tip"))
+                .clicked()
+        {
+            *picked = Some(Picked::Node(add_node(world)));
+        }
     });
     controls::group(ui, "world-map-paths", tr_n!("world_map.paths", world.paths.len()), false, |ui| {
         for index in 0..world.paths.len() {
@@ -989,12 +1174,40 @@ fn world_panel(ui: &mut Ui, world: &mut WorldMap, picked: &mut Option<Picked>) {
                 *picked = Some(Picked::Path(index));
             }
         }
+        if room {
+            ui.weak(tr!("world_map.add_path_tip"));
+        }
     });
-    // Each route is a list of paths taken one after another. A list keeps its length: the game's table has no room.
+    if room {
+        // Something new stands at the start, to be dragged to its place. A sign cannot be on path 0.
+        let start = world.nodes.first().map_or([0; 3], |node| node.position.map(|unit| unit * 4096));
+        ui.horizontal_wrapped(|ui| {
+            if Button::new(tr!("world_map.add_sign"))
+                .small()
+                .enabled(world.signs.len() < WORLD_MAP_MAX_SIGNS && world.paths.len() > 1)
+                .show(ui)
+                .clicked()
+            {
+                world.signs.push(WorldMapMarker { index: 1, position: start });
+                *picked = Some(Picked::Sign(world.signs.len() - 1));
+            }
+            if Button::new(tr!("world_map.add_building")).small().enabled(world.buildings.len() < WORLD_MAP_MAX_BUILDINGS).show(ui).clicked() {
+                world.buildings.push(WorldMapMarker { index: 0, position: start });
+                *picked = Some(Picked::Building(world.buildings.len() - 1));
+            }
+            if Button::new(tr!("world_map.add_toad_house")).small().enabled(world.toad_houses.len() < WORLD_MAP_MAX_TOAD_HOUSES).show(ui).clicked() {
+                world.toad_houses.push(WorldMapMarker { index: 0, position: start });
+                *picked = Some(Picked::ToadHouse(world.toad_houses.len() - 1));
+            }
+        });
+        ui.add_space(4.0);
+    }
+    // Each route is a list of paths taken one after another.
     let paths = world.paths.len();
     controls::group(ui, "world-map-routes", tr!("world_map.routes"), false, |ui| {
         for (number, route) in world.routes.iter_mut().enumerate() {
             ui.label(if number == 0 { tr!("world_map.route_first").to_owned() } else { tr!("world_map.route_after", number) });
+            let mut removed = None;
             for (index, step) in route.iter_mut().enumerate() {
                 ui.push_id((number, index), |ui| {
                     ui.horizontal(|ui| {
@@ -1004,12 +1217,54 @@ fn world_panel(ui: &mut Ui, world: &mut WorldMap, picked: &mut Option<Picked>) {
                         index_field(ui, &mut step.path, paths);
                         ui.add(controls::number(&mut step.bits).hexadecimal(2, false, true)).on_hover_text(tr!("world_map.step.bits_tip"));
                         ui.weak(step_words(step.bits));
+                        if room && Button::new("−").small().show(ui).on_hover_text(tr!("world_map.remove_step")).clicked() {
+                            removed = Some(index);
+                        }
                     });
                 });
             }
+            if let Some(index) = removed {
+                route.remove(index);
+            }
+            if room && Button::new(tr!("world_map.add_step")).small().enabled(route.len() < WORLD_MAP_MAX_STEPS).show(ui).clicked() {
+                route.push(WorldMapStep::default());
+            }
             ui.add_space(4.0);
         }
+        if room {
+            ui.horizontal(|ui| {
+                if Button::new(tr!("world_map.add_route")).small().enabled(world.routes.len() < WORLD_MAP_MAX_ROUTES).show(ui).clicked() {
+                    world.routes.push(Vec::new());
+                }
+                if Button::new(tr!("world_map.remove_route")).small().enabled(!world.routes.is_empty()).show(ui).clicked() {
+                    world.routes.pop();
+                }
+            });
+        }
     });
+    grow
+}
+
+/// Joins two nodes of the world shown by a new path, whose straight walk is added to the world's `move` file; Save
+/// sends that file with the maps.
+fn join_nodes(doc: &mut WorldMapDoc, view: &mut WorldMapView, from: usize, to: usize) -> Result<(), String> {
+    let not_ready = || tr!("world_map.blender.not_ready").to_owned();
+    let world = doc.maps.worlds.get_mut(view.world).ok_or_else(not_ready)?;
+    let file_path = world_files(world, view.world).moves;
+    let (walks, file) = view.curves.get(&file_path).zip(view.move_files.get(&file_path)).ok_or_else(not_ready)?;
+    let ends = world.nodes.get(from).zip(world.nodes.get(to)).map(|(from, to)| (from.position, to.position)).ok_or_else(not_ready)?;
+    let animation = u8::try_from(walks.len()).map_err(|_| tr!("world_map.join_full").to_owned())?;
+    // The game's walks run a little above the ground the nodes are on.
+    let above = walks.first().and_then(|walk| walk.first()).zip(world.nodes.first()).map_or(0.0, |(place, node)| place[1] - node.position[1] as f32);
+    let mut walks = walks.clone();
+    walks.push(straight_walk(ends.0, ends.1, above));
+    let written = bigstar_formats::write_nsbca_paths(file, &walks).map_err(|error| error.message)?;
+    let path = join(world, from, to, animation).ok_or_else(|| tr!("world_map.join_full").to_owned())?;
+    doc.files.insert(file_path.clone(), written.clone());
+    view.move_files.insert(file_path.clone(), written);
+    view.curves.insert(file_path, walks);
+    view.picked = Some(Picked::Path(path));
+    Ok(())
 }
 
 /// The editor. `levels` are the levels a node can open, from [`level_choices`]. Returns whether Save was pressed.
@@ -1105,6 +1360,8 @@ pub struct Shown {
     pub files: Vec<(String, Vec<u8>)>,
     /// Something to tell the person: how it went, or what went wrong.
     pub said: Option<Result<String, String>>,
+    /// The project's world map module is to be turned on.
+    pub grow: bool,
 }
 
 /// `key` names the open ROM or project where files for it are kept.
@@ -1119,6 +1376,8 @@ pub fn show(
     let before = doc.maps.clone();
     let mut save = false;
     let mut blender = None;
+    let (room, clean) = (doc.maps.room, !doc.dirty());
+    let (mut grow, mut change) = (false, None);
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let button = Button::new(tr!("common.save")).with_icon(icons::SAVE).enabled(doc.dirty());
@@ -1173,14 +1432,38 @@ pub fn show(
             if view.picked.is_some() && Button::new(tr!("world_map.back_to_world")).small().quiet().show(ui).clicked() {
                 view.picked = None;
             }
+            let grown = room == Some(true);
             match view.picked {
-                Some(Picked::Node(index)) => node_panel(ui, world, index, levels),
-                Some(Picked::Path(index)) => path_panel(ui, world, index),
-                Some(picked) => marker_panel(ui, world, picked),
-                None => world_panel(ui, world, &mut view.picked),
+                Some(Picked::Node(index)) => node_panel(ui, world, index, levels, grown, &mut view.join_to, &mut change),
+                Some(Picked::Path(index)) => path_panel(ui, world, index, grown, &mut change),
+                Some(picked) => marker_panel(ui, world, picked, grown, &mut change),
+                None => grow = world_panel(ui, world, &mut view.picked, room, clean),
             }
         });
     });
+    let mut joined = None;
+    if let Some(world) = doc.maps.worlds.get_mut(view.world) {
+        match change {
+            Some(Change::Join(from, to)) => joined = join_nodes(doc, view, from, to).err().map(Err),
+            Some(Change::RemoveNode(index)) => remove_node(world, index),
+            Some(Change::RemovePath(index)) => remove_path(world, index),
+            Some(Change::RemoveMarker(picked)) => {
+                let index = index_of(picked);
+                let list = match picked {
+                    Picked::Sign(_) => &mut world.signs,
+                    Picked::Building(_) => &mut world.buildings,
+                    _ => &mut world.toad_houses,
+                };
+                if index < list.len() {
+                    list.remove(index);
+                }
+            }
+            None => {}
+        }
+        if matches!(change, Some(Change::RemoveNode(_) | Change::RemovePath(_) | Change::RemoveMarker(_))) {
+            view.picked = None;
+        }
+    }
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| canvas(ui, doc, view));
 
     // Everything a frame changed is one undo step, which stays open while the pointer is held: a drag, on the map or
@@ -1212,13 +1495,59 @@ pub fn show(
         doc.sent = Some(doc.maps.clone());
     }
     let files = if save { std::mem::take(&mut doc.files).into_iter().collect() } else { Vec::new() };
-    Shown { save, files, said }
+    Shown { save, files, said: said.or(joined), grow }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bigstar_protocol::{AreaSummary, LevelSummary};
+
+    #[test]
+    fn nodes_and_paths_are_joined_and_removed_with_what_names_them() {
+        let node = |x: i32, exits: Vec<WorldMapExit>| WorldMapNode { position: [x, 0, 0], exits, ..Default::default() };
+        let exit = |destination: u8, path: u8| WorldMapExit { destination, path, bits: 1 };
+        let mut world = WorldMap {
+            nodes: vec![node(0, vec![exit(1, 0)]), node(64, vec![exit(2, 1)]), node(128, vec![exit(1, 1)])],
+            paths: vec![WorldMapPath::default(); 2],
+            signs: vec![WorldMapMarker { index: 1, position: [0; 3] }],
+            buildings: vec![WorldMapMarker { index: 2, position: [0; 3] }],
+            roaming: [[2, 0], [1, 1]],
+            routes: vec![vec![WorldMapStep { path: 1, bits: 0 }, WorldMapStep { path: 0, bits: 0 }]],
+            ..Default::default()
+        };
+        world.nodes[0].reveal_paths[0] = [1, 2, 0, 0];
+        // A node above the start is joined to it: up from the start, and back down the same walk.
+        let added = add_node(&mut world);
+        world.nodes[added].position = [0, 0, -64];
+        assert_eq!(join(&mut world, 0, added, 7), Some(2));
+        assert_eq!(world.paths[2].animation, 7);
+        assert_eq!(world.nodes[0].exits[1], WorldMapExit { destination: 3, path: 2, bits: 2 });
+        assert_eq!(world.nodes[3].exits, [WorldMapExit { destination: 0, path: 2, bits: 0x40 }]);
+        assert_eq!(join(&mut world, 0, 0, 0), None);
+        // The start already has an exit to the right, so a node down and to the right of it is reached by down.
+        world.nodes[added].position = [64, 0, 32];
+        assert_eq!(join(&mut world, 0, added, 7), Some(3));
+        assert_eq!((world.nodes[0].exits[2].bits, world.nodes[3].exits[1].bits), (0, 3 | 0x40));
+        world.nodes[0].exits.pop();
+        world.nodes[3].exits.pop();
+        world.paths.pop();
+        let walk = straight_walk([0, 0, 0], [0, 0, -64], 6.0);
+        assert_eq!((walk.len(), walk[0], walk[24]), (25, [0.0, 6.0, 0.0], [0.0, 6.0, -64.0]));
+
+        // Without path 1, what used it is gone and path 2 is path 1.
+        remove_path(&mut world, 1);
+        assert_eq!((world.paths.len(), world.signs.len(), world.routes[0].len()), (2, 0, 1));
+        assert_eq!((world.nodes[1].exits.len(), world.nodes[0].exits[1].path, world.nodes[0].reveal_paths[0]), (0, 1, [1, 0, 0, 0]));
+        // Without node 1, node 2 is node 1 and the new node is node 2.
+        remove_node(&mut world, 1);
+        assert_eq!((world.nodes.len(), world.nodes[0].exits.len(), world.nodes[0].exits[0].destination), (3, 1, 2));
+        assert_eq!((world.buildings[0].index, world.roaming), (1, [[1, 0], [0, 1]]));
+        // The start and path 0 stay.
+        remove_node(&mut world, 0);
+        remove_path(&mut world, 0);
+        assert_eq!((world.nodes.len(), world.paths.len()), (3, 2));
+    }
 
     #[test]
     fn levels_are_numbered_by_their_areas_in_file_order() {

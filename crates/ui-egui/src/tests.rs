@@ -3224,6 +3224,27 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     open(&mut harness);
     assert_eq!(bits(&harness), 0x89);
 
+    // The lists keep their lengths until the project's world map module is on; then a node can be added.
+    harness.state_mut().workspace.world_maps.as_mut().unwrap().1.picked = None;
+    harness.run();
+    assert!(harness.query_by_label("Add node").is_none());
+    harness.get_by_label("Turn on the world map module").click();
+    harness.run();
+    harness.run();
+    harness.run();
+    let nodes = |harness: &Harness<'static, BigStarApp>| harness.state().workspace.world_maps.as_ref().unwrap().0.maps.worlds[1].nodes.len();
+    let before = nodes(&harness);
+    assert!(!harness.state().workspace.world_maps.as_ref().unwrap().0.dirty(), "turning the module on is not an edit");
+    harness.get_by_label("Add node").click();
+    harness.run();
+    assert_eq!(nodes(&harness), before + 1);
+    // The button is at the foot of a long panel.
+    harness.get_by_label("Remove node").scroll_to_me();
+    harness.run();
+    harness.get_by_label("Remove node").click();
+    harness.run();
+    assert_eq!(nodes(&harness), before);
+
     // A trackpad's two fingers pan the map and leave its zoom; with Cmd (Ctrl elsewhere) they zoom about the pointer.
     let spot = |harness: &Harness<'_, BigStarApp>, x: i32| harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(x, 0);
     let scroll = |harness: &Harness<'_, BigStarApp>, delta: Vec2, modifiers: Modifiers| {

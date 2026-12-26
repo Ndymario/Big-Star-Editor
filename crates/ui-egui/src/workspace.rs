@@ -546,6 +546,11 @@ impl Workspace {
         {
             doc.note_saved();
         }
+        if std::mem::take(&mut session.world_maps_grown)
+            && let Some((doc, _)) = &mut self.world_maps
+        {
+            doc.note_room();
+        }
         let world_maps = self.world_maps.is_some();
         let files = &self.files;
         let tilesets = &self.tilesets;
@@ -925,6 +930,9 @@ impl TabViewer for Viewer<'_, '_> {
                 let name = self.session.project.as_ref().map_or("", |project| project.name.as_str());
                 let key: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
                 let shown = crate::world_map::show(ui, doc, view, levels, self.services, &key);
+                if shown.grow {
+                    self.session.grow_world_maps();
+                }
                 if shown.save {
                     self.session.write_world_maps(doc.maps.clone());
                     for (path, bytes) in shown.files {

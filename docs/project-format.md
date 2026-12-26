@@ -56,3 +56,21 @@ The ROM is a build result. Editor writes therefore go to an enabled module's `ni
 Until NCPatcher rebuilds the ROM, these writes appear as **Pending**, with the file ID the next build would assign shown as a prediction. A successful build replaces the variant's output and reloads the generated module and file documents.
 
 The Filesystem dock resolves project-level and selected-variant `files:` entries from NCPatcher's current config before module-tree offers. If NCPatcher is unavailable, it falls back to explicit-file provenance from the last manifest and does not invent prospective file IDs.
+
+## World maps
+
+The world maps are tables in overlay 8, not files. A project saves them as `bigstar_world_maps.s`, a source file the
+editor rewrites whole: by default in the active module, as `ncp_over` patches that change the game's own tables where
+they are, so no list changes length.
+
+**Turn on the world map module** in the World Maps editor makes `modules/bigstar-world-maps` and adds it to
+`modules: enabled:` in `ncpatcher.yaml`, the one line the editor ever writes there. With it the file holds the tables
+whole, as data the build places in the ARM9 binary (about 11 KB for the eight worlds), and patches only the game's
+table of worlds to point at them. No game code changes. Nodes, paths, exits, signs, buildings and route steps can then
+be added and removed, up to what the game has room for while it runs and in its save file: 25 nodes, 30 paths, 5 signs,
+4 towers and castles, 8 Toad houses and 5 routes a world. A patch file an earlier save left in another module is taken
+over and removed, so only one file patches the maps. To turn the module off, take its line out of `ncpatcher.yaml`; the
+game then reads its own tables again.
+
+A new path's walk is added to the world's `move` file as a straight line, to be reshaped in Blender. The game keeps a
+path closed until a node's list of paths to reveal names it.

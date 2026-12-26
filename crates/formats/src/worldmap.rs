@@ -23,12 +23,13 @@ const NODE_RECORD: usize = 0x0C;
 const PLACE_RECORD: usize = 0x18;
 const MARKER_RECORD: usize = 0x10;
 const EXIT_END: u8 = 0xFF;
-const MAX_EXITS: usize = 8;
-const MAX_SIGNS: usize = 5;
-const MAX_BUILDINGS: usize = 4;
-const MAX_TOAD_HOUSES: usize = 8;
-const MAX_ROUTES: usize = 5;
-const MAX_STEPS: usize = 32;
+/// What the game has room for in a world while it runs, and the most steps of a route that are read back.
+pub const WORLD_MAP_MAX_EXITS: usize = 8;
+pub const WORLD_MAP_MAX_SIGNS: usize = 5;
+pub const WORLD_MAP_MAX_BUILDINGS: usize = 4;
+pub const WORLD_MAP_MAX_TOAD_HOUSES: usize = 8;
+pub const WORLD_MAP_MAX_ROUTES: usize = 5;
+pub const WORLD_MAP_MAX_STEPS: usize = 32;
 
 /// One way out of a node. Bits 0-1 of `bits` are the direction that takes it (0 down, 1 right, 2 up, 3 left), 0x10
 /// takes it with A instead, and 0x40 walks the path's animation backwards.
@@ -204,7 +205,7 @@ impl Overlay<'_> {
     fn exit_offsets(&self, node: usize) -> Result<Vec<usize>> {
         let first = self.pointer(node)?;
         let mut offsets = Vec::new();
-        for offset in (first..).step_by(4).take(MAX_EXITS + 1) {
+        for offset in (first..).step_by(4).take(WORLD_MAP_MAX_EXITS + 1) {
             if self.reader.u8(offset)? == EXIT_END {
                 return Ok(offsets);
             }
@@ -229,13 +230,15 @@ impl Overlay<'_> {
     /// Where each route's steps start. The list of routes has no count: it ends where a word no longer points into the
     /// overlay, which is how the game's own data follows it, or at the five the game can ask for.
     fn route_offsets(&self, layout: &Layout) -> Vec<usize> {
-        (0..MAX_ROUTES).map_while(|route| self.reader.u32(layout.routes + route * 4).ok().and_then(|pointer| self.offset_of(pointer))).collect()
+        (0..WORLD_MAP_MAX_ROUTES)
+            .map_while(|route| self.reader.u32(layout.routes + route * 4).ok().and_then(|pointer| self.offset_of(pointer)))
+            .collect()
     }
 
     /// A route's steps, which end at the first whose path is [`EXIT_END`].
     fn route(&self, offset: usize) -> Result<Vec<WorldMapStep>> {
         let mut steps = Vec::new();
-        while steps.len() < MAX_STEPS && self.reader.u8(offset + steps.len() * 2)? != EXIT_END {
+        while steps.len() < WORLD_MAP_MAX_STEPS && self.reader.u8(offset + steps.len() * 2)? != EXIT_END {
             steps.push(WorldMapStep { path: self.reader.u8(offset + steps.len() * 2)?, bits: self.reader.u8(offset + steps.len() * 2 + 1)? });
         }
         Ok(steps)
@@ -270,9 +273,9 @@ impl Overlay<'_> {
             let path = layout.paths + index * 4;
             world.paths.push(WorldMapPath { animation: r.u8(path)?, cost: r.u8(path + 1)?, bits: r.u8(path + 2)? });
         }
-        world.signs = self.markers(layout.signs, 0, MAX_SIGNS)?;
-        world.buildings = self.markers(layout.buildings, -1, MAX_BUILDINGS)?;
-        world.toad_houses = self.markers(layout.toad_houses, -1, MAX_TOAD_HOUSES)?;
+        world.signs = self.markers(layout.signs, 0, WORLD_MAP_MAX_SIGNS)?;
+        world.buildings = self.markers(layout.buildings, -1, WORLD_MAP_MAX_BUILDINGS)?;
+        world.toad_houses = self.markers(layout.toad_houses, -1, WORLD_MAP_MAX_TOAD_HOUSES)?;
         for (i, slot) in world.roaming.iter_mut().flatten().enumerate() {
             *slot = r.u8(layout.roaming + i)?;
         }
@@ -492,12 +495,12 @@ pub fn grow_world_maps(overlay: &[u8], ram_address: u32, maps: &WorldMaps) -> Re
         let limits = [
             (world.nodes.len(), 1, WORLD_MAP_MAX_NODES, "nodes"),
             (world.paths.len(), 1, WORLD_MAP_MAX_PATHS, "paths"),
-            (world.signs.len(), 0, MAX_SIGNS, "signs"),
-            (world.buildings.len(), 0, MAX_BUILDINGS, "towers and castles"),
-            (world.toad_houses.len(), 0, MAX_TOAD_HOUSES, "Toad houses"),
-            (world.routes.len(), 0, MAX_ROUTES, "routes"),
-            (world.nodes.iter().map(|node| node.exits.len()).max().unwrap_or(0), 0, MAX_EXITS, "exits on a node"),
-            (world.routes.iter().map(Vec::len).max().unwrap_or(0), 0, MAX_STEPS, "steps in a route"),
+            (world.signs.len(), 0, WORLD_MAP_MAX_SIGNS, "signs"),
+            (world.buildings.len(), 0, WORLD_MAP_MAX_BUILDINGS, "towers and castles"),
+            (world.toad_houses.len(), 0, WORLD_MAP_MAX_TOAD_HOUSES, "Toad houses"),
+            (world.routes.len(), 0, WORLD_MAP_MAX_ROUTES, "routes"),
+            (world.nodes.iter().map(|node| node.exits.len()).max().unwrap_or(0), 0, WORLD_MAP_MAX_EXITS, "exits on a node"),
+            (world.routes.iter().map(Vec::len).max().unwrap_or(0), 0, WORLD_MAP_MAX_STEPS, "steps in a route"),
         ];
         if let Some((count, least, most, what)) = limits.into_iter().find(|(count, least, most, _)| !(*least..=*most).contains(count)) {
             return Err(invalid(format!("World {number} has {count} {what}: the game has room for {least} to {most}")));

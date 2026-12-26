@@ -284,3 +284,59 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
     assert_eq!(walks[2], moved);
     assert_eq!(walks.len(), 24);
 }
+
+/// The world map module in a real NCPatcher project, as the desktop app runs it: turned on, then a node added to
+/// World 1 and joined to the start by a new path, and saved. `BIGSTAR_WORLD_MAP_PROJECT` names the project, which
+/// is changed where it lies, so a scratch copy; the build and the game that prove the result are run by hand.
+#[test]
+fn a_world_map_grows_in_the_app_in_a_real_project() {
+    use bigstar_ui_egui::{BigStarApp, MemoryServices};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    let Some(project) = std::env::var_os("BIGSTAR_WORLD_MAP_PROJECT").map(std::path::PathBuf::from) else { return };
+    let options = bigstar_host::HostOptions { mount_virtual_rom: false, ..Default::default() };
+    let host = Host::with_options(project.parent().unwrap(), options).unwrap();
+    let info = HostInfo { host_version: "test".to_owned(), workspace_name: host.workspace_name(), has_workspace: true };
+    let app = BigStarApp::with_connection(Box::new(MemoryServices::default()), Box::new(InProcess::spawn(host.session(), info, None)));
+    let mut harness =
+        Harness::builder().with_size(egui::Vec2::new(1900.0, 1400.0)).with_max_steps(16).build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
+    let wait = |harness: &mut Harness<'_, BigStarApp>, what: &str, done: &dyn Fn(&mut Harness<'_, BigStarApp>) -> bool| {
+        let start = Instant::now();
+        while !done(harness) {
+            let said = harness.state().session().and_then(|session| session.notice.clone());
+            assert!(start.elapsed() < Duration::from_secs(60), "timed out waiting for {what}: {said:?}");
+            harness.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&mut harness, "the host", &|h| h.state().session().is_some_and(Session::connected));
+    harness.state_mut().session_mut().unwrap().open_project(project.file_name().unwrap().to_str().unwrap());
+    wait(&mut harness, "the level list", &|h| h.query_by_label("World Maps").is_some());
+    harness.step();
+    harness.get_by_label("World Maps").click();
+    wait(&mut harness, "the worlds", &|h| h.query_by_label("Toad Houses").is_none() && h.query_by_label("World 1").is_some());
+    harness.get_all_by_label("World 1").next().unwrap().click();
+    wait(&mut harness, "the editor", &|h| h.query_by_label("Roaming enemies").is_some());
+    if harness.query_by_label("Turn on the world map module").is_some() {
+        harness.get_by_label("Turn on the world map module").click();
+    }
+    wait(&mut harness, "the module", &|h| h.query_by_label("Add node").is_some());
+    harness.get_by_label("Add node").click();
+    wait(&mut harness, "the new node's panel", &|h| h.query_by_label("Add path").is_some());
+    // The path's walk goes into the world's move file, which has to be here first.
+    wait(&mut harness, "the new path", &|h| {
+        if let Some(button) = h.query_by_label("Add path") {
+            button.click();
+        }
+        h.query_by_label("Remove path").is_some()
+    });
+    harness.get_all_by_label("Save").last().unwrap().click();
+    wait(&mut harness, "the save", &|h| {
+        h.state().session().is_some_and(|session| session.log.iter().any(|line| line.text.starts_with("Saved the world maps as")))
+    });
+    for _ in 0..40 {
+        harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

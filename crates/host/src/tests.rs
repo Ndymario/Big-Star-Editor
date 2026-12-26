@@ -2037,14 +2037,22 @@ fn a_real_projects_world_maps_grow_with_the_module() {
         return;
     }
 
-    // A node above 1-1, reached by a new path that plays the walk of the path out of the start.
+    // A node above 1-1, reached by a new path that plays the walk of the path out of the start; when the app has
+    // added a node already, its path instead. The path is open from the first: the start's list of paths says so.
     let world = &mut maps.worlds[0];
-    let (node, path) = (world.nodes.len() as u8, world.paths.len() as u8);
-    world.nodes.push(bigstar_formats::WorldMapNode { level: 0xB9, kind: 20, position: [-0x120, 0, -0x40], ..Default::default() });
-    world.paths.push(bigstar_formats::WorldMapPath { animation: 0, cost: 0, bits: 0 });
-    world.nodes[1].exits.push(bigstar_formats::WorldMapExit { destination: node, path, bits: 2 });
-    world.nodes[node as usize].exits.push(bigstar_formats::WorldMapExit { destination: 1, path, bits: 0x40 });
-    world.routes[0].push(bigstar_formats::WorldMapStep { path: 19, bits: 0x08 });
+    if world.nodes.len() == 19 {
+        let (node, path) = (world.nodes.len() as u8, world.paths.len() as u8);
+        world.nodes.push(bigstar_formats::WorldMapNode { level: 0xB9, kind: 20, position: [-0x120, 0, -0x40], ..Default::default() });
+        world.paths.push(bigstar_formats::WorldMapPath { animation: 0, cost: 0, bits: 0 });
+        world.nodes[1].exits.push(bigstar_formats::WorldMapExit { destination: node, path, bits: 2 });
+        world.nodes[node as usize].exits.push(bigstar_formats::WorldMapExit { destination: 1, path, bits: 0x40 });
+        world.routes[0].push(bigstar_formats::WorldMapStep { path: 19, bits: 0x08 });
+    }
+    let newest = world.paths.len() as u8 - 1;
+    let open = &mut world.nodes[0].reveal_paths[0];
+    if !open.contains(&newest) {
+        *open.iter_mut().find(|path| **path == 0).unwrap() = newest;
+    }
     session.handle(Request::WriteWorldMaps { maps: maps.clone() }).unwrap();
     assert_eq!(session.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(maps));
 }
