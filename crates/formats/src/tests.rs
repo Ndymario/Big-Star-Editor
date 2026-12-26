@@ -1033,7 +1033,9 @@ fn world_map_overlay(base: u32) -> Vec<u8> {
         let signs = place(&mut data, words(&[0, 0, 0, 0, 0, 0, 0, 0]));
         let buildings = place(&mut data, words(&[1, 0x20000, 0, (-0x20000i32) as u32, u32::MAX, 0, 0, 0]));
         let houses = place(&mut data, words(&[0, 0x1000, 0x2000, 0x3000, u32::MAX, 0, 0, 0]));
-        let scripts = place(&mut data, words(&[exits0]));
+        // One route of two steps; the word after the list of routes is no pointer.
+        let route = place(&mut data, vec![0, 0x20, 0, 0x14, 0xFF, 0]);
+        let scripts = place(&mut data, words(&[route, 0x0043_0d02]));
         let record = table + world as usize * 0x28;
         data[record..record + 0x20].copy_from_slice(&words(&[nodes, paths, roaming, places, signs, buildings, houses, scripts]));
         put_u16(&mut data, record + 0x20, 2);
@@ -1055,6 +1057,7 @@ fn world_maps_are_found_read_and_written_in_place() {
     assert_eq!((world.nodes[0].level, world.nodes[0].bits, world.nodes[0].position), (WORLD_MAP_NO_LEVEL, 8, [-0x160, 0, 0]));
     assert_eq!((world.nodes[1].level, world.nodes[1].kind, world.nodes[1].position), (2, 1, [0x20, 0x12, -0x40]));
     assert_eq!(world.paths[0], WorldMapPath { animation: 0, cost: 5, bits: 2 });
+    assert_eq!(world.routes, vec![vec![WorldMapStep { path: 0, bits: 0x20 }, WorldMapStep { path: 0, bits: 0x14 }]]);
     assert!(world.signs.is_empty());
     assert_eq!(world.buildings, vec![WorldMapMarker { index: 1, position: [0x20000, 0, -0x20000] }]);
     assert_eq!(world.toad_houses.len(), 1);
@@ -1071,6 +1074,7 @@ fn world_maps_are_found_read_and_written_in_place() {
     edited.worlds[2].nodes[1].exits[0].bits = 0x42;
     edited.worlds[2].paths[0].cost = 9;
     edited.worlds[2].buildings[0].position[0] = 0x30000;
+    edited.worlds[2].routes[0][1] = WorldMapStep { path: 0, bits: 0x06 };
     write_world_maps(&mut written, base, &edited).unwrap();
     assert_eq!(parse_world_maps(&written, base).unwrap(), edited);
     assert_eq!(written.len(), overlay.len());
@@ -1079,6 +1083,12 @@ fn world_maps_are_found_read_and_written_in_place() {
     let mut grown = maps.clone();
     grown.worlds[0].nodes[0].exits.push(WorldMapExit::default());
     assert!(write_world_maps(&mut written, base, &grown).is_err());
+    let mut longer = maps.clone();
+    longer.worlds[0].routes[0].push(WorldMapStep::default());
+    assert!(write_world_maps(&mut written, base, &longer).is_err());
+    let mut lost = maps.clone();
+    lost.worlds[0].routes[0][0].path = 1;
+    assert!(write_world_maps(&mut written, base, &lost).is_err());
     let mut astray = maps.clone();
     astray.worlds[0].nodes[0].exits[0].destination = 2;
     assert!(write_world_maps(&mut written, base, &astray).is_err());

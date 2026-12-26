@@ -155,7 +155,7 @@ pub(crate) fn demo_messages() -> Vec<u8> {
 
 /// Eight small worlds: a start, two levels, a junction with a Toad house off it, a tower and a castle.
 fn demo_world_maps() -> bigstar_formats::WorldMaps {
-    use bigstar_formats::{WorldMap, WorldMapExit, WorldMapMarker, WorldMapNode, WorldMapPath, WorldMaps};
+    use bigstar_formats::{WorldMap, WorldMapExit, WorldMapMarker, WorldMapNode, WorldMapPath, WorldMapStep, WorldMaps};
     let world = |number: u16| {
         // kind, level, x, z, exits as (destination, path, direction)
         type Node = (u8, u16, i32, i32, &'static [(u8, u8, u16)]);
@@ -187,6 +187,10 @@ fn demo_world_maps() -> bigstar_formats::WorldMaps {
             toad_houses: vec![marker(4, 0, -120)],
             roaming: [[2, 0], [5, 1]],
             flags: 0,
+            routes: vec![
+                vec![WorldMapStep { path: 0, bits: 0x20 }, WorldMapStep { path: 5, bits: 0x04 }],
+                vec![WorldMapStep { path: 5, bits: 0x18 }],
+            ],
             files: Vec::new(),
         }
     };

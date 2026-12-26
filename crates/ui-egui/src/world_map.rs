@@ -97,6 +97,8 @@ pub struct WorldMapView {
     pub tilt: f32,
     /// Whether the world's own model is drawn under the nodes.
     pub show_model: bool,
+    /// Whether the paths only Bowser Jr. takes are drawn.
+    pub show_routes: bool,
     /// The files asked for, and by path the models that came of them and the curves paths are walked by, by
     /// animation number.
     asked: std::collections::HashSet<String>,
@@ -252,6 +254,7 @@ impl Default for WorldMapView {
             step: "",
             tilt: 55.0,
             show_model: true,
+            show_routes: true,
             asked: Default::default(),
             models: Default::default(),
             curves: Default::default(),
@@ -358,6 +361,27 @@ const DIRECTIONS: [(u8, &str); 4] = [
     (3, key!("world_map.direction.left")),
 ];
 
+/// What Bowser Jr.'s own paths are drawn in: a purple no other path has.
+const BOWSER_JR: egui::Color32 = egui::Color32::from_rgb(200, 120, 255);
+
+/// What the bits of a route's step do, in words; the low two bits of one that enters a building are its number.
+fn step_words(bits: u8) -> String {
+    let mut words = Vec::new();
+    if bits & 0x10 != 0 {
+        words.push(tr!("world_map.step.backwards").to_owned());
+    }
+    if bits & 0x04 != 0 {
+        words.push(tr!("world_map.step.into_building", building = bits & 3));
+    }
+    if bits & 0x08 != 0 {
+        words.push(tr!("world_map.step.out_of_building").to_owned());
+    }
+    if bits & 0x20 != 0 {
+        words.push(tr!("world_map.step.peach").to_owned());
+    }
+    words.join(", ")
+}
+
 const ROAMING: [(u8, &str); 2] = [(0, key!("world_map.roaming.hammer_bro")), (1, key!("world_map.roaming.flying_block"))];
 
 /// What a level's icon shows for kinds 1 to 11: its number, then A, B and C.
@@ -449,7 +473,15 @@ fn place(world: &WorldMap, picked: Picked, tilt: Tilt) -> Option<Vec2> {
 
 /// Each path once, as the line it is drawn by: the curve the game walks it by when that is known, else straight
 /// between the nodes of the first exit that takes it.
-fn routes(world: &WorldMap, tilt: Tilt, curves: &[Vec<[f32; 3]>]) -> Vec<(usize, Vec<Vec2>)> {
+/// Whether only Bowser Jr. takes `path`: a step of one of his routes does, and no node's exit.
+fn only_bowser_jr(world: &WorldMap, path: usize) -> bool {
+    let stepped = world.routes.iter().flatten().any(|step| usize::from(step.path) == path);
+    stepped && !world.nodes.iter().flat_map(|node| &node.exits).any(|exit| usize::from(exit.path) == path)
+}
+
+/// The paths to draw, each with its line: those the nodes' exits take, and with `bowser_jr` the ones only he takes,
+/// which have a line only once the world's walks are read.
+fn routes(world: &WorldMap, tilt: Tilt, curves: &[Vec<[f32; 3]>], bowser_jr: bool) -> Vec<(usize, Vec<Vec2>)> {
     let mut found: Vec<(usize, Vec<Vec2>)> = Vec::new();
     for (index, node) in world.nodes.iter().enumerate() {
         for exit in &node.exits {
@@ -462,6 +494,10 @@ fn routes(world: &WorldMap, tilt: Tilt, curves: &[Vec<[f32; 3]>]) -> Vec<(usize,
                 found.push((path, curve.map_or_else(|| vec![from, to], |curve| curve.iter().map(|&point| tilt.plane(point)).collect())));
             }
         }
+    }
+    for path in (0..world.paths.len()).filter(|path| bowser_jr && only_bowser_jr(world, *path)) {
+        let curve = world.paths.get(path).and_then(|record| curves.get(usize::from(record.animation))).filter(|curve| curve.len() > 1);
+        found.extend(curve.map(|curve| (path, curve.iter().map(|&point| tilt.plane(point)).collect())));
     }
     found
 }
@@ -509,7 +545,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
             let close = |(_, line): &(usize, Vec<Vec2>)| {
                 line.windows(2).any(|ends| matches!(ends, [a, b] if distance_to_segment(pointer, to_screen(*a), to_screen(*b)) <= 5.0))
             };
-            routes(world, tilt, &curves).into_iter().find(close).map(|(path, _)| Picked::Path(path))
+            routes(world, tilt, &curves, view.show_routes).into_iter().find(close).map(|(path, _)| Picked::Path(path))
         })
     };
 
@@ -641,9 +677,11 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         }
         painter.text(at, Align2::CENTER_CENTER, text, font, color);
     };
-    for (path, line) in routes(world, tilt, &curves) {
+    for (path, line) in routes(world, tilt, &curves, view.show_routes) {
         let bits = world.paths.get(path).map_or(0, |record| record.bits);
+        let his = only_bowser_jr(world, path);
         let color = match bits {
+            _ if his => BOWSER_JR,
             bits if bits & 0x02 != 0 => t.warning,
             bits if bits & 0x04 != 0 => t.success,
             bits if bits & 0x01 != 0 => t.subtle,
@@ -651,7 +689,8 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         };
         let lit = view.picked == Some(Picked::Path(path));
         let line: Vec<Pos2> = line.into_iter().map(to_screen).collect();
-        let color = if over_model && !lit { egui::Color32::WHITE.lerp_to_gamma(color, 0.35) } else { color };
+        // His paths keep their purple over the models: paled, they would pass for walked ones.
+        let color = if over_model && !lit && !his { egui::Color32::WHITE.lerp_to_gamma(color, 0.35) } else { color };
         // A pipe is not walked: the line through the air between its ends is where the view travels, so it is drawn
         // thin and broken, and named.
         let pipe = bits & 0x04 != 0;
@@ -670,6 +709,8 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         }
         if pipe {
             painter.extend(egui::Shape::dashed_line(&line, stroke, 3.0, 5.0));
+        } else if his {
+            painter.extend(egui::Shape::dashed_line(&line, stroke, 10.0, 3.0));
         } else if bits & 0x01 != 0 {
             painter.extend(egui::Shape::dashed_line(&line, stroke, 6.0, 4.0));
         } else {
@@ -677,7 +718,11 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         }
         let Some(&middle) = line.get(line.len() / 2) else { continue };
         let middle = if let [a, b] = line.as_slice() { *a + (*b - *a) / 2.0 } else { middle };
-        let name = if pipe { tr!("world_map.pipe_path", path = path) } else { path.to_string() };
+        let name = match (pipe, his) {
+            (true, _) => tr!("world_map.pipe_path", path = path),
+            (_, true) => tr!("world_map.bowser_jr_path", path = path),
+            _ => path.to_string(),
+        };
         words(middle + vec2(0.0, -8.0), name, small.clone(), if over_model { egui::Color32::WHITE } else { t.muted });
     }
 
@@ -837,6 +882,12 @@ fn path_panel(ui: &mut Ui, world: &mut WorldMap, index: usize) {
         .flat_map(|(node, record)| record.exits.iter().filter(|exit| usize::from(exit.path) == index).map(move |exit| (node, exit.destination)))
         .map(|(from, to)| tr!("world_map.path_used_by", from, to))
         .collect();
+    let steps =
+        world.routes.iter().enumerate().flat_map(|(route, steps)| steps.iter().enumerate().map(move |(step, record)| (route, step, record.path)));
+    let users: Vec<String> = users
+        .into_iter()
+        .chain(steps.filter(|(.., path)| usize::from(*path) == index).map(|(route, step, _)| tr!("world_map.path_used_by_route", route, step)))
+        .collect();
     let Some(path) = world.paths.get_mut(index) else { return };
     controls::title(ui, &tr!("world_map.path_title", index));
     fields(ui, "world-map-path", |ui| {
@@ -923,6 +974,26 @@ fn world_panel(ui: &mut Ui, world: &mut WorldMap, picked: &mut Option<Picked>) {
             if Row::new(tr!("world_map.path_title", index)).show(ui).clicked() {
                 *picked = Some(Picked::Path(index));
             }
+        }
+    });
+    // Each route is a list of paths taken one after another. A list keeps its length: the game's table has no room.
+    let paths = world.paths.len();
+    controls::group(ui, "world-map-routes", tr!("world_map.routes"), false, |ui| {
+        for (number, route) in world.routes.iter_mut().enumerate() {
+            ui.label(if number == 0 { tr!("world_map.route_first").to_owned() } else { tr!("world_map.route_after", number) });
+            for (index, step) in route.iter_mut().enumerate() {
+                ui.push_id((number, index), |ui| {
+                    ui.horizontal(|ui| {
+                        if Button::new(tr!("world_map.step.path")).show(ui).on_hover_text(tr!("world_map.step.show_tip")).clicked() {
+                            *picked = Some(Picked::Path(step.path.into()));
+                        }
+                        index_field(ui, &mut step.path, paths);
+                        ui.add(controls::number(&mut step.bits).hexadecimal(2, false, true)).on_hover_text(tr!("world_map.step.bits_tip"));
+                        ui.weak(step_words(step.bits));
+                    });
+                });
+            }
+            ui.add_space(4.0);
         }
     });
 }
@@ -1047,6 +1118,7 @@ pub fn show(
                     view.fitted = None;
                 }
                 controls::toggle(ui, &mut view.show_model, tr!("world_map.model")).on_hover_text(tr!("world_map.model_tip"));
+                controls::toggle(ui, &mut view.show_routes, tr!("world_map.bowser_jr")).on_hover_text(tr!("world_map.bowser_jr_tip"));
                 ui.label(tr!("world_map.tilt"));
                 let tilt = ui.add(controls::number(&mut view.tilt).range(20.0..=90.0).speed(0.5).max_decimals(0).suffix("°"));
                 // A view the person has not moved stays fitted as it tips.

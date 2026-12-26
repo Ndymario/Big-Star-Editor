@@ -27,6 +27,8 @@ const MAX_EXITS: usize = 8;
 const MAX_SIGNS: usize = 5;
 const MAX_BUILDINGS: usize = 4;
 const MAX_TOAD_HOUSES: usize = 8;
+const MAX_ROUTES: usize = 5;
+const MAX_STEPS: usize = 32;
 
 /// One way out of a node. Bits 0-1 of `bits` are the direction that takes it (0 down, 1 right, 2 up, 3 left), 0x10
 /// takes it with A instead, and 0x40 walks the path's animation backwards.
@@ -64,6 +66,15 @@ pub struct WorldMapPath {
     pub bits: u8,
 }
 
+/// One step of a route Bowser Jr. runs across the map: the path he takes, and how.
+/// Bit 0x10 of `bits` takes the path backwards. 0x04 has him shrink into the building whose number is the low two
+/// bits, 0x08 has him grow out of one, and 0x20 has Peach call out as the step starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldMapStep {
+    pub path: u8,
+    pub bits: u8,
+}
+
 /// Something drawn at a place of its own: a sign on path `index`, or a building or Toad house for node `index`.
 /// The position is 20.12 fixed point.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +93,10 @@ pub struct WorldMap {
     /// The two wandering enemies: the node each starts on, and its kind (0 a Hammer Bro, 1 a flying ? block).
     pub roaming: [[u8; 2]; 2],
     pub flags: u16,
+    /// The routes Bowser Jr. runs: the first when the world is first entered, the next four when a node with the
+    /// cutscene bit of that number is cleared. The game's worlds have three to five.
+    #[serde(default)]
+    pub routes: Vec<Vec<WorldMapStep>>,
     /// The files the game draws the world with, by the columns of [`world_map_files`]; empty when its table was not
     /// found. Read for the editor to draw by, and never written.
     #[serde(default)]
@@ -110,6 +125,7 @@ struct Layout {
     signs: usize,
     buildings: usize,
     toad_houses: usize,
+    routes: usize,
     node_count: usize,
     path_count: usize,
     flags: usize,
@@ -166,6 +182,7 @@ impl Overlay<'_> {
                     signs: self.pointer(record + 0x10)?,
                     buildings: self.pointer(record + 0x14)?,
                     toad_houses: self.pointer(record + 0x18)?,
+                    routes: self.pointer(record + 0x1C)?,
                     node_count: self.reader.u16(record + 0x20)? as usize,
                     path_count: self.reader.u16(record + 0x22)? as usize,
                     flags: record + 0x24,
@@ -198,6 +215,21 @@ impl Overlay<'_> {
             markers.push(WorldMapMarker { index, position: self.vector(record + 4)? });
         }
         Ok(markers)
+    }
+
+    /// Where each route's steps start. The list of routes has no count: it ends where a word no longer points into the
+    /// overlay, which is how the game's own data follows it, or at the five the game can ask for.
+    fn route_offsets(&self, layout: &Layout) -> Vec<usize> {
+        (0..MAX_ROUTES).map_while(|route| self.reader.u32(layout.routes + route * 4).ok().and_then(|pointer| self.offset_of(pointer))).collect()
+    }
+
+    /// A route's steps, which end at the first whose path is [`EXIT_END`].
+    fn route(&self, offset: usize) -> Result<Vec<WorldMapStep>> {
+        let mut steps = Vec::new();
+        while steps.len() < MAX_STEPS && self.reader.u8(offset + steps.len() * 2)? != EXIT_END {
+            steps.push(WorldMapStep { path: self.reader.u8(offset + steps.len() * 2)?, bits: self.reader.u8(offset + steps.len() * 2 + 1)? });
+        }
+        Ok(steps)
     }
 
     fn world(&self, layout: &Layout) -> Result<WorldMap> {
@@ -236,6 +268,7 @@ impl Overlay<'_> {
             *slot = r.u8(layout.roaming + i)?;
         }
         world.flags = r.u16(layout.flags)?;
+        world.routes = self.route_offsets(layout).into_iter().map(|offset| self.route(offset)).collect::<Result<_>>()?;
         Ok(world)
     }
 }
@@ -308,7 +341,7 @@ fn put_markers(data: &mut [u8], offset: usize, markers: &[WorldMapMarker]) -> Re
 /// Writes `maps` over the tables in `overlay`. Refused unless every list is as long as the one it replaces and no
 /// value would end a list early or point past one: the tables cannot grow, and the game reads them without checking.
 pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) -> Result<()> {
-    let (layouts, exits, current) = {
+    let (layouts, exits, current, routes) = {
         let read = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address };
         let layouts = read.layouts()?;
         let mut exits = Vec::new();
@@ -316,21 +349,27 @@ pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) 
             exits.push((0..layout.node_count).map(|node| read.exit_offsets(layout.nodes + node * NODE_RECORD)).collect::<Result<Vec<_>>>()?);
         }
         let current = layouts.iter().map(|layout| read.world(layout)).collect::<Result<Vec<_>>>()?;
-        (layouts, exits, current)
+        let routes: Vec<Vec<usize>> = layouts.iter().map(|layout| read.route_offsets(layout)).collect();
+        (layouts, exits, current, routes)
     };
     if maps.worlds.len() != WORLD_MAP_COUNT {
         return Err(invalid("the game has eight world maps"));
     }
-    for (number, (((world, layout), exits), current)) in maps.worlds.iter().zip(&layouts).zip(&exits).zip(&current).enumerate() {
+    for (number, ((((world, layout), exits), current), routes)) in maps.worlds.iter().zip(&layouts).zip(&exits).zip(&current).zip(&routes).enumerate()
+    {
         let number = number + 1;
         let same_lengths = world.nodes.len() == current.nodes.len()
             && world.paths.len() == current.paths.len()
             && world.signs.len() == current.signs.len()
             && world.buildings.len() == current.buildings.len()
             && world.toad_houses.len() == current.toad_houses.len()
+            && world.routes.len() == current.routes.len()
+            && world.routes.iter().zip(&current.routes).all(|(route, current)| route.len() == current.len())
             && world.nodes.iter().zip(&current.nodes).all(|(node, current)| node.exits.len() == current.exits.len());
         if !same_lengths {
-            return Err(invalid(format!("World {number} cannot gain or lose nodes, paths, exits, signs or buildings: its tables keep their sizes")));
+            return Err(invalid(format!(
+                "World {number} cannot gain or lose nodes, paths, exits, signs, buildings or steps of a route: its tables keep their sizes"
+            )));
         }
         let node_in_range = |node: i64| (0..world.nodes.len() as i64).contains(&node);
         let path_in_range = |path: i64| (0..world.paths.len() as i64).contains(&path);
@@ -345,6 +384,10 @@ pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) 
         // A sign on path 0 would end the list of signs, as the game reads it.
         let markers_fit = world.signs.iter().all(|sign| sign.index != 0 && path_in_range(sign.index.into()))
             && world.buildings.iter().chain(&world.toad_houses).all(|marker| node_in_range(marker.index.into()));
+        // A step on a path the world does not have would play an animation that is not there.
+        if !world.routes.iter().flatten().all(|step| path_in_range(step.path.into())) {
+            return Err(invalid(format!("A route of World {number} names a path the world does not have")));
+        }
         if !markers_fit {
             return Err(invalid(format!("A sign or building of World {number} names a node or a path the world does not have")));
         }
@@ -372,6 +415,11 @@ pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) 
         put_markers(overlay, layout.toad_houses, &world.toad_houses)?;
         put(overlay, layout.roaming, world.roaming.as_flattened())?;
         put(overlay, layout.flags, &world.flags.to_le_bytes())?;
+        for (route, offset) in world.routes.iter().zip(routes) {
+            for (index, step) in route.iter().enumerate() {
+                put(overlay, offset + index * 2, &[step.path, step.bits])?;
+            }
+        }
     }
     Ok(())
 }
