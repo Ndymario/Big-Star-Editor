@@ -83,6 +83,7 @@ enum Left {
     Layers,
     Palette,
     Filesystem,
+    WorldMaps,
 }
 
 /// The right-hand panel's two tabs.
@@ -854,7 +855,7 @@ impl BigStarApp {
         if let Some((bytes, target)) = session.banner.take() {
             self.workspace.open_banner(&bytes, &target);
         }
-        // A world asked for from the level list: shown at once when the maps are here, else when they arrive.
+        // A world asked for from the World Maps tab: shown at once when the maps are here, else when they arrive.
         if let Some(world) = session.open_world {
             let maps = session.world_maps.take();
             if self.workspace.show_world_map(world, maps, session.project_epoch) {
@@ -1326,11 +1327,24 @@ impl BigStarApp {
                     (Left::Layers, tr!("app.tab.layers")),
                     (Left::Palette, tr!("app.tab.palette")),
                     (Left::Filesystem, tr!("app.tab.filesystem")),
+                    (Left::WorldMaps, tr!("app.tab.world_maps")),
                 ],
             );
             ui.add_space(2.0);
             match self.left {
                 Left::Filesystem => self.files.show(ui, session, &*self.services),
+                Left::WorldMaps => {
+                    if session.project.is_none() {
+                        ui.weak(tr!("app.world_maps_need_a_rom"));
+                    }
+                    let shown = self.workspace.world_maps.as_ref().map(|(_, view)| view.world);
+                    for world in (0..bigstar_formats::WORLD_MAP_COUNT).filter(|_| session.project.is_some()) {
+                        let name = level_list::shown_name(&format!("World {}", world + 1));
+                        if controls::Row::new(name).selected(shown == Some(world)).show(ui).clicked() {
+                            session.open_world = Some(world);
+                        }
+                    }
+                }
                 Left::Layers => crate::layer_list::show(ui, session, &mut self.layer_list),
                 Left::Levels => {
                     if let Some(path) = level_list::show(ui, session, self.workspace.previewed()) {

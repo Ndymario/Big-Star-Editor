@@ -148,15 +148,6 @@ pub fn show(ui: &mut Ui, session: &mut Session, previewed: Option<LevelId>) -> O
         // The rows end short of the scroll bar, which floats over the right edge where their Edit buttons are.
         let scroll = ui.spacing().scroll;
         ui.set_max_width(ui.available_width() - scroll.bar_width - scroll.bar_outer_margin);
-        if session.project.is_some() {
-            controls::group(ui, "world-maps", RichText::new(tr!("level_list.world_maps")).strong(), false, |ui| {
-                for world in 0..bigstar_formats::WORLD_MAP_COUNT {
-                    if controls::Row::new(shown_name(&format!("World {}", world + 1))).show(ui).clicked() {
-                        session.open_world = Some(world);
-                    }
-                }
-            });
-        }
         group_ui(ui, &session.level_list.root, "", shown.as_deref(), &mut picked);
     });
     if let Some(area) = picked.open {

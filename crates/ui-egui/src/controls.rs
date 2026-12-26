@@ -1051,17 +1051,18 @@ impl<'a, T: Copy + Into<i64>, S: AsRef<str>> FilteredChoice<'a, T, S> {
 }
 
 /// A row of tabs over a line, the chosen one underlined; the underline slides to the tab chosen next. Returns whether
-/// another tab was chosen. A row wider than its place scrolls sideways: claiming its whole width would make a panel
-/// dragged narrower than the row keep that width while drawing only what it was dragged to.
+/// another tab was chosen. A row wider than its place goes on to a second line, so that no tab is out of sight.
 pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, id: impl egui::AsIdSalt, current: &mut T, tabs: &[(T, &str)]) -> bool {
     let t = Tokens::get(ui.ctx());
     let before = *current;
     let base = egui::Id::new("tabs").with(id);
     let width = ui.available_width();
+    // Inside a sideways scroll, so that one tab wider than a panel dragged very narrow does not hold the panel wide.
     egui::ScrollArea::horizontal().id_salt(base).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+        ui.set_max_width(width);
         let mut chosen: Option<Rect> = None;
         let row = ui
-            .horizontal(|ui| {
+            .horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (value, label) in tabs {
                     let active = *value == *current;
@@ -1090,10 +1091,10 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, id: impl egui::AsIdSalt, current: 
         let bottom = row.bottom();
         ui.painter().line_segment([pos2(row.left(), bottom), pos2(row.left() + width.max(row.width()), bottom)], Stroke::new(1.0, t.border));
         if let Some(chosen) = chosen {
-            // Measured from the row, so scrolling moves nothing.
+            // Measured from the row, so scrolling moves nothing. Under its own line of tabs, when there are two.
             let left = motion::slide(ui.ctx(), base.with("left"), chosen.left() - row.left(), motion::SLOW);
             let width = motion::slide(ui.ctx(), base.with("width"), chosen.width(), motion::SLOW);
-            let line = Rect::from_min_size(pos2(row.left() + left, bottom - 1.0), vec2(width, 2.0));
+            let line = Rect::from_min_size(pos2(row.left() + left, chosen.bottom() - 1.0), vec2(width, 2.0));
             ui.painter().rect_filled(line, 0.0, t.primary);
         }
     });

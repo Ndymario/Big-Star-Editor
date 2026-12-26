@@ -136,7 +136,8 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
     wait(&mut harness, "the level list", &|h| h.query_by_label("World Maps").is_some());
     harness.step();
     harness.get_by_label("World Maps").click();
-    wait(&mut harness, "the worlds", &|h| h.query_all_by_label("World 1").count() > 1);
+    // The level list, which has worlds of its own, gives way to the tab's.
+    wait(&mut harness, "the worlds", &|h| h.query_by_label("Toad Houses").is_none() && h.query_by_label("World 1").is_some());
     harness.get_all_by_label("World 1").next().unwrap().click();
     wait(&mut harness, "the editor", &|h| h.query_by_label("Roaming enemies").is_some());
     harness.get_by_label("1 – Level 1").click();

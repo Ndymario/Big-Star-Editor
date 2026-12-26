@@ -3168,7 +3168,7 @@ fn ique_roms_are_roms_and_keep_their_extension() {
 }
 
 #[test]
-fn a_world_map_opens_from_the_level_list_is_edited_undone_and_saved() {
+fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     let app = BigStarApp::with_connection(Box::new(MemoryServices::default()), Box::new(DemoConnection::new()));
     let mut harness =
         Harness::builder().with_size(Vec2::new(1500.0, 800.0)).with_max_steps(16).build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
@@ -3176,11 +3176,10 @@ fn a_world_map_opens_from_the_level_list_is_edited_undone_and_saved() {
     harness.state_mut().session_mut().unwrap().open_project("demo");
     harness.run();
     let open = |harness: &mut Harness<'static, BigStarApp>| {
-        if harness.query_by_label("World 2").is_none() {
-            harness.get_by_label("World Maps").click();
-            harness.run();
-        }
-        harness.get_all_by_label("World 2").last().unwrap().click();
+        // The left panel's tab comes before the editor's own.
+        harness.get_all_by_label("World Maps").next().unwrap().click();
+        harness.run();
+        harness.get_all_by_label("World 2").next().unwrap().click();
         harness.run();
         harness.run();
     };
