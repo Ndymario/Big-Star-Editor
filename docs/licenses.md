@@ -24,6 +24,10 @@ NCPatcher is an external C++ tool. M0 does not vendor it. The integration is a n
 
 These repositories are references for symbols and workflows. They can involve SDK/toolchain assumptions and generated project files. Do not copy Nintendo SDK headers, Nitro SDK contents, or copyrighted game data. If future work copies template text or code, verify the license first and document attribution.
 
+## NSMB DS decompilation
+
+The world map editor's understanding of the game's world map tables (`crates/formats/src/worldmap.rs`: which fields a node, an exit, a path and a marker have, and what their bits do) was worked out by reading the `tylzars/nsmbds` decompilation. That repository has no license, so nothing is copied from it: no source, no names, no data. The tables themselves are read from the user's own ROM.
+
 ## Nintendo ROM data and SDK content
 
 No Nintendo ROM, SDK, Nitro SDK, extracted assets, or game data may be committed. Tests must use synthetic fixtures only.

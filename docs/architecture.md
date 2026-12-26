@@ -18,7 +18,8 @@ Wasm-safe (they build for `wasm32-unknown-unknown`, and `cargo xtask ci` checks 
 - `core`: `Error`/`Result`, little-endian reading and writing, atomic file writes, command history.
 - `nds`: the DS ROM header, FNT/FAT, overlay tables, banner sizing.
 - `formats`: NSMB levels and glue, Nitro 2D (NCLR/NCGR/NSCR/NCER/NANR), TEX0, BMG, NARC, tilesets and tilemaps,
-  uiStudio resources, banner, ROM user metadata, LZ10/LZ11/BLZ, quantisation, the 3D tile substitution.
+  uiStudio resources, banner, ROM user metadata, LZ10/LZ11/BLZ, quantisation, the 3D tile substitution, the world
+  map tables of overlay 8.
 - `level`: `EditableLevel` and its commands, tileset references, module data catalogs, `.nml` and recovery
   snapshots. Pure: no filesystem.
 - `protocol`: the requests, responses and events, MessagePack on the wire.

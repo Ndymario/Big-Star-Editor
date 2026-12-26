@@ -57,7 +57,7 @@ pub(crate) fn name_key(template: &str) -> String {
 
 /// A level, group or area's name as the list shows it, in the person's language: "World 4 (secret)", "W2 Tower" and
 /// "Area 3" by their numbers, other catalog names by their keys. A project's own name is shown as written.
-fn shown_name(name: &str) -> String {
+pub(crate) fn shown_name(name: &str) -> String {
     let (template, numbers) = numbered(name);
     let Some(text) = i18n::find(&name_key(&template)) else { return name.to_owned() };
     let names: Vec<String> = (1..=numbers.len()).map(|n| n.to_string()).collect();
@@ -148,7 +148,16 @@ pub fn show(ui: &mut Ui, session: &mut Session, previewed: Option<LevelId>) -> O
         // The rows end short of the scroll bar, which floats over the right edge where their Edit buttons are.
         let scroll = ui.spacing().scroll;
         ui.set_max_width(ui.available_width() - scroll.bar_width - scroll.bar_outer_margin);
-        group_ui(ui, &session.level_list.root, "", shown.as_deref(), &mut picked)
+        group_ui(ui, &session.level_list.root, "", shown.as_deref(), &mut picked);
+        if session.project.is_some() {
+            controls::group(ui, "world-maps", RichText::new(tr!("level_list.world_maps")).strong(), false, |ui| {
+                for world in 0..bigstar_formats::WORLD_MAP_COUNT {
+                    if controls::Row::new(shown_name(&format!("World {}", world + 1))).show(ui).clicked() {
+                        session.open_world = Some(world);
+                    }
+                }
+            });
+        }
     });
     if let Some(area) = picked.open {
         session.open_level(&area);

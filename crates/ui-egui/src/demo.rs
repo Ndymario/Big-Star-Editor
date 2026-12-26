@@ -65,6 +65,7 @@ pub struct DemoConnection {
     files: BTreeMap<String, DemoFile>,
     /// The ROM banner, as the configured banner file would hold it.
     banner: Vec<u8>,
+    world_maps: bigstar_formats::WorldMaps,
     settings: bigstar_protocol::ProjectSettings,
 }
 
@@ -150,6 +151,45 @@ pub(crate) fn demo_messages() -> Vec<u8> {
         ..Bmg::default()
     };
     write_bmg(&bmg).unwrap_or_default()
+}
+
+/// Eight small worlds: a start, two levels, a junction with a Toad house off it, a tower and a castle.
+fn demo_world_maps() -> bigstar_formats::WorldMaps {
+    use bigstar_formats::{WorldMap, WorldMapExit, WorldMapMarker, WorldMapNode, WorldMapPath, WorldMaps};
+    let world = |number: u16| {
+        // kind, level, x, z, exits as (destination, path, direction)
+        type Node = (u8, u16, i32, i32, &'static [(u8, u8, u16)]);
+        let nodes: [Node; 7] = [
+            (0, 0xB9, -288, 0, &[(1, 0, 1)]),
+            (1, number * 2, -192, 0, &[(0, 0, 3), (2, 1, 1)]),
+            (2, number * 2 + 1, -96, -32, &[(1, 1, 3), (3, 2, 1)]),
+            (20, 0xB9, 0, 0, &[(2, 2, 3), (4, 3, 2), (5, 4, 1)]),
+            (17, 0xB9, 0, -96, &[(3, 3, 0)]),
+            (13, 0xB9, 96, 32, &[(3, 4, 3), (6, 5, 1)]),
+            (14, 0xB9, 224, 0, &[(5, 5, 3)]),
+        ];
+        let node = |(kind, level, x, z, exits): Node| WorldMapNode {
+            level,
+            camera_node: 0,
+            kind,
+            bits: if level == 0xB9 { 0x100 } else { 0x9 },
+            exits: exits.iter().map(|&(destination, path, bits)| WorldMapExit { destination, path, bits }).collect(),
+            reveal_paths: [[0; 4]; 2],
+            reveal_focus: [0; 2],
+            position: [x, 0, z],
+        };
+        let marker = |index, x: i32, z: i32| WorldMapMarker { index, position: [x * 4096, 0, z * 4096] };
+        WorldMap {
+            nodes: nodes.into_iter().map(node).collect(),
+            paths: (0..6).map(|path| WorldMapPath { animation: path, cost: 0, bits: if path == 3 { 2 } else { 0 } }).collect(),
+            signs: vec![marker(3, 0, -48)],
+            buildings: vec![marker(5, 96, 8), marker(6, 224, -24)],
+            toad_houses: vec![marker(4, 0, -120)],
+            roaming: [[2, 0], [5, 1]],
+            flags: 0,
+        }
+    };
+    WorldMaps { worlds: (0..8).map(world).collect() }
 }
 
 /// A version 1 banner: a round 32×32 icon in three colours and six titles.
@@ -536,6 +576,7 @@ impl DemoConnection {
             recoverable: Vec::new(),
             files: demo_files(),
             banner: demo_banner(),
+            world_maps: demo_world_maps(),
             settings: bigstar_protocol::ProjectSettings {
                 active_module: "demo".to_owned(),
                 generated_path: "build/generated".to_owned(),
@@ -1157,6 +1198,11 @@ impl DemoConnection {
             Request::Banner => Ok(Response::Banner { bytes: self.banner.clone(), target: "assets/banner.bin".to_owned() }),
             Request::WriteBanner { bytes } => {
                 self.banner = bytes;
+                Ok(Response::Done)
+            }
+            Request::WorldMaps => Ok(Response::WorldMaps(Box::new(self.world_maps.clone()))),
+            Request::WriteWorldMaps { maps } => {
+                self.world_maps = *maps;
                 Ok(Response::Done)
             }
             Request::GetTextures { ids } => Ok(Response::Textures(ids.iter().filter_map(|id| self.textures.get(id).cloned()).collect())),

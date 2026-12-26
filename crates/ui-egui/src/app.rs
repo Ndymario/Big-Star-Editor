@@ -854,6 +854,15 @@ impl BigStarApp {
         if let Some((bytes, target)) = session.banner.take() {
             self.workspace.open_banner(&bytes, &target);
         }
+        // A world asked for from the level list: shown at once when the maps are here, else when they arrive.
+        if let Some(world) = session.open_world {
+            let maps = session.world_maps.take();
+            if self.workspace.show_world_map(world, maps, session.project_epoch) {
+                session.open_world = None;
+            } else {
+                session.request_world_maps();
+            }
+        }
         if let Some(resources) = session.tileset_resources.take() {
             let title = crate::layer_list::title(session, &resources.subject);
             match crate::tileset_editor::TilesetDoc::open(resources, &title) {

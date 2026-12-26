@@ -3166,3 +3166,52 @@ fn ique_roms_are_roms_and_keep_their_extension() {
     assert_eq!(rom_extension("game.NDS"), "nds");
     assert_eq!(rom_extension("rom"), "nds");
 }
+
+#[test]
+fn a_world_map_opens_from_the_level_list_is_edited_undone_and_saved() {
+    let app = BigStarApp::with_connection(Box::new(MemoryServices::default()), Box::new(DemoConnection::new()));
+    let mut harness =
+        Harness::builder().with_size(Vec2::new(1500.0, 800.0)).with_max_steps(16).build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
+    harness.run();
+    harness.state_mut().session_mut().unwrap().open_project("demo");
+    harness.run();
+    let open = |harness: &mut Harness<'static, BigStarApp>| {
+        if harness.query_by_label("World 2").is_none() {
+            harness.get_by_label("World Maps").click();
+            harness.run();
+        }
+        harness.get_all_by_label("World 2").last().unwrap().click();
+        harness.run();
+        harness.run();
+    };
+    open(&mut harness);
+    {
+        let (doc, view) = harness.state_mut().workspace.world_maps.as_mut().expect("the editor opened");
+        assert_eq!(view.world, 1);
+        assert!(!doc.dirty());
+        view.picked = Some(crate::world_map::Picked::Node(1));
+    }
+    harness.run();
+    harness.get_by_label("Node 1 – Level 1");
+    harness.get_by_label("Sets the bridge state").click();
+    harness.run();
+    use crate::history::Undoable;
+    let bits = |harness: &Harness<'static, BigStarApp>| harness.state().workspace.world_maps.as_ref().unwrap().0.maps.worlds[1].nodes[1].bits;
+    assert_eq!(bits(&harness), 0x89);
+    let doc = &mut harness.state_mut().workspace.world_maps.as_mut().unwrap().0;
+    assert!(doc.can_undo(), "a change in the panel is an undo step");
+    doc.undo();
+    assert_eq!(bits(&harness), 0x9);
+    harness.state_mut().workspace.world_maps.as_mut().unwrap().0.redo();
+    harness.run();
+    assert!(harness.state().workspace.world_maps.as_ref().unwrap().0.dirty());
+    harness.get_all_by_label("Save").last().unwrap().click();
+    harness.run();
+    harness.run();
+    assert!(!harness.state().workspace.world_maps.as_ref().unwrap().0.dirty(), "the host wrote them");
+    // Opened again, the maps are what was saved.
+    harness.state_mut().workspace.world_maps = None;
+    harness.run();
+    open(&mut harness);
+    assert_eq!(bits(&harness), 0x89);
+}

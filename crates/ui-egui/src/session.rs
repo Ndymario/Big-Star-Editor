@@ -56,6 +56,8 @@ enum Pending {
     Settings,
     Banner,
     BannerWrite,
+    WorldMaps,
+    WorldMapsWrite,
     TilesetResources,
     BuildConfig,
     Migrate,
@@ -202,6 +204,13 @@ pub struct Session {
     pub file_targets: Option<(String, Vec<String>)>,
     /// The ROM banner, once asked for: its bytes and the configured file an edit goes to.
     pub banner: Option<(Vec<u8>, String)>,
+    /// The world the person asked to see the map of, from 0, until the workspace shows it.
+    pub open_world: Option<usize>,
+    /// The world maps, once asked for, and whether the last ones sent were written.
+    pub world_maps: Option<bigstar_formats::WorldMaps>,
+    pub world_maps_saved: bool,
+    /// Grows when the project goes, so a document of the old one is told apart.
+    pub project_epoch: u64,
     /// A level's tilesets and backgrounds as files, once asked for.
     pub tileset_resources: Option<TilesetResources>,
     pub build: BuildState,
@@ -269,6 +278,10 @@ impl Session {
             file_reads: Vec::new(),
             file_targets: None,
             banner: None,
+            open_world: None,
+            world_maps: None,
+            world_maps_saved: false,
+            project_epoch: 0,
             tileset_resources: None,
             build: BuildState::default(),
             build_config: None,
@@ -634,6 +647,17 @@ impl Session {
         self.request(Request::WriteFiles { files }, Pending::FileChange);
     }
 
+    /// Asks for the world maps; they arrive in `world_maps`.
+    pub fn request_world_maps(&mut self) {
+        if !self.pending.values().any(|kind| *kind == Pending::WorldMaps) {
+            self.request(Request::WorldMaps, Pending::WorldMaps);
+        }
+    }
+
+    pub fn write_world_maps(&mut self, maps: bigstar_formats::WorldMaps) {
+        self.request(Request::WriteWorldMaps { maps: Box::new(maps) }, Pending::WorldMapsWrite);
+    }
+
     pub fn write_banner(&mut self, bytes: Vec<u8>) {
         self.request(Request::WriteBanner { bytes }, Pending::BannerWrite);
     }
@@ -731,6 +755,9 @@ impl Session {
                 }
                 if kind == Pending::Download {
                     self.downloading = None;
+                }
+                if kind == Pending::WorldMaps {
+                    self.open_world = None;
                 }
                 // The pieces after one the host refused are refused too; one notice is enough.
                 if kind == Pending::Upload && self.upload.take().is_none() {
@@ -848,6 +875,11 @@ impl Session {
             (Pending::FileTargets(path), Response::FileTargets(holding)) => self.file_targets = Some((path, holding)),
             (Pending::Banner, Response::Banner { bytes, target }) => self.banner = Some((bytes, target)),
             (Pending::BannerWrite, Response::Done) => self.note_saved(),
+            (Pending::WorldMaps, Response::WorldMaps(maps)) => self.world_maps = Some(*maps),
+            (Pending::WorldMapsWrite, Response::Done) => {
+                self.world_maps_saved = true;
+                self.note_saved();
+            }
             (Pending::TilesetResources, Response::TilesetResources(resources)) => self.tileset_resources = Some(*resources),
             (Pending::BuildConfig, Response::BuildConfig(kind)) => self.build_config = Some(kind),
             (Pending::Migrate, Response::Done) => self.migrated = true,
@@ -991,6 +1023,10 @@ impl Session {
     }
 
     fn forget_project(&mut self) {
+        self.project_epoch += 1;
+        self.open_world = None;
+        self.world_maps = None;
+        self.world_maps_saved = false;
         self.undownloaded = false;
         self.downloading = None;
         self.level_list = LevelListing::default();

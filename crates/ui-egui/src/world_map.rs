@@ -1,0 +1,708 @@
+//! The world map editor: the eight worlds' nodes, the paths between them and what stands beside them, on a map seen
+//! from above, with the picked thing's fields in a panel.
+//!
+//! The game's tables keep their sizes, so nothing here adds or removes a node, a path or an exit; every edit changes a
+//! field of a record that is already there. The map is a diagram: nodes are where the game puts them, but a path is
+//! drawn straight between its ends, since the curve walked along it is an animation in the world's model files.
+
+use bigstar_formats::{WORLD_MAP_NO_LEVEL, WorldMap, WorldMapMarker, WorldMaps};
+use bigstar_protocol::LevelGroup;
+use egui::{Align2, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
+
+use crate::controls::{self, Button, Row};
+use crate::history::{History, Snapshots, Undoable};
+use crate::i18n::{self, key, tr, tr_n};
+use crate::icons;
+use crate::pixel_editor::{HistoryButton, history_buttons};
+use crate::theme::Tokens;
+
+/// Something on the map, by its place in its list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picked {
+    Node(usize),
+    Path(usize),
+    Sign(usize),
+    Building(usize),
+    ToadHouse(usize),
+}
+
+pub struct WorldMapDoc {
+    pub maps: WorldMaps,
+    /// As the host last had them: what Save compares against.
+    saved: WorldMaps,
+    /// What Save sent, until the host says it is written.
+    sent: Option<WorldMaps>,
+    history: History<WorldMaps>,
+}
+
+impl WorldMapDoc {
+    pub fn new(maps: WorldMaps) -> Self {
+        Self { saved: maps.clone(), sent: None, maps, history: History::default() }
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.maps != self.saved
+    }
+
+    /// The host wrote what Save sent.
+    pub fn note_saved(&mut self) {
+        if let Some(sent) = self.sent.take() {
+            self.saved = sent;
+        }
+    }
+}
+
+impl Snapshots for WorldMapDoc {
+    type State = WorldMaps;
+
+    fn history(&self) -> &History<WorldMaps> {
+        &self.history
+    }
+
+    fn history_mut(&mut self) -> &mut History<WorldMaps> {
+        &mut self.history
+    }
+
+    fn snapshot(&self) -> WorldMaps {
+        self.maps.clone()
+    }
+
+    fn restore(&mut self, state: WorldMaps) {
+        self.maps = state;
+    }
+}
+
+pub struct WorldMapView {
+    /// The world shown, from 0.
+    pub world: usize,
+    pub picked: Option<Picked>,
+    /// The map point at the middle of the canvas, and how many pixels a map unit is.
+    center: Vec2,
+    zoom: f32,
+    /// The world the view was last fitted to; another one is fitted when first shown.
+    fitted: Option<usize>,
+    /// What a drag is moving, and where it was grabbed relative to its place.
+    dragging: Option<(Picked, Vec2)>,
+    /// What the undo step now being made is called.
+    step: &'static str,
+}
+
+impl Default for WorldMapView {
+    fn default() -> Self {
+        Self { world: 0, picked: None, center: Vec2::ZERO, zoom: 1.0, fitted: None, dragging: None, step: "" }
+    }
+}
+
+impl WorldMapView {
+    pub fn show_world(&mut self, world: usize) {
+        if self.world != world {
+            self.world = world;
+            self.picked = None;
+        }
+    }
+}
+
+/// The node kinds the game knows, by number; 1 to 11 are a level's number or letter.
+const KINDS: [(u8, &str); 13] = [
+    (0, key!("world_map.kind.start")),
+    (12, key!("world_map.kind.ghost_house")),
+    (13, key!("world_map.kind.tower")),
+    (14, key!("world_map.kind.castle")),
+    (15, key!("world_map.kind.pipe")),
+    (16, key!("world_map.kind.cannon")),
+    (17, key!("world_map.kind.toad_house_red")),
+    (18, key!("world_map.kind.toad_house_green")),
+    (19, key!("world_map.kind.toad_house_orange")),
+    (20, key!("world_map.kind.junction")),
+    (21, key!("world_map.kind.second_tower")),
+    (22, key!("world_map.kind.second_castle")),
+    (23, key!("world_map.kind.toad_house_blue")),
+];
+
+const NODE_BITS: [(u16, &str); 9] = [
+    (0x001, key!("world_map.node_bit.level")),
+    (0x008, key!("world_map.node_bit.marker")),
+    (0x100, key!("world_map.node_bit.walk_through")),
+    (0x010, key!("world_map.node_bit.next_world")),
+    (0x080, key!("world_map.node_bit.bridge")),
+    (0x002, key!("world_map.node_bit.cutscene_1")),
+    (0x004, key!("world_map.node_bit.cutscene_2")),
+    (0x020, key!("world_map.node_bit.cutscene_3")),
+    (0x040, key!("world_map.node_bit.cutscene_4")),
+];
+
+const PATH_BITS: [(u16, &str); 3] =
+    [(0x01, key!("world_map.path_bit.hidden")), (0x02, key!("world_map.path_bit.sign")), (0x04, key!("world_map.path_bit.pipe"))];
+
+const EXIT_BITS: [(u16, &str); 2] = [(0x10, key!("world_map.exit_bit.with_a")), (0x40, key!("world_map.exit_bit.backwards"))];
+
+const DIRECTIONS: [(u8, &str); 4] = [
+    (0, key!("world_map.direction.down")),
+    (1, key!("world_map.direction.right")),
+    (2, key!("world_map.direction.up")),
+    (3, key!("world_map.direction.left")),
+];
+
+const ROAMING: [(u8, &str); 2] = [(0, key!("world_map.roaming.hammer_bro")), (1, key!("world_map.roaming.flying_block"))];
+
+/// What a level's icon shows for kinds 1 to 11: its number, then A, B and C.
+fn level_mark(kind: u8) -> Option<String> {
+    match kind {
+        1..=8 => Some(kind.to_string()),
+        9..=11 => Some(char::from(b'A' + kind - 9).to_string()),
+        _ => None,
+    }
+}
+
+fn kind_names() -> Vec<(u8, String)> {
+    let mut names: Vec<(u8, String)> = KINDS.iter().map(|(kind, name)| (*kind, i18n::text(name).to_owned())).collect();
+    names.extend((1..=11).filter_map(|kind| Some((kind, tr!("world_map.kind.level", mark = level_mark(kind)?)))));
+    names.sort_by_key(|(kind, _)| *kind);
+    names
+}
+
+fn kind_name(kind: u8) -> String {
+    kind_names().into_iter().find(|(known, _)| *known == kind).map_or_else(|| tr!("world_map.kind.unknown", kind), |(_, name)| name)
+}
+
+/// The levels a node can open, by the number the game knows each by: its place among every area of the game's level
+/// table, which lists them in the order of their file names. Read from the level list, so they carry its names.
+pub fn level_choices(root: &LevelGroup) -> Vec<(u16, String)> {
+    let mut tokens: Vec<&str> = root.areas().iter().map(|area| area.token.as_str()).filter(|token| token.starts_with("course/")).collect();
+    tokens.sort_unstable();
+    tokens.dedup();
+    fn gather(group: &LevelGroup, tokens: &[&str], found: &mut Vec<(u16, String)>) {
+        for child in &group.groups {
+            gather(child, tokens, found);
+        }
+        for level in &group.levels {
+            let first = level.areas.first().and_then(|area| tokens.binary_search(&area.token.as_str()).ok());
+            if let Some(index) = first.and_then(|index| u16::try_from(index).ok()).filter(|index| *index < WORLD_MAP_NO_LEVEL) {
+                found.push((index, crate::level_list::shown_name(&level.display_name)));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    gather(root, &tokens, &mut found);
+    found.sort();
+    found.dedup_by_key(|(index, _)| *index);
+    found.push((WORLD_MAP_NO_LEVEL, tr!("world_map.no_level").to_owned()));
+    found
+}
+
+fn fixed(value: i32) -> f32 {
+    value as f32 / 4096.0
+}
+
+fn markers(world: &WorldMap, picked: Picked) -> Option<&Vec<WorldMapMarker>> {
+    match picked {
+        Picked::Sign(_) => Some(&world.signs),
+        Picked::Building(_) => Some(&world.buildings),
+        Picked::ToadHouse(_) => Some(&world.toad_houses),
+        _ => None,
+    }
+}
+
+fn marker_mut(world: &mut WorldMap, picked: Picked) -> Option<&mut WorldMapMarker> {
+    match picked {
+        Picked::Sign(index) => world.signs.get_mut(index),
+        Picked::Building(index) => world.buildings.get_mut(index),
+        Picked::ToadHouse(index) => world.toad_houses.get_mut(index),
+        _ => None,
+    }
+}
+
+fn index_of(picked: Picked) -> usize {
+    match picked {
+        Picked::Node(index) | Picked::Path(index) | Picked::Sign(index) | Picked::Building(index) | Picked::ToadHouse(index) => index,
+    }
+}
+
+/// Where a node, sign or building is on the map, in map units: x across and z down the screen.
+fn place(world: &WorldMap, picked: Picked) -> Option<Vec2> {
+    match picked {
+        Picked::Node(index) => world.nodes.get(index).map(|node| vec2(node.position[0] as f32, node.position[2] as f32)),
+        Picked::Path(_) => None,
+        _ => markers(world, picked)?.get(index_of(picked)).map(|marker| vec2(fixed(marker.position[0]), fixed(marker.position[2]))),
+    }
+}
+
+/// Each path once, with the nodes at its ends: the first exit that takes it.
+fn segments(world: &WorldMap) -> Vec<(usize, Vec2, Vec2)> {
+    let mut found: Vec<(usize, Vec2, Vec2)> = Vec::new();
+    for (index, node) in world.nodes.iter().enumerate() {
+        for exit in &node.exits {
+            let path = usize::from(exit.path);
+            let ends = place(world, Picked::Node(index)).zip(place(world, Picked::Node(exit.destination.into())));
+            if let Some((from, to)) = ends
+                && !found.iter().any(|(known, ..)| *known == path)
+            {
+                found.push((path, from, to));
+            }
+        }
+    }
+    found
+}
+
+fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let along = b - a;
+    let t = if along.length_sq() == 0.0 { 0.0 } else { ((point - a).dot(along) / along.length_sq()).clamp(0.0, 1.0) };
+    (point - (a + along * t)).length()
+}
+
+/// The canvas: draws the world and lets its nodes, signs and buildings be picked and dragged.
+fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
+    let t = Tokens::get(ui.ctx());
+    let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+    let rect = response.rect;
+    painter.rect_filled(rect, 0.0, t.well);
+    let Some(world) = doc.maps.worlds.get_mut(view.world) else { return };
+
+    if view.fitted != Some(view.world) && rect.width() > 1.0 {
+        let points: Vec<Vec2> = (0..world.nodes.len()).filter_map(|index| place(world, Picked::Node(index))).collect();
+        let bounds = Rect::from_points(&points.iter().map(|point| point.to_pos2()).collect::<Vec<_>>()).expand(48.0);
+        view.zoom = crate::level_view::fit_zoom(rect.size(), bounds).clamp(0.2, 6.0);
+        view.center = bounds.center().to_vec2();
+        view.fitted = Some(view.world);
+    }
+    let (center, zoom) = (view.center, view.zoom);
+    let to_screen = |point: Vec2| rect.center() + (point - center) * zoom;
+    let to_world = |point: Pos2| center + (point - rect.center()) / zoom;
+
+    // What is under the pointer: a node first, then what stands beside the nodes, then a path.
+    let hit = |world: &WorldMap, pointer: Pos2| -> Option<Picked> {
+        let near = |picked: Picked, reach: f32| place(world, picked).is_some_and(|at| (to_screen(at) - pointer).length() <= reach);
+        let things = (0..world.nodes.len())
+            .map(Picked::Node)
+            .chain((0..world.signs.len()).map(Picked::Sign))
+            .chain((0..world.buildings.len()).map(Picked::Building))
+            .chain((0..world.toad_houses.len()).map(Picked::ToadHouse));
+        things.into_iter().find(|picked| near(*picked, 11.0)).or_else(|| {
+            let close = |(_, a, b): &(usize, Vec2, Vec2)| distance_to_segment(pointer, to_screen(*a), to_screen(*b)) <= 5.0;
+            segments(world).into_iter().find(close).map(|(path, ..)| Picked::Path(path))
+        })
+    };
+
+    let pointer = response.interact_pointer_pos().or_else(|| response.hover_pos());
+    if response.drag_started_by(egui::PointerButton::Primary)
+        && let Some(pointer) = pointer
+    {
+        let grabbed = hit(world, pointer).filter(|picked| !matches!(picked, Picked::Path(_)));
+        view.dragging = grabbed.and_then(|picked| Some((picked, place(world, picked)? - to_world(pointer))));
+        if let Some((picked, _)) = view.dragging {
+            view.picked = Some(picked);
+        }
+    }
+    if response.dragged() {
+        match (view.dragging, pointer) {
+            (Some((picked, grab)), Some(pointer)) if response.dragged_by(egui::PointerButton::Primary) => {
+                // Nodes sit on a grid of four units, as most of the game's own do; Shift places them freely.
+                let free = ui.input(|input| input.modifiers.shift);
+                let at = to_world(pointer) + grab;
+                view.step = key!("world_map.step.move");
+                if let Picked::Node(index) = picked {
+                    let snap = |value: f32| if free { value.round() as i32 } else { (value / 4.0).round() as i32 * 4 };
+                    if let Some(node) = world.nodes.get_mut(index) {
+                        node.position = [snap(at.x), node.position[1], snap(at.y)];
+                    }
+                } else if let Some(marker) = marker_mut(world, picked) {
+                    let snap = |value: f32| if free { (value * 4096.0).round() as i32 } else { value.round() as i32 * 4096 };
+                    marker.position = [snap(at.x), marker.position[1], snap(at.y)];
+                }
+            }
+            _ => view.center -= response.drag_delta() / zoom,
+        }
+    }
+    if response.drag_stopped() {
+        view.dragging = None;
+    }
+    if response.clicked()
+        && let Some(pointer) = pointer
+    {
+        view.picked = hit(world, pointer);
+    }
+    if let Some(pointer) = response.hover_pos() {
+        let (scroll, pinch) = ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
+        let factor = pinch * (scroll * 0.004).exp();
+        if factor != 1.0 {
+            let before = to_world(pointer);
+            view.zoom = (zoom * factor).clamp(0.2, 12.0);
+            view.center = before - (pointer - rect.center()) / view.zoom;
+        }
+        if view.dragging.is_none() && hit(world, pointer).is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+
+    // A grid of the 64 units the game's own nodes are spaced by.
+    let painter = painter.with_clip_rect(rect);
+    let (first, last) = (to_world(rect.min), to_world(rect.max));
+    if zoom * 64.0 >= 12.0 {
+        let line = Stroke::new(1.0, t.border.gamma_multiply(0.5));
+        for step in (first.x / 64.0).floor() as i32..=(last.x / 64.0).ceil() as i32 {
+            let x = to_screen(vec2(step as f32 * 64.0, 0.0)).x;
+            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], line);
+        }
+        for step in (first.y / 64.0).floor() as i32..=(last.y / 64.0).ceil() as i32 {
+            let y = to_screen(vec2(0.0, step as f32 * 64.0)).y;
+            painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], line);
+        }
+    }
+
+    let small = egui::FontId::proportional(10.0);
+    for (path, from, to) in segments(world) {
+        let bits = world.paths.get(path).map_or(0, |record| record.bits);
+        let color = match bits {
+            bits if bits & 0x02 != 0 => t.warning,
+            bits if bits & 0x04 != 0 => t.success,
+            bits if bits & 0x01 != 0 => t.subtle,
+            _ => t.muted,
+        };
+        let lit = view.picked == Some(Picked::Path(path));
+        let (a, b) = (to_screen(from), to_screen(to));
+        let stroke = Stroke::new(if lit { 5.0 } else { 3.0 }, if lit { t.primary } else { color });
+        if bits & 0x01 != 0 {
+            painter.extend(egui::Shape::dashed_line(&[a, b], stroke, 6.0, 4.0));
+        } else {
+            painter.line_segment([a, b], stroke);
+        }
+        let middle = a + (b - a) / 2.0;
+        painter.text(middle + vec2(0.0, -7.0), Align2::CENTER_CENTER, path.to_string(), small.clone(), t.muted);
+    }
+
+    let outline = |picked: Picked| if view.picked == Some(picked) { Stroke::new(2.5, t.primary) } else { Stroke::new(1.0, t.border_strong) };
+    for (list, color, picked) in [
+        (&world.signs, t.warning, Picked::Sign as fn(usize) -> Picked),
+        (&world.buildings, t.danger, Picked::Building),
+        (&world.toad_houses, t.success, Picked::ToadHouse),
+    ] {
+        for index in 0..list.len() {
+            let Some(at) = place(world, picked(index)) else { continue };
+            let square = Rect::from_center_size(to_screen(at), Vec2::splat(11.0));
+            painter.rect(square, 2.0, color.gamma_multiply(0.35), outline(picked(index)), egui::StrokeKind::Outside);
+        }
+    }
+    for (index, node) in world.nodes.iter().enumerate() {
+        let Some(at) = place(world, Picked::Node(index)) else { continue };
+        let at = to_screen(at);
+        let (radius, fill) = match node.kind {
+            0 => (9.0, t.surface_raised),
+            1..=12 => (10.0, t.primary),
+            13 | 14 | 21 | 22 => (11.0, t.danger),
+            15 | 16 => (9.0, t.warning),
+            17..=19 | 23 => (9.0, t.success),
+            _ => (5.0, t.muted),
+        };
+        painter.circle(at, radius, fill, outline(Picked::Node(index)));
+        if let Some(mark) = level_mark(node.kind) {
+            painter.text(at, Align2::CENTER_CENTER, mark, egui::FontId::proportional(12.0), t.inverted);
+        }
+        painter.text(at + vec2(0.0, radius + 8.0), Align2::CENTER_CENTER, index.to_string(), small.clone(), t.foreground);
+    }
+}
+
+/// A field of the panel: its name, then the control.
+fn field(ui: &mut Ui, name: &str, control: impl FnOnce(&mut Ui)) {
+    ui.label(name);
+    ui.horizontal(control);
+    ui.end_row();
+}
+
+fn fields(ui: &mut Ui, id: &str, body: impl FnOnce(&mut Ui)) {
+    egui::Grid::new(id).num_columns(2).spacing([10.0, 6.0]).show(ui, body);
+}
+
+/// A number from 0 that names one of `count` things.
+fn index_field<N: egui::emath::Numeric>(ui: &mut Ui, value: &mut N, count: usize) {
+    ui.add(controls::number(value).range(0.0..=count.saturating_sub(1) as f64));
+}
+
+/// The bits of `bits` that have names, as checkboxes, then the whole value in hexadecimal.
+fn bit_fields(ui: &mut Ui, bits: &mut u16, names: &[(u16, &'static str)]) {
+    for (mask, name) in names {
+        let mut on = *bits & mask != 0;
+        if controls::checkbox(ui, &mut on, i18n::text(name)).changed() {
+            *bits = if on { *bits | mask } else { *bits & !mask };
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.label(tr!("world_map.all_bits"));
+        ui.add(controls::number(bits).hexadecimal(4, false, true));
+    });
+}
+
+fn position_fields(ui: &mut Ui, position: &mut [i32; 3], fixed_point: bool) {
+    for value in position {
+        if fixed_point {
+            let mut units = fixed(*value);
+            if ui.add(controls::number(&mut units).speed(0.25).max_decimals(3)).changed() {
+                *value = (units * 4096.0).round() as i32;
+            }
+        } else {
+            ui.add(controls::number(value));
+        }
+    }
+}
+
+fn node_panel(ui: &mut Ui, world: &mut WorldMap, index: usize, levels: &[(u16, String)]) {
+    let (nodes, paths) = (world.nodes.len(), world.paths.len());
+    let Some(node) = world.nodes.get_mut(index) else { return };
+    controls::title(ui, &tr!("world_map.node_title", index, kind = kind_name(node.kind)));
+    fields(ui, "world-map-node", |ui| {
+        field(ui, tr!("world_map.kind"), |ui| {
+            if let Some(kind) = controls::numbered_choice("world-map-kind", &kind_names()).width(190.0).show(ui, Some(node.kind.into())) {
+                node.kind = kind;
+            }
+        });
+        field(ui, tr!("world_map.level"), |ui| {
+            let choice = controls::filtered_choice("world-map-level", levels, tr!("world_map.find_a_level")).width(190.0);
+            if let Some(level) = choice.show(ui, Some(node.level.into())) {
+                node.level = level;
+            }
+        });
+        field(ui, tr!("world_map.position"), |ui| position_fields(ui, &mut node.position, false));
+        field(ui, tr!("world_map.camera_node"), |ui| {
+            index_field(ui, &mut node.camera_node, nodes);
+            controls::hint(ui, tr!("world_map.camera_node_tip"));
+        });
+    });
+    ui.add_space(6.0);
+    controls::section(ui, tr!("world_map.flags"), |ui| bit_fields(ui, &mut node.bits, &NODE_BITS));
+    ui.add_space(6.0);
+    controls::section(ui, tr!("world_map.exits"), |ui| {
+        if node.exits.is_empty() {
+            ui.weak(tr!("world_map.no_exits"));
+        }
+        for (number, exit) in node.exits.iter_mut().enumerate() {
+            ui.push_id(number, |ui| {
+                fields(ui, "world-map-exit", |ui| {
+                    field(ui, tr!("world_map.exit_to_node"), |ui| index_field(ui, &mut exit.destination, nodes));
+                    field(ui, tr!("world_map.exit_by_path"), |ui| index_field(ui, &mut exit.path, paths));
+                    field(ui, tr!("world_map.exit_direction"), |ui| {
+                        let names: Vec<(u8, &str)> = DIRECTIONS.iter().map(|(value, name)| (*value, i18n::text(name))).collect();
+                        if let Some(direction) = controls::numbered_choice("world-map-direction", &names).show(ui, Some((exit.bits & 3).into())) {
+                            exit.bits = exit.bits & !3 | u16::from(direction);
+                        }
+                    });
+                });
+                bit_fields(ui, &mut exit.bits, &EXIT_BITS);
+                ui.separator();
+            });
+        }
+    });
+    ui.add_space(6.0);
+    controls::section(ui, tr!("world_map.reveals"), |ui| {
+        ui.weak(tr!("world_map.reveals_tip"));
+        let sets = node.reveal_paths.iter_mut().zip(&mut node.reveal_focus);
+        for ((set, focus), name) in sets.zip([tr!("world_map.reveal_normal"), tr!("world_map.reveal_secret")]) {
+            ui.label(RichText::new(name).strong());
+            ui.horizontal(|ui| {
+                ui.label(tr!("world_map.reveal_paths"));
+                for path in set {
+                    index_field(ui, path, paths);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(tr!("world_map.reveal_focus"));
+                index_field(ui, focus, nodes);
+            });
+        }
+    });
+}
+
+fn path_panel(ui: &mut Ui, world: &mut WorldMap, index: usize) {
+    let users: Vec<String> = world
+        .nodes
+        .iter()
+        .enumerate()
+        .flat_map(|(node, record)| record.exits.iter().filter(|exit| usize::from(exit.path) == index).map(move |exit| (node, exit.destination)))
+        .map(|(from, to)| tr!("world_map.path_used_by", from, to))
+        .collect();
+    let Some(path) = world.paths.get_mut(index) else { return };
+    controls::title(ui, &tr!("world_map.path_title", index));
+    fields(ui, "world-map-path", |ui| {
+        field(ui, tr!("world_map.path_animation"), |ui| {
+            ui.add(controls::number(&mut path.animation));
+            controls::hint(ui, tr!("world_map.path_animation_tip"));
+        });
+        field(ui, tr!("world_map.path_cost"), |ui| {
+            ui.add(controls::number(&mut path.cost));
+        });
+    });
+    ui.add_space(6.0);
+    controls::section(ui, tr!("world_map.flags"), |ui| {
+        let mut bits = u16::from(path.bits);
+        bit_fields(ui, &mut bits, &PATH_BITS);
+        path.bits = (bits & 0xFF) as u8;
+    });
+    ui.add_space(6.0);
+    controls::section(ui, tr!("world_map.path_users"), |ui| {
+        if users.is_empty() {
+            ui.weak(tr!("world_map.path_unused"));
+        }
+        for user in users {
+            ui.label(user);
+        }
+    });
+}
+
+fn marker_panel(ui: &mut Ui, world: &mut WorldMap, picked: Picked) {
+    let (nodes, paths) = (world.nodes.len(), world.paths.len());
+    let Some(marker) = marker_mut(world, picked) else { return };
+    let (title, of, count, first) = match picked {
+        Picked::Sign(_) => (tr!("world_map.sign_title"), tr!("world_map.sign_path"), paths, 1),
+        Picked::Building(_) => (tr!("world_map.building_title"), tr!("world_map.marker_node"), nodes, 0),
+        _ => (tr!("world_map.toad_house_title"), tr!("world_map.marker_node"), nodes, 0),
+    };
+    controls::title(ui, title);
+    fields(ui, "world-map-marker", |ui| {
+        field(ui, of, |ui| {
+            // A sign cannot stand on path 0: that number ends the game's list of signs.
+            ui.add(controls::number(&mut marker.index).range(first..=count.saturating_sub(1) as i32));
+        });
+        field(ui, tr!("world_map.position"), |ui| position_fields(ui, &mut marker.position, true));
+    });
+    if matches!(picked, Picked::Building(_)) {
+        ui.weak(tr!("world_map.building_tip"));
+    }
+}
+
+/// The panel with nothing picked: what belongs to the whole world, and every node and path by number, since a path no
+/// exit takes cannot be picked on the map.
+fn world_panel(ui: &mut Ui, world: &mut WorldMap, picked: &mut Option<Picked>) {
+    let nodes = world.nodes.len();
+    controls::section(ui, tr!("world_map.roaming"), |ui| {
+        for (number, enemy) in world.roaming.iter_mut().enumerate() {
+            let [node, kind] = enemy;
+            ui.push_id(number, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tr!("world_map.roaming_node"));
+                    index_field(ui, node, nodes);
+                    let names: Vec<(u8, &str)> = ROAMING.iter().map(|(value, name)| (*value, i18n::text(name))).collect();
+                    if let Some(chosen) = controls::numbered_choice("world-map-roaming", &names).show(ui, Some((*kind).into())) {
+                        *kind = chosen;
+                    }
+                });
+            });
+        }
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(tr!("world_map.world_flags"));
+        ui.add(controls::number(&mut world.flags).hexadecimal(4, false, true));
+    });
+    ui.add_space(6.0);
+    controls::group(ui, "world-map-nodes", tr_n!("world_map.nodes", nodes), true, |ui| {
+        for (index, node) in world.nodes.iter().enumerate() {
+            if Row::new(format!("{index} – {}", kind_name(node.kind))).show(ui).clicked() {
+                *picked = Some(Picked::Node(index));
+            }
+        }
+    });
+    controls::group(ui, "world-map-paths", tr_n!("world_map.paths", world.paths.len()), false, |ui| {
+        for index in 0..world.paths.len() {
+            if Row::new(tr!("world_map.path_title", index)).show(ui).clicked() {
+                *picked = Some(Picked::Path(index));
+            }
+        }
+    });
+}
+
+/// The editor. `levels` are the levels a node can open, from [`level_choices`]. Returns whether Save was pressed.
+pub fn show(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView, levels: &[(u16, String)]) -> bool {
+    let before = doc.maps.clone();
+    let mut save = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let button = Button::new(tr!("common.save")).with_icon(icons::SAVE).enabled(doc.dirty());
+            save = (if doc.dirty() { button.primary() } else { button }).show(ui).on_hover_text(tr!("world_map.save_tip")).clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                match history_buttons(ui, doc.can_undo(), doc.can_redo()) {
+                    Some(HistoryButton::Undo) => doc.undo(),
+                    Some(HistoryButton::Redo) => doc.redo(),
+                    None => {}
+                }
+                if Button::new(tr!("world_map.fit")).show(ui).clicked() {
+                    view.fitted = None;
+                }
+                controls::hint(ui, tr!("world_map.help"));
+            });
+        });
+    });
+    let names: Vec<String> = (1..=doc.maps.worlds.len()).map(|number| crate::level_list::shown_name(&format!("World {number}"))).collect();
+    let tabs: Vec<(usize, &str)> = names.iter().map(String::as_str).enumerate().collect();
+    let mut world = view.world;
+    if controls::tabs(ui, "world-map-worlds", &mut world, &tabs) {
+        view.show_world(world);
+    }
+    ui.add_space(2.0);
+
+    controls::side_panel(ui, egui::Panel::right("world-map-properties"), 340.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let Some(world) = doc.maps.worlds.get_mut(view.world) else { return };
+            if view.picked.is_some() && Button::new(tr!("world_map.back_to_world")).small().quiet().show(ui).clicked() {
+                view.picked = None;
+            }
+            match view.picked {
+                Some(Picked::Node(index)) => node_panel(ui, world, index, levels),
+                Some(Picked::Path(index)) => path_panel(ui, world, index),
+                Some(picked) => marker_panel(ui, world, picked),
+                None => world_panel(ui, world, &mut view.picked),
+            }
+        });
+    });
+    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| canvas(ui, doc, view));
+
+    // Everything a frame changed is one undo step, which stays open while the pointer is held: a drag, on the map or
+    // of a number, is undone whole.
+    if doc.maps != before && !doc.history.is_open() {
+        let name = if view.dragging.is_some() { view.step } else { key!("world_map.step.change") };
+        doc.history.begin(i18n::text(name), &before);
+    }
+    if doc.history.is_open() && !ui.input(|input| input.pointer.any_down()) {
+        doc.history.commit(&doc.maps);
+    }
+    if save {
+        doc.sent = Some(doc.maps.clone());
+    }
+    save
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bigstar_protocol::{AreaSummary, LevelSummary};
+
+    #[test]
+    fn levels_are_numbered_by_their_areas_in_file_order() {
+        let level = |name: &str, tokens: &[&str]| LevelSummary {
+            display_name: name.to_owned(),
+            areas: tokens
+                .iter()
+                .map(|token| AreaSummary {
+                    token: (*token).to_owned(),
+                    display_name: String::new(),
+                    available: true,
+                    course_path: String::new(),
+                    bgdat_path: String::new(),
+                })
+                .collect(),
+        };
+        // The list shows the tower before 1-2, but the game counts by file name; an archive's area is not counted.
+        let world = LevelGroup {
+            name: "World 1".to_owned(),
+            groups: Vec::new(),
+            levels: vec![
+                level("1-1", &["course/A01_1", "course/A01_2"]),
+                level("Tower", &["course/A07_1"]),
+                level("1-2", &["course/A02_1"]),
+                level("Field", &["ARCHIVE/Dat_Field.narc/Dat/Field/J01_1"]),
+            ],
+        };
+        let root = LevelGroup { name: String::new(), groups: vec![world], levels: Vec::new() };
+        let choices = level_choices(&root);
+        let numbers: Vec<(u16, &str)> = choices.iter().map(|(number, name)| (*number, name.as_str())).collect();
+        assert_eq!(&numbers[..3], [(0, "1-1"), (2, "1-2"), (3, "Tower")]);
+        assert_eq!(numbers.last().map(|(number, _)| *number), Some(WORLD_MAP_NO_LEVEL));
+    }
+}

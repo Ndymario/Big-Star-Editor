@@ -41,6 +41,7 @@ mod tilemap_editor;
 mod tileset_editor;
 mod tools;
 mod workspace;
+mod world_map;
 mod zoom_canvas;
 
 pub use app::{BigStarApp, CANVAS_OPTIONS_KEY, CUSTOM_THEMES_KEY, EMBEDDED_ROOT_KEY, LANGUAGE_KEY, RECENT_HOSTS_KEY, THEME_KEY};
