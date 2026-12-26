@@ -130,7 +130,10 @@ pub fn glb(models: &[(&str, &ModelMesh)], placed: &[(usize, Turn, [f32; 3])]) ->
             }
             let positions: Vec<f32> = corners.iter().flat_map(|corner| corner.position).collect();
             let coordinates: Vec<f32> = corners.iter().flat_map(|corner| corner.uv).collect();
-            let colors: Vec<f32> = corners.iter().flat_map(|corner| corner.color).collect();
+            // The game multiplies a texture by a vertex colour as the screen shows them. glTF's vertex colours are
+            // linear light and multiply the texture there, so they are written decoded, to come to the same.
+            let linear = |shown: f32| if shown <= 0.04045 { shown / 12.92 } else { ((shown + 0.055) / 1.055).powf(2.4) };
+            let colors: Vec<f32> = corners.iter().flat_map(|corner| corner.color).map(linear).collect();
             let attributes = json!({
                 "POSITION": buffer.floats(&positions, 3, true),
                 "TEXCOORD_0": buffer.floats(&coordinates, 2, false),

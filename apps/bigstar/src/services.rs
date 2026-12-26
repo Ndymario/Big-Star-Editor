@@ -168,7 +168,8 @@ impl Services for NativeServices {
         // A file made before is the person's work: it is opened as it is unless they ask to start over, and then
         // Blender keeps the old one beside the new as its backup.
         if edited.is_file() && !fresh {
-            command.arg(&edited);
+            // A file made before colours were shown as the game shows them is shown so too; it is not saved here.
+            command.arg(&edited).args(["--python-expr", "import bpy; bpy.context.scene.view_settings.view_transform = 'Standard'"]);
         } else {
             command.arg("--python").arg(folder.join("build.py"));
         }
