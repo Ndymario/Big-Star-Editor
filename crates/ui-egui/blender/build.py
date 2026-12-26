@@ -58,6 +58,9 @@ for index, points in enumerate(scene["moves"]):
     ob.show_in_front = True
     paths.objects.link(ob)
 
+# Blender's default view transform (Filmic or AgX) dulls colours; Standard shows the textures as the game does.
+bpy.context.scene.view_settings.view_transform = "Standard"
+bpy.context.scene.view_settings.look = "None"
 bpy.context.scene["bigstar_world"] = scene["world"]
 bpy.context.scene["bigstar_format"] = scene["version"]
 
