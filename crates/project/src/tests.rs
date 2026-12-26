@@ -143,6 +143,16 @@ fn edits_are_written_into_the_rom_they_were_made_against() {
     // The compressed container is still compressed.
     assert_eq!(reader.read("packed.carc").unwrap().first(), Some(&0x10));
 
+    // An overlay goes in by its number; one the ROM kept raw stays raw.
+    let rom: std::sync::Arc<[u8]> = make_rom(&[RomFile::new("a.bin", b"A")], &[7; 64]).into();
+    let mut overlay = std::collections::BTreeMap::new();
+    overlay.insert(crate::overlay_address(0), vec![9; 64]);
+    let mut reader = RomReader::from_bytes("written.nds", write_edited_rom(&rom, &overlay, None).unwrap().into()).unwrap();
+    assert_eq!(reader.read_overlay(0).unwrap(), vec![9; 64]);
+    assert_eq!(reader.read("a.bin").unwrap(), b"A");
+    overlay.insert(crate::overlay_address(3), vec![1]);
+    assert!(write_edited_rom(&rom, &overlay, None).is_err());
+
     let mut unknown = std::collections::BTreeMap::new();
     unknown.insert("plain.narc!absent.bin".to_owned(), vec![1]);
     assert!(write_edited_rom(&rom, &unknown, None).is_err());

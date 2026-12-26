@@ -1,0 +1,340 @@
+//! The world maps' tables in the world map overlay (overlay 8): for each of the eight worlds its nodes, the exits
+//! between them, its paths, where the nodes stand, and where the star coin signs, towers and castles, and Toad houses
+//! are drawn.
+//!
+//! The tables are found by their shape rather than by an address, so every region reads the same way. They are edited
+//! in place: every record keeps its size and every list its length, because the game's code and the save file both
+//! count on them. Layout learned from the game with the help of the nsmbds decompilation (see `docs/licenses.md`).
+
+use bigstar_core::{Error, ErrorCode, LittleEndianReader, LittleEndianWriter, Result};
+use serde::{Deserialize, Serialize};
+
+pub const WORLD_MAP_COUNT: usize = 8;
+/// The overlay the world map scene and its tables are in.
+pub const WORLD_MAP_OVERLAY: u32 = 8;
+/// The save file keeps this many node and path flags for a world, so no world has more.
+pub const WORLD_MAP_MAX_NODES: usize = 25;
+pub const WORLD_MAP_MAX_PATHS: usize = 30;
+/// A node's `level` when it opens no level: one past the game's last area.
+pub const WORLD_MAP_NO_LEVEL: u16 = 0xB9;
+
+const TABLE_RECORD: usize = 0x28;
+const NODE_RECORD: usize = 0x0C;
+const PLACE_RECORD: usize = 0x18;
+const MARKER_RECORD: usize = 0x10;
+const EXIT_END: u8 = 0xFF;
+const MAX_EXITS: usize = 8;
+const MAX_SIGNS: usize = 5;
+const MAX_BUILDINGS: usize = 4;
+const MAX_TOAD_HOUSES: usize = 8;
+
+/// One way out of a node. Bits 0-1 of `bits` are the direction that takes it (0 down, 1 right, 2 up, 3 left), 0x10
+/// takes it with A instead, and 0x40 walks the path's animation backwards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldMapExit {
+    pub destination: u8,
+    pub path: u8,
+    pub bits: u16,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldMapNode {
+    /// The level the node opens, counted in areas through the game's level table; [`WORLD_MAP_NO_LEVEL`] for none.
+    pub level: u16,
+    /// The node the camera centres on instead of this one, when not 0.
+    pub camera_node: u8,
+    /// What stands on the node: 1-8 a numbered level, 13 a tower, 15 a pipe, and so on.
+    pub kind: u8,
+    pub bits: u16,
+    pub exits: Vec<WorldMapExit>,
+    /// The paths that appear when the node's level is cleared by its normal exit, then by its secret exit; 0 ends a list.
+    pub reveal_paths: [[u8; 4]; 2],
+    /// The node the camera shows while each of those sets appears.
+    pub reveal_focus: [u16; 2],
+    /// In whole map units: x along the map, y up, z towards the camera.
+    pub position: [i32; 3],
+}
+
+/// Bit 0x01 of `bits` hides the path until it is revealed, 0x02 puts a star coin sign of `cost` on it, 0x04 makes it a pipe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldMapPath {
+    /// Which animation of the world's `move` file the walk along it plays.
+    pub animation: u8,
+    pub cost: u8,
+    pub bits: u8,
+}
+
+/// Something drawn at a place of its own: a sign on path `index`, or a building or Toad house for node `index`.
+/// The position is 20.12 fixed point.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldMapMarker {
+    pub index: i32,
+    pub position: [i32; 3],
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldMap {
+    pub nodes: Vec<WorldMapNode>,
+    pub paths: Vec<WorldMapPath>,
+    pub signs: Vec<WorldMapMarker>,
+    pub buildings: Vec<WorldMapMarker>,
+    pub toad_houses: Vec<WorldMapMarker>,
+    /// The two wandering enemies: the node each starts on, and its kind (0 a Hammer Bro, 1 a flying ? block).
+    pub roaming: [[u8; 2]; 2],
+    pub flags: u16,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldMaps {
+    pub worlds: Vec<WorldMap>,
+}
+
+fn parse_error(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::ParseError, message)
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::InvalidArgument, message)
+}
+
+/// Where one world's tables are in the overlay, as offsets into it.
+struct Layout {
+    nodes: usize,
+    paths: usize,
+    roaming: usize,
+    places: usize,
+    signs: usize,
+    buildings: usize,
+    toad_houses: usize,
+    node_count: usize,
+    path_count: usize,
+    flags: usize,
+}
+
+struct Overlay<'a> {
+    reader: LittleEndianReader<'a>,
+    length: usize,
+    ram_address: u32,
+}
+
+impl Overlay<'_> {
+    /// The offset a pointer in the overlay names, when it names something inside the overlay.
+    fn offset_of(&self, pointer: u32) -> Option<usize> {
+        let offset = usize::try_from(pointer.checked_sub(self.ram_address)?).ok()?;
+        (offset < self.length).then_some(offset)
+    }
+
+    fn pointer(&self, offset: usize) -> Result<usize> {
+        self.offset_of(self.reader.u32(offset)?).ok_or_else(|| parse_error("a world map table points outside its overlay"))
+    }
+
+    fn i32(&self, offset: usize) -> Result<i32> {
+        Ok(self.reader.u32(offset)? as i32)
+    }
+
+    fn vector(&self, offset: usize) -> Result<[i32; 3]> {
+        Ok([self.i32(offset)?, self.i32(offset + 4)?, self.i32(offset + 8)?])
+    }
+
+    fn looks_like_table(&self, offset: usize) -> bool {
+        (0..WORLD_MAP_COUNT).all(|world| {
+            let record = offset + world * TABLE_RECORD;
+            let pointers = (0..8).all(|i| self.reader.u32(record + i * 4).is_ok_and(|pointer| self.offset_of(pointer).is_some()));
+            let nodes = self.reader.u16(record + 0x20).unwrap_or(0) as usize;
+            let paths = self.reader.u16(record + 0x22).unwrap_or(0) as usize;
+            pointers && (1..=WORLD_MAP_MAX_NODES).contains(&nodes) && (1..=WORLD_MAP_MAX_PATHS).contains(&paths)
+        })
+    }
+
+    fn layouts(&self) -> Result<Vec<Layout>> {
+        let table = (0..self.length.saturating_sub(WORLD_MAP_COUNT * TABLE_RECORD))
+            .step_by(4)
+            .find(|offset| self.looks_like_table(*offset))
+            .ok_or_else(|| parse_error("the world map tables are not in this overlay"))?;
+        (0..WORLD_MAP_COUNT)
+            .map(|world| {
+                let record = table + world * TABLE_RECORD;
+                Ok(Layout {
+                    nodes: self.pointer(record)?,
+                    paths: self.pointer(record + 0x04)?,
+                    roaming: self.pointer(record + 0x08)?,
+                    places: self.pointer(record + 0x0C)?,
+                    signs: self.pointer(record + 0x10)?,
+                    buildings: self.pointer(record + 0x14)?,
+                    toad_houses: self.pointer(record + 0x18)?,
+                    node_count: self.reader.u16(record + 0x20)? as usize,
+                    path_count: self.reader.u16(record + 0x22)? as usize,
+                    flags: record + 0x24,
+                })
+            })
+            .collect()
+    }
+
+    /// The offsets of a node's exits, which end at the first whose destination is [`EXIT_END`].
+    fn exit_offsets(&self, node: usize) -> Result<Vec<usize>> {
+        let first = self.pointer(node)?;
+        let mut offsets = Vec::new();
+        for offset in (first..).step_by(4).take(MAX_EXITS + 1) {
+            if self.reader.u8(offset)? == EXIT_END {
+                return Ok(offsets);
+            }
+            offsets.push(offset);
+        }
+        Err(parse_error("a world map node's exits do not end"))
+    }
+
+    /// The markers at `offset`, which end at the first whose index is `end`, or after `maximum`.
+    fn markers(&self, offset: usize, end: i32, maximum: usize) -> Result<Vec<WorldMapMarker>> {
+        let mut markers = Vec::new();
+        for record in (offset..).step_by(MARKER_RECORD).take(maximum) {
+            let index = self.i32(record)?;
+            if index == end {
+                break;
+            }
+            markers.push(WorldMapMarker { index, position: self.vector(record + 4)? });
+        }
+        Ok(markers)
+    }
+
+    fn world(&self, layout: &Layout) -> Result<WorldMap> {
+        let r = &self.reader;
+        let mut world = WorldMap::default();
+        for index in 0..layout.node_count {
+            let node = layout.nodes + index * NODE_RECORD;
+            let place = layout.places + index * PLACE_RECORD;
+            let mut reveal_paths = [[0u8; 4]; 2];
+            for (i, slot) in reveal_paths.iter_mut().flatten().enumerate() {
+                *slot = r.u8(place + i)?;
+            }
+            let exits = self.exit_offsets(node)?;
+            world.nodes.push(WorldMapNode {
+                level: r.u16(node + 4)?,
+                camera_node: r.u8(node + 6)?,
+                kind: r.u8(node + 7)?,
+                bits: r.u16(node + 8)?,
+                exits: exits
+                    .into_iter()
+                    .map(|exit| Ok(WorldMapExit { destination: r.u8(exit)?, path: r.u8(exit + 1)?, bits: r.u16(exit + 2)? }))
+                    .collect::<Result<_>>()?,
+                reveal_paths,
+                reveal_focus: [r.u16(place + 8)?, r.u16(place + 10)?],
+                position: self.vector(place + 12)?,
+            });
+        }
+        for index in 0..layout.path_count {
+            let path = layout.paths + index * 4;
+            world.paths.push(WorldMapPath { animation: r.u8(path)?, cost: r.u8(path + 1)?, bits: r.u8(path + 2)? });
+        }
+        world.signs = self.markers(layout.signs, 0, MAX_SIGNS)?;
+        world.buildings = self.markers(layout.buildings, -1, MAX_BUILDINGS)?;
+        world.toad_houses = self.markers(layout.toad_houses, -1, MAX_TOAD_HOUSES)?;
+        for (i, slot) in world.roaming.iter_mut().flatten().enumerate() {
+            *slot = r.u8(layout.roaming + i)?;
+        }
+        world.flags = r.u16(layout.flags)?;
+        Ok(world)
+    }
+}
+
+/// Reads the eight world maps out of the decompressed world map overlay, which the game loads at `ram_address`.
+pub fn parse_world_maps(overlay: &[u8], ram_address: u32) -> Result<WorldMaps> {
+    let overlay = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address };
+    Ok(WorldMaps { worlds: overlay.layouts()?.iter().map(|layout| overlay.world(layout)).collect::<Result<_>>()? })
+}
+
+fn put(data: &mut [u8], offset: usize, bytes: &[u8]) -> Result<()> {
+    let end = offset.checked_add(bytes.len());
+    let slot = end
+        .and_then(|end| data.get_mut(offset..end))
+        .ok_or_else(|| Error::new(ErrorCode::OutOfBounds, "a world map record ends outside its overlay"))?;
+    slot.copy_from_slice(bytes);
+    Ok(())
+}
+
+fn put_vector(data: &mut [u8], offset: usize, vector: [i32; 3]) -> Result<()> {
+    let mut writer = LittleEndianWriter::new(data);
+    for (i, value) in vector.into_iter().enumerate() {
+        writer.u32(offset + i * 4, value as u32)?;
+    }
+    Ok(())
+}
+
+fn put_markers(data: &mut [u8], offset: usize, markers: &[WorldMapMarker]) -> Result<()> {
+    for (i, marker) in markers.iter().enumerate() {
+        let record = offset + i * MARKER_RECORD;
+        LittleEndianWriter::new(data).u32(record, marker.index as u32)?;
+        put_vector(data, record + 4, marker.position)?;
+    }
+    Ok(())
+}
+
+/// Writes `maps` over the tables in `overlay`. Refused unless every list is as long as the one it replaces and no
+/// value would end a list early or point past one: the tables cannot grow, and the game reads them without checking.
+pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) -> Result<()> {
+    let (layouts, exits, current) = {
+        let read = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address };
+        let layouts = read.layouts()?;
+        let mut exits = Vec::new();
+        for layout in &layouts {
+            exits.push((0..layout.node_count).map(|node| read.exit_offsets(layout.nodes + node * NODE_RECORD)).collect::<Result<Vec<_>>>()?);
+        }
+        let current = layouts.iter().map(|layout| read.world(layout)).collect::<Result<Vec<_>>>()?;
+        (layouts, exits, current)
+    };
+    if maps.worlds.len() != WORLD_MAP_COUNT {
+        return Err(invalid("the game has eight world maps"));
+    }
+    for (number, (((world, layout), exits), current)) in maps.worlds.iter().zip(&layouts).zip(&exits).zip(&current).enumerate() {
+        let number = number + 1;
+        let same_lengths = world.nodes.len() == current.nodes.len()
+            && world.paths.len() == current.paths.len()
+            && world.signs.len() == current.signs.len()
+            && world.buildings.len() == current.buildings.len()
+            && world.toad_houses.len() == current.toad_houses.len()
+            && world.nodes.iter().zip(&current.nodes).all(|(node, current)| node.exits.len() == current.exits.len());
+        if !same_lengths {
+            return Err(invalid(format!("World {number} cannot gain or lose nodes, paths, exits, signs or buildings: its tables keep their sizes")));
+        }
+        let node_in_range = |node: i64| (0..world.nodes.len() as i64).contains(&node);
+        let path_in_range = |path: i64| (0..world.paths.len() as i64).contains(&path);
+        for (index, node) in world.nodes.iter().enumerate() {
+            let exits_fit = node.exits.iter().all(|exit| node_in_range(exit.destination.into()) && path_in_range(exit.path.into()));
+            let reveals_fit = node.reveal_paths.iter().flatten().all(|path| path_in_range((*path).into()))
+                && node.reveal_focus.iter().all(|node| node_in_range((*node).into()));
+            if !exits_fit || !reveals_fit || !node_in_range(node.camera_node.into()) {
+                return Err(invalid(format!("Node {index} of World {number} names a node or a path the world does not have")));
+            }
+        }
+        // A sign on path 0 would end the list of signs, as the game reads it.
+        let markers_fit = world.signs.iter().all(|sign| sign.index != 0 && path_in_range(sign.index.into()))
+            && world.buildings.iter().chain(&world.toad_houses).all(|marker| node_in_range(marker.index.into()));
+        if !markers_fit {
+            return Err(invalid(format!("A sign or building of World {number} names a node or a path the world does not have")));
+        }
+
+        for (index, (node, exits)) in world.nodes.iter().zip(exits).enumerate() {
+            let record = layout.nodes + index * NODE_RECORD;
+            let place = layout.places + index * PLACE_RECORD;
+            put(overlay, record + 4, &node.level.to_le_bytes())?;
+            put(overlay, record + 6, &[node.camera_node, node.kind])?;
+            put(overlay, record + 8, &node.bits.to_le_bytes())?;
+            for (exit, offset) in node.exits.iter().zip(exits) {
+                put(overlay, *offset, &[exit.destination, exit.path])?;
+                put(overlay, offset + 2, &exit.bits.to_le_bytes())?;
+            }
+            put(overlay, place, node.reveal_paths.as_flattened())?;
+            put(overlay, place + 8, &node.reveal_focus[0].to_le_bytes())?;
+            put(overlay, place + 10, &node.reveal_focus[1].to_le_bytes())?;
+            put_vector(overlay, place + 12, node.position)?;
+        }
+        for (index, path) in world.paths.iter().enumerate() {
+            put(overlay, layout.paths + index * 4, &[path.animation, path.cost, path.bits])?;
+        }
+        put_markers(overlay, layout.signs, &world.signs)?;
+        put_markers(overlay, layout.buildings, &world.buildings)?;
+        put_markers(overlay, layout.toad_houses, &world.toad_houses)?;
+        put(overlay, layout.roaming, world.roaming.as_flattened())?;
+        put(overlay, layout.flags, &world.flags.to_le_bytes())?;
+    }
+    Ok(())
+}

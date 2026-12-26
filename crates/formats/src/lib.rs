@@ -17,6 +17,7 @@ mod tex0;
 mod tile_overlay;
 mod tileset;
 mod ui_resources;
+mod worldmap;
 
 pub use compression::*;
 pub use g2d::{
@@ -35,6 +36,7 @@ pub use tex0::*;
 pub use tile_overlay::*;
 pub use tileset::*;
 pub use ui_resources::*;
+pub use worldmap::*;
 
 #[cfg(test)]
 mod tests;

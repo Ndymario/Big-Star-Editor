@@ -1011,3 +1011,78 @@ fn an_archive_goes_back_in_the_wrapper_it_came_in() {
     assert_eq!(unwrap_narc(&compress_nitro_lz10(b"not an archive").unwrap()), None);
     assert_eq!(unwrap_narc(b"plain"), None);
 }
+
+/// A world map overlay made by hand: junk first, then the table of eight worlds, each with two nodes joined by one
+/// path, a sign, a tower and a Toad house.
+fn world_map_overlay(base: u32) -> Vec<u8> {
+    let mut data = vec![0xEEu8; 0x40];
+    let table = data.len();
+    data.resize(table + 8 * 0x28, 0);
+    for world in 0..8u32 {
+        let place = |data: &mut Vec<u8>, bytes: Vec<u8>| {
+            let at = base + data.len() as u32;
+            data.extend(bytes);
+            at
+        };
+        let exits0 = place(&mut data, vec![1, 0, 1, 0, 0xFF, 0, 0, 0]);
+        let exits1 = place(&mut data, vec![0, 0, 0x43, 0, 0xFF, 0, 0, 0]);
+        let nodes = place(&mut data, [words(&[exits0, 0xB9, 0x8]), words(&[exits1, world | (1 << 24), 0x9])].concat());
+        let paths = place(&mut data, vec![0, 5, 2, 0]);
+        let roaming = place(&mut data, vec![1, 0, 1, 1]);
+        let places = place(&mut data, [words(&[0, 0, 0, (-0x160i32) as u32, 0, 0]), words(&[0, 0, 0, 0x20, 0x12, (-0x40i32) as u32])].concat());
+        let signs = place(&mut data, words(&[0, 0, 0, 0, 0, 0, 0, 0]));
+        let buildings = place(&mut data, words(&[1, 0x20000, 0, (-0x20000i32) as u32, u32::MAX, 0, 0, 0]));
+        let houses = place(&mut data, words(&[0, 0x1000, 0x2000, 0x3000, u32::MAX, 0, 0, 0]));
+        let scripts = place(&mut data, words(&[exits0]));
+        let record = table + world as usize * 0x28;
+        data[record..record + 0x20].copy_from_slice(&words(&[nodes, paths, roaming, places, signs, buildings, houses, scripts]));
+        put_u16(&mut data, record + 0x20, 2);
+        put_u16(&mut data, record + 0x22, 1);
+        put_u16(&mut data, record + 0x24, 4);
+    }
+    data
+}
+
+#[test]
+fn world_maps_are_found_read_and_written_in_place() {
+    let base = 0x020C_C2E0;
+    let overlay = world_map_overlay(base);
+    let maps = parse_world_maps(&overlay, base).unwrap();
+    assert_eq!(maps.worlds.len(), 8);
+    let world = &maps.worlds[2];
+    assert_eq!((world.nodes.len(), world.paths.len(), world.flags), (2, 1, 4));
+    assert_eq!(world.nodes[0].exits, vec![WorldMapExit { destination: 1, path: 0, bits: 1 }]);
+    assert_eq!((world.nodes[0].level, world.nodes[0].bits, world.nodes[0].position), (WORLD_MAP_NO_LEVEL, 8, [-0x160, 0, 0]));
+    assert_eq!((world.nodes[1].level, world.nodes[1].kind, world.nodes[1].position), (2, 1, [0x20, 0x12, -0x40]));
+    assert_eq!(world.paths[0], WorldMapPath { animation: 0, cost: 5, bits: 2 });
+    assert!(world.signs.is_empty());
+    assert_eq!(world.buildings, vec![WorldMapMarker { index: 1, position: [0x20000, 0, -0x20000] }]);
+    assert_eq!(world.toad_houses.len(), 1);
+    assert_eq!(world.roaming, [[1, 0], [1, 1]]);
+
+    // Unchanged maps write the bytes they were read from.
+    let mut written = overlay.clone();
+    write_world_maps(&mut written, base, &maps).unwrap();
+    assert_eq!(written, overlay);
+
+    let mut edited = maps.clone();
+    edited.worlds[2].nodes[1].position = [0x60, 0, 0x40];
+    edited.worlds[2].nodes[1].level = 7;
+    edited.worlds[2].nodes[1].exits[0].bits = 0x42;
+    edited.worlds[2].paths[0].cost = 9;
+    edited.worlds[2].buildings[0].position[0] = 0x30000;
+    write_world_maps(&mut written, base, &edited).unwrap();
+    assert_eq!(parse_world_maps(&written, base).unwrap(), edited);
+    assert_eq!(written.len(), overlay.len());
+
+    // Nothing may grow, shrink, or name what the world does not have.
+    let mut grown = maps.clone();
+    grown.worlds[0].nodes[0].exits.push(WorldMapExit::default());
+    assert!(write_world_maps(&mut written, base, &grown).is_err());
+    let mut astray = maps.clone();
+    astray.worlds[0].nodes[0].exits[0].destination = 2;
+    assert!(write_world_maps(&mut written, base, &astray).is_err());
+    assert_eq!(parse_world_maps(&written, base).unwrap(), edited);
+
+    assert!(parse_world_maps(&[0u8; 0x400], base).is_err());
+}

@@ -32,6 +32,7 @@ mod layers;
 mod rom;
 mod uploads;
 mod virtual_rom;
+mod world_map;
 
 use rom::Backing;
 pub use virtual_rom::unmount_all as unmount_virtual_roms;
@@ -368,6 +369,8 @@ impl Shared {
             Request::WriteBanner { bytes } => self.write_banner(&bytes),
             Request::TilesetResources { subject } => self.tileset_resources(subject),
             Request::WriteFiles { files } => self.write_files(&files),
+            Request::WorldMaps => self.world_maps(),
+            Request::WriteWorldMaps { maps } => self.write_world_maps(&maps),
             Request::BuildConfig => self.ncpatcher_only().and_then(|()| self.build_config()),
             Request::SetPreferences { autosave_minutes, backups_kept } => {
                 self.ncpatcher_only().and_then(|()| self.set_preferences(autosave_minutes, backups_kept))

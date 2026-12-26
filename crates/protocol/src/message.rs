@@ -1,5 +1,7 @@
 use bigstar_core::Error;
-use bigstar_formats::{GlueBlock, NsmbLevelCamera, NsmbLevelCourse, NsmbLevelHeader, NsmbLevelObject, NsmbLevelScreen, NsmbLevelView, RgbaImage};
+use bigstar_formats::{
+    GlueBlock, NsmbLevelCamera, NsmbLevelCourse, NsmbLevelHeader, NsmbLevelObject, NsmbLevelScreen, NsmbLevelView, RgbaImage, WorldMaps,
+};
 use bigstar_level::{
     BackgroundLayer, LevelEntityInsertions, LevelEntitySelection, LevelEntityUpdates, LevelTilesetReferences, ModuleDataCatalog, ReorderKind,
     ScreenBlock,
@@ -9,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::graphics::{ActorCatalog, ActorDraw, ActorInput, LevelGraphics, ProjectSettings, TextureData, TextureId};
 
 /// Bumped whenever a message changes shape. The host refuses a frontend that disagrees.
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 pub type RequestId = u64;
 
@@ -209,6 +211,13 @@ pub enum Request {
     /// change once.
     WriteFiles {
         files: Vec<FileWrite>,
+    },
+    /// The game's eight world maps, as the open project has them.
+    WorldMaps,
+    /// Saves the world maps: into the ROM when it is edited directly, and otherwise as a source file of patches in a
+    /// module, for the next build. Their lists must be as long as the ones they replace.
+    WriteWorldMaps {
+        maps: Box<WorldMaps>,
     },
     /// What NCPatcher configuration the project has, so a legacy one can be offered for migration before a build.
     BuildConfig,
@@ -538,6 +547,7 @@ pub enum Response {
         target: String,
     },
     TilesetResources(Box<TilesetResources>),
+    WorldMaps(Box<WorldMaps>),
     BuildConfig(BuildConfigKind),
     /// How much of an upload the host holds so far.
     Uploaded {

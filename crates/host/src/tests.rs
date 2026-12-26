@@ -1968,6 +1968,47 @@ fn a_real_rom_edited_directly_draws_and_saves() {
     assert_eq!(open_level(&mut fresh, "course/A01_2").objects, open_level(&mut session, "course/A01_2").objects);
 }
 
+/// A real ROM, named by `BIGSTAR_NSMB_ROM`, edited directly: its world maps are read out of the compressed overlay, and
+/// a saved edit is in the file, still compressed and with everything else as it was, when it is opened again.
+#[test]
+fn a_real_roms_world_maps_are_read_and_saved() {
+    let Some(rom) = std::env::var_os("BIGSTAR_NSMB_ROM") else { return };
+    let fixture = Fixture::new("host-real-world-maps");
+    std::fs::create_dir_all(fixture.root.path().join("roms")).unwrap();
+    std::fs::copy(&rom, fixture.root.path().join("roms/game.nds")).unwrap();
+    let mut session = fixture.rom_session();
+    session.handle(Request::OpenRom { path: fixture.full("roms/game.nds") }).unwrap();
+    let Response::WorldMaps(maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    let counts: Vec<(usize, usize)> = maps.worlds.iter().map(|world| (world.nodes.len(), world.paths.len())).collect();
+    assert_eq!(counts, [(19, 23), (20, 24), (18, 23), (19, 23), (24, 30), (21, 26), (18, 24), (19, 22)]);
+    let first = &maps.worlds[0];
+    // 1-1: the first level, to the right of the start.
+    assert_eq!((first.nodes[1].level, first.nodes[1].kind, first.nodes[1].position), (0, 1, [-0x120, 0, 0]));
+    assert_eq!(first.nodes[0].exits.len(), 1);
+    assert_eq!((first.signs.len(), first.buildings.len(), first.toad_houses.len()), (4, 2, 7));
+
+    let mut edited = maps.clone();
+    edited.worlds[0].nodes[1].position = [-0x110, 0, 0x10];
+    edited.worlds[0].nodes[1].level = 3;
+    edited.worlds[7].paths[12].cost = 1;
+    session.handle(Request::WriteWorldMaps { maps: edited.clone() }).unwrap();
+    // The session that saved reads its own edit back.
+    assert_eq!(session.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(edited.clone()));
+
+    let mut fresh = fixture.rom_session();
+    fresh.handle(Request::OpenRom { path: fixture.full("roms/game.nds") }).unwrap();
+    assert_eq!(fresh.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(edited));
+    assert_eq!(open_level(&mut fresh, "course/A01_1").objects, open_level(&mut session, "course/A01_1").objects);
+
+    // The overlay is the size it was once loaded, and still compressed in the ROM.
+    let mut before = bigstar_project::RomReader::open(&rom).unwrap();
+    let mut after = bigstar_project::RomReader::open(fixture.root.path().join("roms/game.nds")).unwrap();
+    assert_eq!(after.read_overlay(8).unwrap().len(), before.read_overlay(8).unwrap().len());
+    let (before, after) = (before.overlay_entry(8).unwrap(), after.overlay_entry(8).unwrap());
+    assert_eq!(after.reserved >> 24, before.reserved >> 24);
+    assert_eq!((after.ram_address, after.ram_size, after.file_id), (before.ram_address, before.ram_size, before.file_id));
+}
+
 /// A real ROM, named by `BIGSTAR_NSMB_ROM`, uploaded and downloaded in pieces of the size frontends send: untouched, it
 /// comes back byte for byte. Skipped without one.
 #[test]

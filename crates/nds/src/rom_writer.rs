@@ -1,8 +1,8 @@
 //! Replacing files in a whole `.nds` held in memory. Port of the in-place half of NCPatcher's `NdsRom::commit`
 //! (`source/rom/nds_rom.cpp`), so a ROM Big Star writes is laid out the way NCPatcher would have laid it out.
 //!
-//! Only what editing a ROM directly needs: replacing NitroFS files and the banner. The ARM binaries, the overlay
-//! tables, the FNT and the FAT's length never change here, so nothing ever has to move and NCPatcher's full
+//! Only what editing a ROM directly needs: replacing NitroFS files, overlays and the banner. The ARM binaries, the
+//! FNT and the lengths of the FAT and the overlay table never change here, so nothing ever has to move and NCPatcher's full
 //! `rebuildLayout` has no counterpart. A file goes back into its own extent when it still fits before whatever comes
 //! next, and is appended after the used ROM when it does not; the extent it left becomes dead space, as it does in
 //! NCPatcher, whose `rom pack` reclaims it.
@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use bigstar_core::{Error, ErrorCode, LittleEndianWriter, Result};
 
 use crate::rom::header_offset as at;
-use crate::{FatEntry, RomHeader, banner_size, crc16, parse_fat, parse_rom_header};
+use crate::{FatEntry, OVERLAY_TABLE_ENTRY_SIZE, RomHeader, banner_size, crc16, parse_fat, parse_rom_header};
 
 /// The header checksum covers everything before itself.
 const HEADER_CHECKSUM_COVERAGE: usize = at::HEADER_CHECKSUM;
@@ -41,6 +41,8 @@ pub struct NdsRomWriter {
     fat: Vec<FatEntry>,
     pending_files: BTreeMap<u16, Vec<u8>>,
     pending_banner: Option<Vec<u8>>,
+    /// Offsets into the ROM of overlay table words to rewrite, with their new values.
+    pending_words: BTreeMap<u32, u32>,
 }
 
 impl NdsRomWriter {
@@ -51,7 +53,7 @@ impl NdsRomWriter {
         let end = start.checked_add(usize::try_from(fat_region.size).map_err(|_| out_of_bounds("FAT size"))?);
         let fat_bytes = end.and_then(|end| bytes.get(start..end)).ok_or_else(|| out_of_bounds("the FAT is past the end of the ROM"))?;
         let fat = parse_fat(fat_bytes)?;
-        Ok(Self { bytes, header, fat, pending_files: BTreeMap::new(), pending_banner: None })
+        Ok(Self { bytes, header, fat, pending_files: BTreeMap::new(), pending_banner: None, pending_words: BTreeMap::new() })
     }
 
     pub fn header(&self) -> &RomHeader {
@@ -78,6 +80,28 @@ impl NdsRomWriter {
         }
         self.pending_files.insert(file_id, data);
         Ok(())
+    }
+
+    /// Replaces ARM9 overlay `overlay_id` with `data`, which is BLZ-compressed or not as `compressed` says. The
+    /// overlay table's last word says which, and how long the compressed file is, so it is rewritten to match; the
+    /// overlay must load to the size it had.
+    pub fn set_overlay(&mut self, overlay_id: u32, data: Vec<u8>, compressed: bool) -> Result<()> {
+        let table = self.header.arm9_overlay_table;
+        let reader = bigstar_core::LittleEndianReader::new(&self.bytes);
+        for index in 0..table.size / OVERLAY_TABLE_ENTRY_SIZE as u32 {
+            let entry = (table.rom_offset + index * OVERLAY_TABLE_ENTRY_SIZE as u32) as usize;
+            if reader.u32(entry)? != overlay_id {
+                continue;
+            }
+            let file_id = u16::try_from(reader.u32(entry + 0x18)?).map_err(|_| invalid("the overlay's file id is outside the ROM's files"))?;
+            let stored = if compressed { u32::try_from(data.len()).ok().filter(|size| *size <= 0xFF_FFFF) } else { Some(0) };
+            let stored = stored.ok_or_else(|| out_of_bounds("a compressed overlay cannot be larger than 16 MiB"))?;
+            let flags = ((reader.u32(entry + 0x1C)? >> 24) & !1) | u32::from(compressed);
+            self.set_file(file_id, data)?;
+            self.pending_words.insert(entry as u32 + 0x1C, (flags << 24) | stored);
+            return Ok(());
+        }
+        Err(invalid(format!("this ROM has no overlay {overlay_id}")))
     }
 
     /// A banner's length is fixed by the version it declares, and growing the region would mean laying the whole
@@ -107,6 +131,10 @@ impl NdsRomWriter {
 
         if let Some(banner) = self.pending_banner.take() {
             self.write_region(self.header.banner_rom_offset, &banner)?;
+        }
+
+        for (offset, word) in std::mem::take(&mut self.pending_words) {
+            self.write_region(offset, &word.to_le_bytes())?;
         }
 
         let mut used = self.header.total_used_rom_size;

@@ -267,13 +267,24 @@ pub struct ModuleComponent {
     /// Glob patterns naming the ROM destinations this component owns. While the component is enabled they record
     /// ownership; while it is disabled they are subtracted from the module's own tree.
     pub files: Vec<String>,
+    /// The source files the component compiles, and whether they go into the ARM9.
+    pub sources: Vec<PathBuf>,
+    pub arm9: bool,
     /// Component keys NCPatcher does not define, verbatim. nsmb-coop-module's `objects:` rides here.
     pub extra: Value,
 }
 
 impl Default for ModuleComponent {
     fn default() -> Self {
-        Self { name: String::new(), enabled: true, disabled_because: String::new(), files: Vec::new(), extra: Value::Null }
+        Self {
+            name: String::new(),
+            enabled: true,
+            disabled_because: String::new(),
+            files: Vec::new(),
+            sources: Vec::new(),
+            arm9: false,
+            extra: Value::Null,
+        }
     }
 }
 
@@ -603,6 +614,8 @@ pub fn parse_module_graph(json: &str) -> Result<ModuleGraph> {
                         enabled: flag(component, "enabled"),
                         disabled_because: text(component, "disabled-because"),
                         files: string_list(component, "files"),
+                        sources: string_list(component, "sources").into_iter().map(PathBuf::from).collect(),
+                        arm9: text(at(component, "target"), "proc") == "arm9",
                         extra: at(component, "extra").clone(),
                     })
                     .collect(),
