@@ -8,6 +8,7 @@
 use bigstar_formats::{
     ModelMesh, WORLD_MAP_MAX_BUILDINGS, WORLD_MAP_MAX_EXITS, WORLD_MAP_MAX_ROUTES, WORLD_MAP_MAX_SIGNS, WORLD_MAP_MAX_STEPS,
     WORLD_MAP_MAX_TOAD_HOUSES, WORLD_MAP_NO_LEVEL, WorldMap, WorldMapExit, WorldMapMarker, WorldMapNode, WorldMapPath, WorldMapStep, WorldMaps,
+    world_map_mark,
 };
 use bigstar_protocol::LevelGroup;
 use egui::{Align2, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -503,6 +504,12 @@ fn remove_node(world: &mut WorldMap, index: usize) {
         return;
     }
     world.nodes.remove(index);
+    // Its mark on the lower screen goes with it, where the world has marks.
+    for marks in [&mut world.marks, &mut world.marks_late] {
+        if index < marks.len() {
+            marks.remove(index);
+        }
+    }
     for node in &mut world.nodes {
         node.exits.retain_mut(|exit| renumbered(exit.destination, index).map(|to| exit.destination = to).is_some());
         node.camera_node = renumbered(node.camera_node, index).unwrap_or(0);
@@ -583,6 +590,13 @@ fn join(world: &mut WorldMap, from: usize, to: usize, animation: u8, most_paths:
 /// A node added beside the last one: a junction that opens no level, to be moved and joined.
 fn add_node(world: &mut WorldMap) -> usize {
     let [x, y, z] = world.nodes.last().map_or([0; 3], |node| node.position);
+    // A world whose nodes are all marked on the lower screen gets a mark for the new one, by where it stands.
+    if world.marks.len() == world.nodes.len() {
+        world.marks.push(world_map_mark(world, &world.marks, [x, y, z + 64]));
+    }
+    if !world.marks_late.is_empty() && world.marks_late.len() == world.nodes.len() {
+        world.marks_late.push(world_map_mark(world, &world.marks_late, [x, y, z + 64]));
+    }
     world.nodes.push(WorldMapNode { level: WORLD_MAP_NO_LEVEL, kind: 20, position: [x, y, z + 64], ..Default::default() });
     world.nodes.len() - 1
 }
@@ -961,6 +975,10 @@ fn node_panel(
     // With room for more: the most paths a world may have.
     let (room, most_paths) = (room.is_some(), room.unwrap_or(0));
     let (nodes, paths) = (world.nodes.len(), world.paths.len());
+    // Where the node would be marked on the lower screen going by where it stands, for each picture that marks it.
+    let place = world.nodes.get(index).map_or([0; 3], |node| node.position);
+    let by_place = [world_map_mark(world, &world.marks, place), world_map_mark(world, &world.marks_late, place)];
+    let (marks, marks_late) = (world.marks.get_mut(index), world.marks_late.get_mut(index));
     let Some(node) = world.nodes.get_mut(index) else { return };
     controls::title(ui, &tr!("world_map.node_title", index, kind = kind_name(node.kind)));
     fields(ui, "world-map-node", |ui| {
@@ -980,6 +998,18 @@ fn node_panel(
             index_field(ui, &mut node.camera_node, nodes);
             controls::hint(ui, tr!("world_map.camera_node_tip"));
         });
+        let names = [tr!("world_map.mark"), tr!("world_map.mark_late")];
+        for ((mark, by_place), name) in [marks, marks_late].into_iter().zip(by_place).zip(names) {
+            let Some(mark) = mark else { continue };
+            field(ui, name, |ui| {
+                ui.add(controls::number(&mut mark[0]).range(-64..=511));
+                ui.add(controls::number(&mut mark[1]).range(-64..=191));
+                if Button::new(tr!("world_map.mark_by_place")).small().enabled(*mark != by_place).show(ui).clicked() {
+                    *mark = by_place;
+                }
+                controls::hint(ui, tr!("world_map.mark_tip"));
+            });
+        }
     });
     ui.add_space(6.0);
     controls::section(ui, tr!("world_map.flags"), |ui| bit_fields(ui, &mut node.bits, &NODE_BITS));

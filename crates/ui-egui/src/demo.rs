@@ -180,7 +180,7 @@ fn demo_world_maps() -> bigstar_formats::WorldMaps {
         };
         let marker = |index, x: i32, z: i32| WorldMapMarker { index, position: [x * 4096, 0, z * 4096] };
         WorldMap {
-            nodes: nodes.into_iter().map(node).collect(),
+            nodes: nodes.iter().copied().map(node).collect(),
             paths: (0..6).map(|path| WorldMapPath { animation: path, cost: 0, bits: if path == 3 { 2 } else { 0 } }).collect(),
             signs: vec![marker(3, 0, -48)],
             buildings: vec![marker(5, 96, 8), marker(6, 224, -24)],
@@ -192,6 +192,8 @@ fn demo_world_maps() -> bigstar_formats::WorldMaps {
                 vec![WorldMapStep { path: 5, bits: 0x18 }],
             ],
             files: Vec::new(),
+            marks: nodes.iter().map(|node| [(128 + node.2 * 15 / 64) as i16, (55 + node.3 * 20 / 64) as i16]).collect(),
+            marks_late: Vec::new(),
         }
     };
     WorldMaps { worlds: (0..8).map(world).collect(), room: Some(false), more: None }

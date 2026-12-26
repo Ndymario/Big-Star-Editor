@@ -26,6 +26,8 @@ const NODE_RECORD: usize = 0x0C;
 const PLACE_RECORD: usize = 0x18;
 const MARKER_RECORD: usize = 0x10;
 const EXIT_END: u8 = 0xFF;
+/// The lists of lower-screen marks: one a world, and the last world's second.
+const MARK_LISTS: usize = WORLD_MAP_COUNT + 1;
 /// What the game has room for in a world while it runs, and the most steps of a route that are read back.
 pub const WORLD_MAP_MAX_EXITS: usize = 8;
 pub const WORLD_MAP_MAX_SIGNS: usize = 5;
@@ -105,6 +107,22 @@ pub struct WorldMap {
     /// found. Read for the editor to draw by, and never written.
     #[serde(default)]
     pub files: Vec<String>,
+    /// Where each node is marked on the lower screen's map, in its pixels: x along the map, which scrolls, and y
+    /// down. A node the picture does not show is kept off the screen at -9, -13. Empty when the lists were not found.
+    #[serde(default)]
+    pub marks: Vec<[i16; 2]>,
+    /// The same for the picture the last world changes to once its second half opens; empty in the others.
+    #[serde(default)]
+    pub marks_late: Vec<[i16; 2]>,
+}
+
+/// Where a node at `position` would be marked on the lower screen's map, going by the marked node nearest to it:
+/// the game's pictures draw the map's three rows 20 pixels apart, and about 15 pixels to 64 units along.
+pub fn world_map_mark(world: &WorldMap, marks: &[[i16; 2]], position: [i32; 3]) -> [i16; 2] {
+    let shown = world.nodes.iter().zip(marks).filter(|(_, mark)| mark[1] >= 0);
+    let near = shown.min_by_key(|(node, _)| (i64::from(node.position[0]) - i64::from(position[0])).abs());
+    let x = near.map_or(128, |(node, mark)| i32::from(mark[0]) + (position[0] - node.position[0]) * 15 / 64);
+    [x.clamp(0, 511) as i16, (55 + position[2] * 20 / 64).clamp(0, 191) as i16]
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +209,30 @@ impl Overlay<'_> {
             .step_by(4)
             .find(|offset| self.looks_like_table(*offset))
             .ok_or_else(|| parse_error("the world map tables are not in this overlay"))
+    }
+
+    /// One list of lower-screen marks, as the record at `offset` names it: where it is and how many it holds.
+    fn mark_list(&self, offset: usize) -> Option<(usize, usize)> {
+        let list = self.offset_of(self.reader.u32(offset).ok()?)?;
+        let count = self.reader.u32(offset + 4).ok()? as usize;
+        let on_the_map = |mark: usize| {
+            let at = |i| self.reader.u16(list + mark * 4 + i).map(|value| value as i16);
+            at(0).is_ok_and(|x| (-64..512).contains(&x)) && at(2).is_ok_and(|y| (-64..192).contains(&y))
+        };
+        ((1..=WORLD_MAP_MORE_NODES).contains(&count) && (0..count).all(on_the_map)).then_some((list, count))
+    }
+
+    /// Where the table of those lists is: nine records of a pointer and a count, with nothing else like it.
+    fn marks_table(&self) -> Option<usize> {
+        (0..=self.length.saturating_sub(MARK_LISTS * 8))
+            .step_by(4)
+            .find(|offset| (0..MARK_LISTS).all(|list| self.mark_list(offset + list * 8).is_some()))
+    }
+
+    fn marks(&self, record: usize) -> Vec<[i16; 2]> {
+        let Some((list, count)) = self.mark_list(record) else { return Vec::new() };
+        let at = |offset| self.reader.u16(offset).unwrap_or(0) as i16;
+        (0..count).map(|mark| [at(list + mark * 4), at(list + mark * 4 + 2)]).collect()
     }
 
     fn layouts(&self) -> Result<Vec<Layout>> {
@@ -302,7 +344,16 @@ impl Overlay<'_> {
 /// Reads the eight world maps out of the decompressed world map overlay, which the game loads at `ram_address`.
 pub fn parse_world_maps(overlay: &[u8], ram_address: u32) -> Result<WorldMaps> {
     let overlay = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address };
-    Ok(WorldMaps { worlds: overlay.layouts()?.iter().map(|layout| overlay.world(layout)).collect::<Result<_>>()?, room: None, more: None })
+    let mut worlds = overlay.layouts()?.iter().map(|layout| overlay.world(layout)).collect::<Result<Vec<_>>>()?;
+    if let Some(table) = overlay.marks_table() {
+        for (index, world) in worlds.iter_mut().enumerate() {
+            world.marks = overlay.marks(table + index * 8);
+        }
+        if let Some(last) = worlds.last_mut() {
+            last.marks_late = overlay.marks(table + WORLD_MAP_COUNT * 8);
+        }
+    }
+    Ok(WorldMaps { worlds, room: None, more: None })
 }
 
 /// How many files the game names for each world.
@@ -364,6 +415,11 @@ fn put_markers(data: &mut [u8], offset: usize, markers: &[WorldMapMarker]) -> Re
     Ok(())
 }
 
+/// The lists of lower-screen marks in the order the game keeps them.
+fn mark_lists(maps: &WorldMaps) -> impl Iterator<Item = &Vec<[i16; 2]>> {
+    maps.worlds.iter().map(|world| &world.marks).chain(maps.worlds.last().map(|world| &world.marks_late))
+}
+
 /// Refuses a world that names a node or a path it does not have: the game reads its tables without checking.
 fn check_names(number: usize, world: &WorldMap) -> Result<()> {
     let node_in_range = |node: i64| (0..world.nodes.len() as i64).contains(&node);
@@ -405,6 +461,9 @@ pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) 
     };
     if maps.worlds.len() != WORLD_MAP_COUNT {
         return Err(invalid("the game has eight world maps"));
+    }
+    if mark_lists(maps).flatten().any(|[x, y]| !(-64..512).contains(x) || !(-64..192).contains(y)) {
+        return Err(invalid("a node's mark on the lower screen is off its map: x is -64 to 511, y -64 to 191"));
     }
     for (number, ((((world, layout), exits), current), routes)) in maps.worlds.iter().zip(&layouts).zip(&exits).zip(&current).zip(&routes).enumerate()
     {
@@ -453,6 +512,16 @@ pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) 
             }
         }
     }
+    // The lower screen's marks keep their lists: a mark past a list's end has nowhere to go.
+    let lists = {
+        let read = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address };
+        read.marks_table().map(|table| (0..MARK_LISTS).filter_map(|list| read.mark_list(table + list * 8)).collect::<Vec<_>>())
+    };
+    for ((list, count), marks) in lists.into_iter().flatten().zip(mark_lists(maps)) {
+        for (mark, [x, y]) in marks.iter().take(count).enumerate() {
+            put(overlay, list + mark * 4, &[x.to_le_bytes(), y.to_le_bytes()].concat())?;
+        }
+    }
     Ok(())
 }
 
@@ -499,6 +568,9 @@ pub fn grow_world_maps(overlay: &[u8], ram_address: u32, maps: &WorldMaps) -> Re
     let table = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address }.table()?;
     if maps.worlds.len() != WORLD_MAP_COUNT {
         return Err(invalid("the game has eight world maps"));
+    }
+    if mark_lists(maps).flatten().any(|[x, y]| !(-64..512).contains(x) || !(-64..192).contains(y)) {
+        return Err(invalid("a node's mark on the lower screen is off its map: x is -64 to 511, y -64 to 191"));
     }
     let mut image = overlay.to_vec();
     image.resize(image.len().next_multiple_of(4), 0);
@@ -563,6 +635,15 @@ pub fn grow_world_maps(overlay: &[u8], ram_address: u32, maps: &WorldMaps) -> Re
         put(&mut growing.image, record + 0x20, &(world.nodes.len() as u16).to_le_bytes())?;
         put(&mut growing.image, record + 0x22, &(world.paths.len() as u16).to_le_bytes())?;
         put(&mut growing.image, record + 0x24, &world.flags.to_le_bytes())?;
+    }
+    // The lower screen's marks: a list that was read is written anew, at the length it has now.
+    let marks_table = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address }.marks_table();
+    for (list, marks) in mark_lists(maps).enumerate().filter(|(_, marks)| !marks.is_empty()) {
+        let Some(record) = marks_table.map(|table| table + list * 8) else { break };
+        let at = growing.table(marks.iter().flatten().flat_map(|value| value.to_le_bytes()).collect(), &[])?;
+        put(&mut growing.image, record, &(ram_address + at as u32).to_le_bytes())?;
+        growing.pointers.push(record);
+        put(&mut growing.image, record + 4, &(marks.len().min(WORLD_MAP_MORE_NODES) as u32).to_le_bytes())?;
     }
     growing.pointers.sort_unstable();
     Ok(GrownWorldMaps { image: growing.image, start, pointers: growing.pointers })

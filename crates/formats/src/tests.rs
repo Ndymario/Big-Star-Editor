@@ -1042,6 +1042,15 @@ fn world_map_overlay(base: u32) -> Vec<u8> {
         put_u16(&mut data, record + 0x22, 1);
         put_u16(&mut data, record + 0x24, 4);
     }
+    // The lower screen's marks: nine lists of two, and the table that names them.
+    let lists: Vec<u32> = (0..9u16)
+        .map(|list| {
+            let at = base + data.len() as u32;
+            data.extend([11, 55, 31 + list, (-13i16) as u16].into_iter().flat_map(u16::to_le_bytes));
+            at
+        })
+        .collect();
+    data.extend(lists.into_iter().flat_map(|list| words(&[list, 2])));
     data
 }
 
@@ -1058,6 +1067,8 @@ fn world_maps_are_found_read_and_written_in_place() {
     assert_eq!((world.nodes[1].level, world.nodes[1].kind, world.nodes[1].position), (2, 1, [0x20, 0x12, -0x40]));
     assert_eq!(world.paths[0], WorldMapPath { animation: 0, cost: 5, bits: 2 });
     assert_eq!(world.routes, vec![vec![WorldMapStep { path: 0, bits: 0x20 }, WorldMapStep { path: 0, bits: 0x14 }]]);
+    assert_eq!(world.marks, vec![[11, 55], [33, -13]]);
+    assert_eq!((maps.worlds[0].marks_late.len(), maps.worlds[7].marks_late.clone()), (0, vec![[11, 55], [39, -13]]));
     assert!(world.signs.is_empty());
     assert_eq!(world.buildings, vec![WorldMapMarker { index: 1, position: [0x20000, 0, -0x20000] }]);
     assert_eq!(world.toad_houses.len(), 1);
@@ -1075,6 +1086,8 @@ fn world_maps_are_found_read_and_written_in_place() {
     edited.worlds[2].paths[0].cost = 9;
     edited.worlds[2].buildings[0].position[0] = 0x30000;
     edited.worlds[2].routes[0][1] = WorldMapStep { path: 0, bits: 0x06 };
+    edited.worlds[2].marks[1] = [200, 35];
+    edited.worlds[7].marks_late[0] = [300, 75];
     write_world_maps(&mut written, base, &edited).unwrap();
     assert_eq!(parse_world_maps(&written, base).unwrap(), edited);
     assert_eq!(written.len(), overlay.len());
@@ -1113,14 +1126,17 @@ fn world_maps_grow_into_new_tables_after_the_overlay() {
     world.signs.push(WorldMapMarker { index: 1, position: [1, 2, 3] });
     world.routes.push(vec![WorldMapStep { path: 1, bits: 0x10 }]);
     world.routes[0].push(WorldMapStep::default());
+    // The added node is marked on the lower screen by its neighbour: a row down, a little along.
+    let mark = world_map_mark(world, &world.marks, [-0x160 + 64, 0, 64]);
+    assert_eq!(mark, [26, 75]);
+    world.marks.push(mark);
     let grown = grow_world_maps(&overlay, base, &maps).unwrap();
     assert_eq!(parse_world_maps(&grown.image, base).unwrap(), maps);
     // Every word that points into the new tables is listed, and nothing before them changed but the table of worlds.
     assert!(grown.pointers.iter().all(|at| u32::from_le_bytes(grown.image[*at..at + 4].try_into().unwrap()) >= base + grown.start as u32));
-    let changed = (0..overlay.len()).filter(|at| overlay[*at] != grown.image[*at]);
-    assert!(
-        changed.clone().count() > 0 && changed.max().unwrap() - (0..overlay.len()).find(|at| overlay[*at] != grown.image[*at]).unwrap() < 8 * 0x28
-    );
+    // The table of worlds is at 0x40, and the table of the lower screen's marks ends the overlay.
+    let tables = |at: &usize| (0x40..0x40 + 8 * 0x28).contains(at) || *at >= overlay.len() - 9 * 8;
+    assert!((0..overlay.len()).filter(|at| overlay[*at] != grown.image[*at]).all(|at| tables(&at)));
 
     // No more than the game has room for, and nothing the world does not have.
     let mut crowded = maps.clone();

@@ -3238,12 +3238,17 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     harness.get_by_label("Add node").click();
     harness.run();
     assert_eq!(nodes(&harness), before + 1);
+    // The new node is marked on the lower screen's map a row below the last, and the mark can be moved.
+    let marks = |harness: &Harness<'static, BigStarApp>| harness.state().workspace.world_maps.as_ref().unwrap().0.maps.worlds[1].marks.clone();
+    assert_eq!((marks(&harness).len(), marks(&harness)[before]), (before + 1, [180, 75]));
+    assert!(harness.query_by_label("From position").is_some());
     // The button is at the foot of a long panel.
     harness.get_by_label("Remove node").scroll_to_me();
     harness.run();
     harness.get_by_label("Remove node").click();
     harness.run();
     assert_eq!(nodes(&harness), before);
+    assert_eq!(marks(&harness).len(), before);
 
     // The module's save patch makes room for more of both, and can be taken away again.
     harness.state_mut().workspace.world_maps.as_mut().unwrap().1.picked = None;

@@ -1996,7 +1996,13 @@ fn a_real_roms_world_maps_are_read_and_saved() {
     let steps: Vec<(u8, u8)> = first.routes[0].iter().map(|step| (step.path, step.bits)).collect();
     assert_eq!(steps, [(0, 0), (1, 0x20), (2, 0), (3, 0), (4, 0), (19, 4)]);
 
+    // The lower screen's marks: one a node, the start at the left of the middle row, and a second list for World 8.
+    assert!(maps.worlds.iter().all(|world| world.marks.len() == world.nodes.len()));
+    assert_eq!((first.marks[0], first.marks[1], maps.worlds[7].marks_late.len()), ([11, 55], [31, 55], 18));
+
     let mut edited = maps.clone();
+    edited.worlds[0].marks[1] = [40, 35];
+    edited.worlds[7].marks_late[3] = [100, 75];
     edited.worlds[5].routes[3][1] = bigstar_formats::WorldMapStep { path: 9, bits: 0x10 };
     edited.worlds[0].nodes[1].position = [-0x110, 0, 0x10];
     edited.worlds[0].nodes[1].level = 3;
@@ -2047,6 +2053,7 @@ fn a_real_projects_world_maps_grow_with_the_module() {
         world.nodes[1].exits.push(bigstar_formats::WorldMapExit { destination: node, path, bits: 2 });
         world.nodes[node as usize].exits.push(bigstar_formats::WorldMapExit { destination: 1, path, bits: 0x40 });
         world.routes[0].push(bigstar_formats::WorldMapStep { path: 19, bits: 0x08 });
+        world.marks.push(bigstar_formats::world_map_mark(world, &world.marks, [-0x120, 0, -0x40]));
     }
     let newest = world.paths.len() as u8 - 1;
     let open = &mut world.nodes[0].reveal_paths[0];
@@ -2084,6 +2091,25 @@ fn a_real_projects_world_maps_grow_with_the_module() {
         world.nodes[from].exits.push(bigstar_formats::WorldMapExit { destination: node, path, bits: 3 });
         world.nodes[node as usize].exits.push(bigstar_formats::WorldMapExit { destination: from as u8, path, bits: 1 | 0x40 });
         *world.nodes[0].reveal_paths[0].iter_mut().find(|path| **path == 0).unwrap() = path;
+    }
+    // With BIGSTAR_WORLD_MAP_LEVEL the last node is a level, 1-1 again, whose clearing opens a path to one more node.
+    if std::env::var_os("BIGSTAR_WORLD_MAP_LEVEL").is_some() {
+        let (node, path) = (world.nodes.len() as u8, world.paths.len() as u8);
+        let last = node as usize - 1;
+        (world.nodes[last].level, world.nodes[last].kind, world.nodes[last].bits) = (world.nodes[1].level, world.nodes[1].kind, world.nodes[1].bits);
+        world.nodes[last].reveal_paths[0][0] = path;
+        world.nodes.push(bigstar_formats::WorldMapNode { level: 0xB9, kind: 20, position: [x - 0x40 * 4, y, z], ..Default::default() });
+        world.paths.push(bigstar_formats::WorldMapPath { animation, cost: 0, bits: 1 });
+        world.nodes[last].exits.push(bigstar_formats::WorldMapExit { destination: node, path, bits: 3 });
+        world.nodes[node as usize].exits.push(bigstar_formats::WorldMapExit { destination: last as u8, path, bits: 1 | 0x40 });
+    }
+    // Each added node gets its mark on the lower screen from where it stands.
+    for node in world.marks.len()..world.nodes.len() {
+        world.marks.push(bigstar_formats::world_map_mark(world, &world.marks, world.nodes[node].position));
+    }
+    // Left of the start is off the picture, so the three nodes there are marked by hand, along its empty lower row.
+    if std::env::var_os("BIGSTAR_WORLD_MAP_LEVEL").is_some() {
+        world.marks[25..].copy_from_slice(&[[31, 75], [51, 75], [71, 75]]);
     }
     session.handle(Request::WriteWorldMaps { maps: maps.clone() }).unwrap();
     assert_eq!(session.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(maps));

@@ -75,6 +75,17 @@ game then reads its own tables again.
 A new path's walk is added to the world's `move` file as a straight line, to be reshaped in Blender. The game keeps a
 path closed until a node's list of paths to reveal names it.
 
+### The lower screen's map
+
+The lower screen marks where the player and the two wandering enemies are on a picture of the world. Where each node
+is marked is a list of pixel positions in overlay 8, one list a world and a second for the last world's later picture.
+A node's panel shows its mark as **Lower screen**; **From position** sets it by where the node stands, going by the
+nearest marked node, which is also what an added node starts with. Without the module the lists are changed where
+they are; with it they are written anew at their new lengths, and the game's table of them pointed at the new ones.
+
+The picture itself, with its dots and lines and the tiles that show a path once it opens, is files of the ROM and
+tables the editor does not write: an added node has a mark but no dot.
+
 ### The save patch (experimental)
 
 The save file has one flag byte for each node and path, 25 and 30 to a world, and the game's code is compiled around
@@ -92,7 +103,5 @@ project hooks one of them.
   seen there, and comes back with the patch unless the file was erased or copied over meanwhile.
 - A project's own code that reads the node and path flags from the save file sees the first 25 and 30 only. The coop
   project sends the save file to the second player that way, so its second player would not see the rest.
-- The lower screen's map takes each world's node positions from fixed lists in the game, which the editor does not
-  write yet: a node added to a world is drawn there in the wrong place.
 
 **Go back to 25 nodes and 30 paths** removes the file, once no world has more than that.
