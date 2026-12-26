@@ -910,7 +910,8 @@ impl TabViewer for Viewer<'_, '_> {
             }
             DocTab::WorldMaps => {
                 let Some((doc, view)) = self.world_maps.as_mut() else { return };
-                for path in view.files_wanted() {
+                let wanted = doc.maps.worlds.get(view.world).map(|world| view.files_wanted(world)).unwrap_or_default();
+                for path in wanted {
                     self.session.read_file(&path, FileRead::WorldMap);
                 }
                 for (path, bytes) in self.session.take_file_reads(FileRead::WorldMap) {

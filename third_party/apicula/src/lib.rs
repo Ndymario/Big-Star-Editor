@@ -4,7 +4,7 @@
 
 #[macro_use]
 extern crate log;
-extern crate cgmath;
+pub extern crate cgmath;
 
 #[macro_use]
 pub mod errors;

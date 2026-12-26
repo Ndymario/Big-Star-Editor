@@ -1109,3 +1109,19 @@ fn a_real_world_map_model_and_its_paths_are_read() {
     assert!(low < -288.0 && high > 288.0 && high - low < 4000.0, "{low} {high}");
     assert!(crate::parse_nsbmd_mesh(b"BMD0 but nothing else").is_err());
 }
+
+#[test]
+fn the_world_maps_file_table_is_found_by_its_shape() {
+    // File numbers 1 to 4 are a model, a joint animation, a texture animation and a placeholder.
+    let path_of = |number: u32| {
+        ["map/a.nsbmd", "map/a_move.nsbca", "map/a.nsbta", "00DUMMY"].get(number.checked_sub(1)? as usize).map(|path| (*path).to_owned())
+    };
+    let row: Vec<u32> = [1, 2, 4, 3].into_iter().chain([4; 12]).collect();
+    // Before the table, words that name files but not of the right kinds.
+    let words: Vec<u32> = [9, 4, 4, 4, 4].into_iter().chain(row.iter().copied().cycle().take(16 * 8)).collect();
+    let overlay: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let files = world_map_files(&overlay, path_of).unwrap();
+    assert_eq!(files.len(), 8);
+    assert_eq!(files[7][..4], ["map/a.nsbmd", "map/a_move.nsbca", "00DUMMY", "map/a.nsbta"]);
+    assert_eq!(world_map_files(&overlay[..overlay.len() - 4], path_of), None);
+}

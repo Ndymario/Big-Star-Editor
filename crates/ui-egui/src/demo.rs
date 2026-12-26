@@ -187,6 +187,7 @@ fn demo_world_maps() -> bigstar_formats::WorldMaps {
             toad_houses: vec![marker(4, 0, -120)],
             roaming: [[2, 0], [5, 1]],
             flags: 0,
+            files: Vec::new(),
         }
     };
     WorldMaps { worlds: (0..8).map(world).collect() }

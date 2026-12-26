@@ -51,11 +51,28 @@ fn read<T>(what: &str, data: &[u8], body: impl FnOnce(apicula::nitro::Container)
 
 /// The first model of an NSBMD file in its rest pose, with the textures the file carries.
 pub fn parse_nsbmd_mesh(data: &[u8]) -> Result<ModelMesh> {
+    mesh(data, None)
+}
+
+/// The same model as animation `index` of an NSBCA file holds it, on that animation's first frame or its last.
+pub fn parse_nsbmd_mesh_posed(data: &[u8], animation: &[u8], index: usize, at_end: bool) -> Result<ModelMesh> {
+    let what = "the animation cannot be read";
+    let pose = read(what, animation, |file| {
+        let animation = file.animations.get(index).ok_or_else(|| bad(what, "the file has no such animation"))?;
+        let frame = if at_end { animation.num_frames.saturating_sub(1) } else { 0 };
+        Ok(animation.objects_curves.iter().map(|curves| curves.sample_at(frame)).collect())
+    })?;
+    mesh(data, Some(pose))
+}
+
+fn mesh(data: &[u8], pose: Option<Vec<apicula::cgmath::Matrix4<f64>>>) -> Result<ModelMesh> {
     use apicula::primitives::{DynamicState, PolyType, Primitives};
     let what = "the model cannot be read";
     read(what, data, |file| {
         let model = file.models.first().ok_or_else(|| bad(what, "the file holds no model"))?;
-        let objects: Vec<_> = model.objects.iter().map(|object| object.matrix).collect();
+        // A joint the animation does not move keeps its place in the model.
+        let pose = pose.unwrap_or_default();
+        let objects: Vec<_> = model.objects.iter().enumerate().map(|(joint, object)| pose.get(joint).copied().unwrap_or(object.matrix)).collect();
         let uv_mats: Vec<_> = model.materials.iter().map(|material| material.texture_mat).collect();
         let built = Primitives::build(model, PolyType::Tris, DynamicState { objects: &objects, uv_mats: &uv_mats });
         let materials = model

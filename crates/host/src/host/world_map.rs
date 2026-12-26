@@ -5,8 +5,10 @@
 //! module, one for each run of bytes that differs from the clean ROM's overlay, which the next build applies. The maps
 //! are read back as the clean ROM's with that file laid over them, so an edit shows before the build that applies it.
 
-use bigstar_formats::{WORLD_MAP_OVERLAY, WorldMaps, parse_world_maps, write_world_maps};
+use bigstar_formats::{WORLD_MAP_OVERLAY, WorldMaps, parse_world_maps, world_map_files, write_world_maps};
 use bigstar_project::overlay_address;
+
+use std::collections::HashMap;
 
 use super::*;
 
@@ -79,6 +81,13 @@ struct MapOverlay {
     /// For an NCPatcher project: the clean ROM's own copy, and the patch file an edit goes to (empty when no module
     /// can take one).
     project: Option<(Vec<u8>, PathBuf)>,
+    /// The ROM's files by the number the game knows each by: it counts them from the first that has a name.
+    files: HashMap<u32, String>,
+}
+
+fn numbered_files(rom: &RomReader) -> HashMap<u32, String> {
+    let first = rom.files().iter().map(|file| file.id).min().unwrap_or(0);
+    rom.files().iter().map(|file| (u32::from(file.id - first), file.path.clone())).collect()
 }
 
 impl Shared {
@@ -91,7 +100,7 @@ impl Shared {
                 Some(bytes) => bytes,
                 None => rom.read_overlay(WORLD_MAP_OVERLAY)?,
             };
-            return Ok(MapOverlay { bytes, ram_address: entry.ram_address, project: None });
+            return Ok(MapOverlay { bytes, ram_address: entry.ram_address, project: None, files: numbered_files(rom) });
         }
         self.ensure_patcher(open);
         let mut rom = layers::clean_rom(open).ok_or_else(|| not_found("the project has no clean ROM to read the world maps from"))?;
@@ -110,20 +119,25 @@ impl Shared {
             }
         }
         let target = existing.or_else(|| directories.first().map(|directory| directory.join(PATCH_FILE)));
-        Ok(MapOverlay { bytes, ram_address: entry.ram_address, project: Some((clean, target.unwrap_or_default())) })
+        Ok(MapOverlay { bytes, ram_address: entry.ram_address, project: Some((clean, target.unwrap_or_default())), files: numbered_files(&rom) })
     }
 
     pub(super) fn world_maps(&self) -> Result<Response> {
         let mut state = lock(&self.state);
         let open = state.open.as_mut().ok_or_else(no_project)?;
-        let MapOverlay { bytes: overlay, ram_address, .. } = self.world_map_overlay(open)?;
-        Ok(Response::WorldMaps(Box::new(parse_world_maps(&overlay, ram_address)?)))
+        let MapOverlay { bytes: overlay, ram_address, files, .. } = self.world_map_overlay(open)?;
+        let mut maps = parse_world_maps(&overlay, ram_address)?;
+        // What each world is drawn with; without the table the editor draws by the original game's.
+        for (world, files) in maps.worlds.iter_mut().zip(world_map_files(&overlay, |number| files.get(&number).cloned()).unwrap_or_default()) {
+            world.files = files;
+        }
+        Ok(Response::WorldMaps(Box::new(maps)))
     }
 
     pub(super) fn write_world_maps(&self, maps: &WorldMaps) -> Result<Response> {
         let mut state = lock(&self.state);
         let open = state.open.as_mut().ok_or_else(no_project)?;
-        let MapOverlay { bytes: mut overlay, ram_address, project } = self.world_map_overlay(open)?;
+        let MapOverlay { bytes: mut overlay, ram_address, project, .. } = self.world_map_overlay(open)?;
         write_world_maps(&mut overlay, ram_address, maps)?;
         let Some((clean, target)) = project else {
             self.commit_rom(open, vec![(overlay_address(WORLD_MAP_OVERLAY), overlay)], None)?;

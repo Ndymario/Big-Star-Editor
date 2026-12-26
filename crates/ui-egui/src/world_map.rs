@@ -94,59 +94,94 @@ pub struct WorldMapView {
     pub tilt: f32,
     /// Whether the world's own model is drawn under the nodes.
     pub show_model: bool,
-    /// The files asked for, the models that came of them by path, and by world the curves its paths are walked by,
-    /// by animation number.
+    /// The files asked for, and by path the models that came of them and the curves paths are walked by, by
+    /// animation number.
     asked: std::collections::HashSet<String>,
     models: std::collections::HashMap<String, ModelMesh>,
-    curves: std::collections::HashMap<usize, Vec<Vec<[f32; 3]>>>,
+    curves: std::collections::HashMap<String, Vec<Vec<[f32; 3]>>>,
+    /// The files of a model that is drawn posed, until both are here.
+    posing: std::collections::HashMap<String, Vec<u8>>,
     /// The models as last drawn, and what they were drawn for.
     drawn: Option<(Drawn, egui::TextureHandle)>,
 }
 
+/// A model standing in the world: its file, how it is turned, and where it is.
+type Placed = (String, world_map_model::Turn, [f32; 3]);
+
 /// What a drawing of the models depends on: where each stands, the tilt, the plane point at its top left, the pixels
 /// to a unit, and its size.
-type Drawn = (Vec<(String, [f32; 3])>, f32, Vec2, f32, [usize; 2]);
+type Drawn = (Vec<Placed>, f32, Vec2, f32, [usize; 2]);
 
-/// The model files of a world, from 0. The game names most by the world's number, and has some worlds borrow
-/// another's tower, castle and Toad houses.
-// shortcut: the game's own table of these files is in overlay 8 and is not read, so a hack that changed it is drawn
-// with the original choice; read the table when one does.
+/// The model files a world is drawn with.
 struct WorldFiles {
     ground: String,
+    /// The animations its paths are walked by.
+    moves: String,
     /// What stands on the ground and sways: trees, cacti, and the like.
     scenery: Option<String>,
     tower: String,
     castles: [String; 2],
-    /// A Toad house's stand, then the red, green and blue houses.
+    /// A Toad house's stand, then the houses of node kinds 17, 18 and 19.
     house_stand: String,
     houses: [String; 3],
 }
 
+/// Files the game draws in every world: the point under a node, the sign on a path that asks for Star Coins, and the
+/// two that roam (the flying block has a shadow on the ground under it).
 const MAP_POINT: &str = "map/map_point.nsbmd";
+const SIGN: &str = "map/map_dragon.nsbmd";
+const HAMMER_BRO: &str = "enemy/hammer_bros.nsbmd";
+const FLYING_BLOCK: &str = "enemy/pata_block.nsbmd";
+const SHADOW: &str = "map/map_shadow.nsbmd";
+/// The last world's own: the bridge its first castle lowers, and Bowser's castle.
+const BRIDGE: &str = "map/w8_bridge.nsbmd";
+const BOWSERS_CASTLE: &str = "map/w8_koppaC.nsbmd";
+const LAST_WORLD: usize = 7;
+/// Models drawn as an animation holds them, not as they rest: the model, the animation file, which of its
+/// animations, and whether at its end. The Hammer Bro stands as it starts to walk, and the bridge is lowered.
+const POSED: [(&str, &str, usize, bool); 2] = [(HAMMER_BRO, "enemy/hammer_bros.nsbca", 0, false), (BRIDGE, "map/w8_bridge.nsbca", 0, true)];
 
-fn world_files(world: usize) -> WorldFiles {
-    let number = world + 1;
+/// The files of world `index`, from 0: those the game's own table names, when the host found it, so that a hack is
+/// drawn with its own choices; else the original game's, where some worlds borrow another's tower, castle and houses.
+fn world_files(world: &WorldMap, index: usize) -> WorldFiles {
+    use bigstar_formats::{
+        WORLD_MAP_FILE_CASTLE, WORLD_MAP_FILE_GROUND, WORLD_MAP_FILE_HOUSE_STAND, WORLD_MAP_FILE_HOUSES, WORLD_MAP_FILE_MOVES,
+        WORLD_MAP_FILE_SCENERY, WORLD_MAP_FILE_TOWER,
+    };
+    let number = index + 1;
     let lent = if matches!(number, 4 | 6) { 2 } else { number };
-    let castle = format!("map/w{}_castle.nsbmd", if number == 3 { 1 } else { lent });
+    let named = |column: usize| world.files.get(column).cloned();
+    let file = |column: usize, original: String| named(column).unwrap_or(original);
+    let castle = file(WORLD_MAP_FILE_CASTLE, format!("map/w{}_castle.nsbmd", if number == 3 { 1 } else { lent }));
+    let original_scenery = (number != 6).then(|| format!("map/w{number}_tree.nsbmd"));
     WorldFiles {
-        ground: format!("map/w{number}.nsbmd"),
-        scenery: (number != 6).then(|| format!("map/w{number}_tree.nsbmd")),
-        tower: format!("map/w{lent}_tower.nsbmd"),
-        // The last world's second castle is Bowser's.
-        castles: [castle.clone(), if number == 8 { "map/w8_koppaC.nsbmd".to_owned() } else { castle }],
-        house_stand: format!("map/w{lent}_kinoko_p.nsbmd"),
-        houses: ["r", "g", "b"].map(|color| format!("map/w{lent}_kinoko_{color}.nsbmd")),
+        ground: file(WORLD_MAP_FILE_GROUND, format!("map/w{number}.nsbmd")),
+        moves: file(WORLD_MAP_FILE_MOVES, format!("map/w{number}_move.nsbca")),
+        // A world without scenery names a placeholder that is no model.
+        scenery: if world.files.is_empty() { original_scenery } else { named(WORLD_MAP_FILE_SCENERY).filter(|path| path.ends_with(".nsbmd")) },
+        tower: file(WORLD_MAP_FILE_TOWER, format!("map/w{lent}_tower.nsbmd")),
+        castles: [castle.clone(), if index == LAST_WORLD { BOWSERS_CASTLE.to_owned() } else { castle }],
+        house_stand: file(WORLD_MAP_FILE_HOUSE_STAND, format!("map/w{lent}_kinoko_p.nsbmd")),
+        houses: [(0, "r"), (1, "g"), (2, "b")].map(|(kind, color)| {
+            let column = WORLD_MAP_FILE_HOUSES.get(kind).copied().unwrap_or_default();
+            file(column, format!("map/w{lent}_kinoko_{color}.nsbmd"))
+        }),
     }
 }
 
 /// Every model a world is drawn with and where it stands, as the game places them: the ground and its scenery, a map
-/// point under each node that has one, the towers and castles, and the Toad houses on their stands.
-fn placements(world: &WorldMap, files: &WorldFiles) -> Vec<(String, [f32; 3])> {
-    let mut placed = vec![(files.ground.clone(), [0.0; 3])];
-    placed.extend(files.scenery.clone().map(|scenery| (scenery, [0.0; 3])));
+/// point under each node that has one, the towers and castles, the Toad houses on their stands, the signs, and the
+/// two that roam, on the nodes they start from. What the game shows or hides by the save is all shown.
+fn placements(world: &WorldMap, index: usize, files: &WorldFiles) -> Vec<Placed> {
+    use world_map_model::{UPRIGHT, quarter_turn, tipped_back};
+    let mut placed = vec![(files.ground.clone(), UPRIGHT, [0.0; 3])];
+    placed.extend(files.scenery.clone().map(|scenery| (scenery, UPRIGHT, [0.0; 3])));
+    if index == LAST_WORLD {
+        placed.push((BRIDGE.to_owned(), UPRIGHT, [316.0, 0.0, 0.0]));
+    }
     let kind_at = |marker: &WorldMapMarker| usize::try_from(marker.index).ok().and_then(|node| world.nodes.get(node)).map(|node| node.kind);
     for node in world.nodes.iter().filter(|node| node.bits & 0x008 != 0) {
-        placed.push((MAP_POINT.to_owned(), node.position.map(|part| part as f32)));
+        placed.push((MAP_POINT.to_owned(), UPRIGHT, node.position.map(|part| part as f32)));
     }
     for marker in &world.buildings {
         let model = match kind_at(marker) {
@@ -155,17 +190,32 @@ fn placements(world: &WorldMap, files: &WorldFiles) -> Vec<(String, [f32; 3])> {
             Some(22) => &files.castles[1],
             _ => continue,
         };
-        placed.push((model.clone(), marker.position.map(fixed)));
+        placed.push((model.clone(), UPRIGHT, marker.position.map(fixed)));
     }
     for marker in &world.toad_houses {
-        // Node 0 marks the house that comes and goes, of a colour the game picks: it is shown red.
+        // Node 0 marks the house that comes and goes, of a kind the game picks: the first is shown.
         let house = match kind_at(marker) {
             Some(kind @ 17..=19) if marker.index != 0 => files.houses.get(usize::from(kind) - 17),
             _ if marker.index == 0 => files.houses.first(),
             _ => None,
         };
-        placed.push((files.house_stand.clone(), marker.position.map(fixed)));
-        placed.extend(house.map(|house| (house.clone(), marker.position.map(fixed))));
+        placed.push((files.house_stand.clone(), UPRIGHT, marker.position.map(fixed)));
+        placed.extend(house.map(|house| (house.clone(), UPRIGHT, marker.position.map(fixed))));
+    }
+    for marker in &world.signs {
+        placed.push((SIGN.to_owned(), tipped_back(20.0), marker.position.map(fixed)));
+    }
+    for [start, kind] in world.roaming {
+        let Some([x, y, z]) = world.nodes.get(usize::from(start)).map(|node| node.position.map(|part| part as f32)) else { continue };
+        match kind {
+            // The Hammer Bro stands in front of its node, turned to the right.
+            0 => placed.push((HAMMER_BRO.to_owned(), quarter_turn(), [x, y, z + 20.0])),
+            1 => {
+                placed.push((SHADOW.to_owned(), UPRIGHT, [x, y, z]));
+                placed.push((FLYING_BLOCK.to_owned(), UPRIGHT, [x, y + 18.625, z]));
+            }
+            _ => {}
+        }
     }
     placed
 }
@@ -187,6 +237,7 @@ impl Default for WorldMapView {
             asked: Default::default(),
             models: Default::default(),
             curves: Default::default(),
+            posing: Default::default(),
             drawn: None,
         }
     }
@@ -199,26 +250,36 @@ impl WorldMapView {
         self.canvas.center() + (Tilt::degrees(self.tilt).plane([x as f32, 0.0, z as f32]) - self.center) * self.zoom
     }
 
-    /// The files of the shown world that have not been asked for yet: its models, and the animations its paths are
-    /// walked by.
-    pub fn files_wanted(&mut self) -> Vec<String> {
-        let files = world_files(self.world);
-        let mut wanted = vec![files.ground, format!("map/w{}_move.nsbca", self.world + 1), MAP_POINT.to_owned(), files.tower, files.house_stand];
+    /// The files `world`, the one shown, is drawn with that have not been asked for yet: its models, and the
+    /// animations its paths are walked by.
+    pub fn files_wanted(&mut self, world: &WorldMap) -> Vec<String> {
+        let files = world_files(world, self.world);
+        let mut wanted: Vec<String> = [MAP_POINT, SIGN, HAMMER_BRO, FLYING_BLOCK, SHADOW].map(str::to_owned).into();
+        wanted.extend([files.ground, files.moves, files.tower, files.house_stand]);
         wanted.extend(files.scenery);
         wanted.extend(files.castles);
         wanted.extend(files.houses);
+        wanted.extend((self.world == LAST_WORLD).then(|| BRIDGE.to_owned()));
+        let poses: Vec<String> =
+            POSED.iter().filter(|(model, ..)| wanted.iter().any(|path| path == model)).map(|(_, animation, ..)| (*animation).to_owned()).collect();
+        wanted.extend(poses);
         wanted.retain(|path| self.asked.insert(path.clone()));
         wanted
     }
 
     /// Takes a file [`Self::files_wanted`] named. A file that cannot be read is left out of the picture.
     pub fn take_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
-        if path.ends_with(".nsbmd") {
+        if let Some(&(model, animation, index, at_end)) = POSED.iter().find(|(model, animation, ..)| path == *model || path == *animation) {
+            // Drawn once both its files are here.
+            self.posing.insert(path.to_owned(), bytes.to_vec());
+            if let (Some(mesh), Some(pose)) = (self.posing.get(model), self.posing.get(animation)) {
+                let posed = bigstar_formats::parse_nsbmd_mesh_posed(mesh, pose, index, at_end).map_err(|error| error.message)?;
+                self.models.insert(model.to_owned(), posed);
+            }
+        } else if path.ends_with(".nsbmd") {
             self.models.insert(path.to_owned(), bigstar_formats::parse_nsbmd_mesh(bytes).map_err(|error| error.message)?);
         } else {
-            let digits: String = path.trim_start_matches("map/w").chars().take_while(char::is_ascii_digit).collect();
-            let Some(world) = digits.parse::<usize>().ok().and_then(|number| number.checked_sub(1)) else { return Ok(()) };
-            self.curves.insert(world, bigstar_formats::parse_nsbca_paths(bytes).map_err(|error| error.message)?);
+            self.curves.insert(path.to_owned(), bigstar_formats::parse_nsbca_paths(bytes).map_err(|error| error.message)?);
         }
         Ok(())
     }
@@ -396,8 +457,8 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     painter.rect_filled(rect, 0.0, t.well);
     let Some(world) = doc.maps.worlds.get_mut(view.world) else { return };
     let tilt = Tilt::degrees(view.tilt);
-    let curves = view.curves.get(&view.world).cloned().unwrap_or_default();
-    let files = world_files(view.world);
+    let files = world_files(world, view.world);
+    let curves = view.curves.get(&files.moves).cloned().unwrap_or_default();
 
     let stale = view.fitted.is_none_or(|(world, size)| world != view.world || (size != rect.size() && !view.moved));
     if stale && rect.width() > 1.0 {
@@ -516,11 +577,12 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         let density = ui.ctx().pixels_per_point().min(2.0);
         let size = [(rect.width() * density).round() as usize, (rect.height() * density).round() as usize];
         let origin = view.center - rect.size() / 2.0 / view.zoom;
-        let mut placed = placements(world, &files);
-        placed.retain(|(path, _)| view.models.contains_key(path));
+        let mut placed = placements(world, view.world, &files);
+        placed.retain(|(path, ..)| view.models.contains_key(path));
         let wanted: Drawn = (placed, view.tilt, origin, view.zoom * density, size);
         if view.drawn.as_ref().is_none_or(|(drawn, _)| *drawn != wanted) {
-            let parts: Vec<(&ModelMesh, [f32; 3])> = wanted.0.iter().filter_map(|(path, at)| Some((view.models.get(path)?, *at))).collect();
+            let parts: Vec<world_map_model::Part<'_>> =
+                wanted.0.iter().filter_map(|(path, turn, at)| Some((view.models.get(path)?, *turn, *at))).collect();
             let image = world_map_model::render(&parts, tilt, origin, view.zoom * density, size);
             view.drawn = Some((wanted, ui.ctx().load_texture("world-map-model", image, egui::TextureOptions::LINEAR)));
         }
@@ -566,18 +628,33 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         let lit = view.picked == Some(Picked::Path(path));
         let line: Vec<Pos2> = line.into_iter().map(to_screen).collect();
         let color = if over_model && !lit { egui::Color32::WHITE.lerp_to_gamma(color, 0.35) } else { color };
-        let stroke = Stroke::new(if lit { 5.0 } else { 3.0 }, if lit { t.primary } else { color });
-        if over_model {
+        // A pipe is not walked: the line through the air between its ends is where the view travels, so it is drawn
+        // thin and broken, and named.
+        let pipe = bits & 0x04 != 0;
+        let stroke = Stroke::new(
+            if lit {
+                5.0
+            } else if pipe {
+                1.5
+            } else {
+                3.0
+            },
+            if lit { t.primary } else { color },
+        );
+        if over_model && !pipe {
             painter.line(line.clone(), Stroke::new(stroke.width + 2.0, shade));
         }
-        if bits & 0x01 != 0 {
+        if pipe {
+            painter.extend(egui::Shape::dashed_line(&line, stroke, 3.0, 5.0));
+        } else if bits & 0x01 != 0 {
             painter.extend(egui::Shape::dashed_line(&line, stroke, 6.0, 4.0));
         } else {
             painter.line(line.clone(), stroke);
         }
         let Some(&middle) = line.get(line.len() / 2) else { continue };
         let middle = if let [a, b] = line.as_slice() { *a + (*b - *a) / 2.0 } else { middle };
-        words(middle + vec2(0.0, -8.0), path.to_string(), small.clone(), if over_model { egui::Color32::WHITE } else { t.muted });
+        let name = if pipe { tr!("world_map.pipe_path", path = path) } else { path.to_string() };
+        words(middle + vec2(0.0, -8.0), name, small.clone(), if over_model { egui::Color32::WHITE } else { t.muted });
     }
 
     // Over the models, what can be picked is ringed and not covered.

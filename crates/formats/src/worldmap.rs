@@ -82,6 +82,10 @@ pub struct WorldMap {
     /// The two wandering enemies: the node each starts on, and its kind (0 a Hammer Bro, 1 a flying ? block).
     pub roaming: [[u8; 2]; 2],
     pub flags: u16,
+    /// The files the game draws the world with, by the columns of [`world_map_files`]; empty when its table was not
+    /// found. Read for the editor to draw by, and never written.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +244,39 @@ impl Overlay<'_> {
 pub fn parse_world_maps(overlay: &[u8], ram_address: u32) -> Result<WorldMaps> {
     let overlay = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address };
     Ok(WorldMaps { worlds: overlay.layouts()?.iter().map(|layout| overlay.world(layout)).collect::<Result<_>>()? })
+}
+
+/// How many files the game names for each world.
+pub const WORLD_MAP_FILE_COLUMNS: usize = 16;
+/// Columns of a world's files: its ground, the animations its paths are walked by, its scenery, its tower, its
+/// castle, and the Toad houses (the Mega Mushroom's, the 1-Up's, their stand, and the item one).
+pub const WORLD_MAP_FILE_GROUND: usize = 0;
+pub const WORLD_MAP_FILE_MOVES: usize = 1;
+pub const WORLD_MAP_FILE_SCENERY: usize = 5;
+pub const WORLD_MAP_FILE_TOWER: usize = 8;
+pub const WORLD_MAP_FILE_CASTLE: usize = 10;
+pub const WORLD_MAP_FILE_HOUSES: [usize; 3] = [15, 13, 12];
+pub const WORLD_MAP_FILE_HOUSE_STAND: usize = 14;
+
+/// The files each world is drawn with, as paths in the ROM: a table in the overlay of [`WORLD_MAP_FILE_COLUMNS`]
+/// file numbers for each world. `path_of` names the file of a number. The table is found by its shape, as the others
+/// are: every number names a file, and each world's first three kinds of file are a model, a joint animation and a
+/// texture animation. A world that has no file of a kind names a placeholder there.
+pub fn world_map_files(overlay: &[u8], path_of: impl Fn(u32) -> Option<String>) -> Option<Vec<Vec<String>>> {
+    let words: Vec<u32> = overlay.chunks_exact(4).filter_map(|word| Some(u32::from_le_bytes(word.try_into().ok()?))).collect();
+    let kinds = [(WORLD_MAP_FILE_GROUND, ".nsbmd"), (WORLD_MAP_FILE_MOVES, ".nsbca"), (3, ".nsbta")];
+    words.windows(WORLD_MAP_COUNT * WORLD_MAP_FILE_COLUMNS).find_map(|table| {
+        let mut worlds = Vec::new();
+        for row in table.chunks(WORLD_MAP_FILE_COLUMNS) {
+            for (column, ending) in kinds {
+                if !path_of(*row.get(column)?)?.ends_with(ending) {
+                    return None;
+                }
+            }
+            worlds.push(row.iter().map(|number| path_of(*number)).collect::<Option<Vec<String>>>()?);
+        }
+        Some(worlds)
+    })
 }
 
 fn put(data: &mut [u8], offset: usize, bytes: &[u8]) -> Result<()> {

@@ -9,7 +9,7 @@ commands and texture decoding), `src/primitives` (a model as vertex and index bu
 
 Changes from upstream:
 
-- `src/lib.rs` and `Cargo.toml` are new.
+- `src/lib.rs` and `Cargo.toml` are new; `lib.rs` re-exports cgmath, whose matrices a pose is given in.
 - `util/out_dir.rs` and `util/namers.rs` (writing files) are left out.
 - The glium `implement_vertex!` line in `primitives/mod.rs` is removed.
 - cgmath 0.18 instead of 0.16, without its `rand` feature, so the crate builds for the web; `primitives/mod.rs`

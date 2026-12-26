@@ -1986,6 +1986,9 @@ fn a_real_roms_world_maps_are_read_and_saved() {
     assert_eq!((first.nodes[1].level, first.nodes[1].kind, first.nodes[1].position), (0, 1, [-0x120, 0, 0]));
     assert_eq!(first.nodes[0].exits.len(), 1);
     assert_eq!((first.signs.len(), first.buildings.len(), first.toad_houses.len()), (4, 2, 7));
+    // What each world is drawn with is read from the game's own table: World 4 borrows World 2's tower.
+    assert_eq!(first.files[..2], ["map/w1.nsbmd", "map/w1_move.nsbca"]);
+    assert_eq!((maps.worlds[3].files[0].as_str(), maps.worlds[3].files[8].as_str()), ("map/w4.nsbmd", "map/w2_tower.nsbmd"));
 
     let mut edited = maps.clone();
     edited.worlds[0].nodes[1].position = [-0x110, 0, 0x10];

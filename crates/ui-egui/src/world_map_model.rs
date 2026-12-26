@@ -35,6 +35,24 @@ impl Tilt {
     }
 }
 
+/// How a model is turned where it stands: the rows give where its x, y and z axes point.
+pub type Turn = [[f32; 3]; 3];
+pub const UPRIGHT: Turn = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// Facing right instead of the viewer.
+pub fn quarter_turn() -> Turn {
+    [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]
+}
+
+/// Leaning away from the viewer by `degrees`.
+pub fn tipped_back(degrees: f32) -> Turn {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    [[1.0, 0.0, 0.0], [0.0, cos, -sin], [0.0, sin, cos]]
+}
+
+/// A model, how it is turned, and where in the world it stands.
+pub type Part<'a> = (&'a ModelMesh, Turn, [f32; 3]);
+
 /// A texture coordinate, in texels, as the texel it lands on.
 fn wrap(coordinate: f32, size: usize, repeat: bool, mirror: bool) -> usize {
     let (at, size) = (coordinate.floor() as i64, size.max(1) as i64);
@@ -61,17 +79,24 @@ fn sample(material: &ModelMaterial, uv: [f32; 2]) -> [f32; 4] {
 
 /// Models, each standing at a place in the world, as a picture of `size` pixels: the plane point `origin` at its top
 /// left, `scale` pixels to a unit. Where nothing is drawn the picture is clear.
-pub fn render(parts: &[(&ModelMesh, [f32; 3])], tilt: Tilt, origin: Vec2, scale: f32, size: [usize; 2]) -> egui::ColorImage {
+pub fn render(parts: &[Part<'_>], tilt: Tilt, origin: Vec2, scale: f32, size: [usize; 2]) -> egui::ColorImage {
     let [width, height] = size;
     // Premultiplied colour, and the depth of what is solid there.
     let mut pixels = vec![[0.0f32; 4]; width * height];
     let mut depths = vec![f32::NEG_INFINITY; width * height];
     // What is solid first, so that what is see-through is laid over all of it.
     for see_through in [false, true] {
-        for (mesh, triangle, stands) in parts.iter().flat_map(|(mesh, stands)| mesh.triangles.iter().map(move |triangle| (mesh, triangle, stands))) {
+        for (mesh, triangle, turn, stands) in
+            parts.iter().flat_map(|(mesh, turn, stands)| mesh.triangles.iter().map(move |triangle| (mesh, triangle, turn, stands)))
+        {
             let Some(material) = mesh.materials.get(triangle.material) else { continue };
             let corner = |vertex: &ModelVertex| {
-                let at = [0, 1, 2].map(|axis: usize| vertex.position.get(axis).zip(stands.get(axis)).map_or(0.0, |(part, moved)| part + moved));
+                let [x, y, z] = vertex.position;
+                let [right, up, near] = turn;
+                let at = [0, 1, 2].map(|axis: usize| {
+                    let part = |row: &[f32; 3]| row.get(axis).copied().unwrap_or(0.0);
+                    x * part(right) + y * part(up) + z * part(near) + part(stands)
+                });
                 ((tilt.plane(at) - origin) * scale, tilt.depth(at))
             };
             let [(a, depth_a), (b, depth_b), (c, depth_c)] = triangle.vertices.each_ref().map(corner);
@@ -148,11 +173,11 @@ mod tests {
         for vertex in mesh.triangles.iter().flat_map(|triangle| triangle.vertices).filter(|vertex| vertex.position[1] > 0.0) {
             assert_eq!(vertex.color, [1.0; 3]);
         }
-        let image = render(&[(&mesh, [0.0; 3])], Tilt::degrees(90.0), Vec2::ZERO, 1.0, [16, 16]);
+        let image = render(&[(&mesh, UPRIGHT, [0.0; 3])], Tilt::degrees(90.0), Vec2::ZERO, 1.0, [16, 16]);
         // Moved four units right, the plain triangle is where the ground showed blue.
         let moved = ModelMesh { materials: mesh.materials.clone(), triangles: mesh.triangles[..1].to_vec() };
         assert_eq!(
-            render(&[(&mesh, [0.0; 3]), (&moved, [4.0, 0.0, 0.0])], Tilt::degrees(90.0), Vec2::ZERO, 1.0, [16, 16]).pixels[16 + 5],
+            render(&[(&mesh, UPRIGHT, [0.0; 3]), (&moved, UPRIGHT, [4.0, 0.0, 0.0])], Tilt::degrees(90.0), Vec2::ZERO, 1.0, [16, 16]).pixels[16 + 5],
             Color32::WHITE
         );
         let at = |x: usize, y: usize| image.pixels[y * 16 + x];
