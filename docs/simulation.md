@@ -8,13 +8,29 @@ How a level gets into the game: the ROM boots to its title screen once, and the 
 level swaps in a ROM with every open level's bytes in it, restores that state, and asks the game for the level the way
 its world map does. `stub.s` is the only code added to the game, in memory only.
 
+## Editing while it plays
+
+An edit goes into the running game about a tenth of a second later, and the game plays on: Mario, the actors, broken
+blocks and taken coins stay as they are. A second machine takes a copy of the running one, has the game's own loader
+read the area from the old ROM and from the new, and tries the differences out there first. Only then are they written
+into the game being played.
+
+- Tiles, zones, paths and entrances change where they lie. An entrance matters from the next time it is used.
+- An added sprite's actor appears if it is in view, else when Mario gets there. A moved or changed one is made anew,
+  and a deleted one's actor goes. Actors of sprites left alone carry on.
+- Areas Mario is not in change when he next enters them.
+
+What the game only reads while it loads makes it load again instead, in about a second and a half, with Mario put back
+where he was with his power-up: area settings, backgrounds, views, tilesets and sprite sets, 256 sprites or more, and
+any change that the copy did not survive. Actors, coins and the clock start over then.
+
 ## Limits
 
 - USA ROMs (`A2DE`) only: every address in `simulator/main.cpp` is that version's.
 - Worlds 1 to 8 and the mushroom houses; not Mario vs. Luigi levels, nor levels a module adds under a name of its own.
 - The desktop app only, and only for a host in the same process.
 - An NCPatcher project plays its last build with the open levels laid over it, or the clean ROM if it was never built.
-- No sound, touch screen or bottom screen yet.
+- No sound or touch screen yet, and only the screen the level is on is shown.
 - The packages in `packaging/` do not carry `bigstar-sim` yet, and it has only been built on macOS.
 
 ## Messages
@@ -23,7 +39,7 @@ Each is a tag byte, a little-endian `u32` length and that many bytes. Coordinate
 
 | Tag | Sent by | Holds |
 | --- | --- | --- |
-| `L` | host | load number, world, level and area (from 0) as `u32`s, then the ROM |
+| `L` | host | load number, world, level, area (from 0) and whether to go on with the running game (1) or start the level (0) as `u32`s, then the ROM |
 | `K` | host | the held DS keys, `u32`. Without one for two seconds the game waits |
-| `F` | program | load number, area (`0xffffffff` between areas), camera left, top, width and height, actor count; for each actor its number in the game, x, y, first x and y, then `u16`s: actor id, level sprite number (`0xffff` for none) and tile x and y; then the top screen, 256×192 RGBA |
+| `F` | program | load number, area (`0xffffffff` between areas), camera left, top, width and height, actor count; for each actor its number in the game, x, y, first x and y, then `u16`s: actor id, level sprite number (`0xffff` for none) and tile x and y; then the screen the level is on, 256×192 RGBA |
 | `E` | program | load number, then why the level is not running, as text |

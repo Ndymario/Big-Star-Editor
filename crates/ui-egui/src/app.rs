@@ -811,7 +811,7 @@ impl BigStarApp {
             ctx.request_repaint();
         }
         if let Some(session) = &mut self.session
-            && session.follow_simulation(ctx.input(|input| input.time))
+            && session.follow_simulation()
         {
             ctx.request_repaint();
         }

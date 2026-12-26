@@ -226,8 +226,8 @@ pub enum Request {
         directory: String,
     },
     /// Runs the open level, as it is with its unsaved edits, in an emulator on the host, in place of whatever ran
-    /// before. Asked again for the same level it changes nothing unless the level did, or `restart` is set. Only the
-    /// desktop app's own host runs one.
+    /// before. Asked again for the same level it hands the running game what changed, or starts it over if `restart` is
+    /// set. Only the desktop app's own host runs one.
     Simulate {
         level: LevelId,
         restart: bool,

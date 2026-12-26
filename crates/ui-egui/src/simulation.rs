@@ -1,5 +1,5 @@
 //! Simulate: the game itself playing the open level, which the host runs. Its screen is a window that takes the keyboard
-//! once clicked, what is alive in it is drawn over the level (`canvas`), and an edit starts it again with the edit in.
+//! once clicked, what is alive in it is drawn over the level (`canvas`), and edits go into it as it plays.
 
 use bigstar_protocol::{LevelId, SimulatedActor, SimulationFrame, SimulationState, sim_keys};
 use egui::{Color32, Key, Pos2, Rect, Sense, StrokeKind, Vec2};
@@ -10,8 +10,6 @@ use crate::session::Session;
 use crate::theme::Tokens;
 use crate::{dialogs, icons};
 
-/// How long after the last edit the game starts again, so that a run of edits starts it once.
-const SETTLE_SECONDS: f64 = 0.4;
 const SCREEN: Vec2 = Vec2::new(256.0, 192.0);
 
 const KEYS: [(Key, u16); 9] = [
@@ -35,10 +33,8 @@ pub struct Simulation {
     /// The top screen as it last came, until it is uploaded.
     screen: Option<Vec<u8>>,
     texture: Option<egui::TextureHandle>,
-    /// The revisions of the level's areas the game was started with, those last seen, and when they last changed.
+    /// The revisions of the level's areas the game was last given.
     pub started: Vec<(LevelId, u64)>,
-    seen: Vec<(LevelId, u64)>,
-    changed: f64,
     /// The window has yet to be given the keyboard.
     fresh: bool,
 }
@@ -52,26 +48,7 @@ pub struct Live {
 
 impl Simulation {
     pub fn new(level: LevelId, revisions: Vec<(LevelId, u64)>) -> Self {
-        Self {
-            level,
-            state: SimulationState::Loading,
-            keys: 0,
-            screen: None,
-            texture: None,
-            started: revisions.clone(),
-            seen: revisions,
-            changed: 0.0,
-            fresh: true,
-        }
-    }
-
-    /// Whether the game has to start again for `revisions`: they are not what it plays, and have stopped changing.
-    pub fn outdated(&mut self, revisions: Vec<(LevelId, u64)>, now: f64) -> bool {
-        if self.seen != revisions {
-            self.seen = revisions;
-            self.changed = now;
-        }
-        self.seen != self.started && now - self.changed >= SETTLE_SECONDS
+        Self { level, state: SimulationState::Loading, keys: 0, screen: None, texture: None, started: revisions, fresh: true }
     }
 
     /// Takes the screen of a frame, and leaves the rest for the level it shows.
@@ -139,22 +116,5 @@ pub fn window(ctx: &egui::Context, session: &mut Session) {
         session.stop_simulation();
     } else if restart {
         session.restart_simulation();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn edits_start_the_game_again_once_they_settle() {
-        let mut simulation = Simulation::new(1, vec![(1, 4)]);
-        assert!(!simulation.outdated(vec![(1, 4)], 10.0), "nothing changed");
-        assert!(!simulation.outdated(vec![(1, 5)], 11.0));
-        assert!(!simulation.outdated(vec![(1, 6)], 11.3));
-        assert!(!simulation.outdated(vec![(1, 6)], 11.6), "the second edit waits its own time");
-        assert!(simulation.outdated(vec![(1, 6)], 11.8));
-        simulation.started = vec![(1, 6)];
-        assert!(!simulation.outdated(vec![(1, 6)], 20.0));
     }
 }

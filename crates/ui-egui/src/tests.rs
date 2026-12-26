@@ -3167,8 +3167,8 @@ fn ique_roms_are_roms_and_keep_their_extension() {
     assert_eq!(rom_extension("rom"), "nds");
 }
 
-/// Simulate is offered only where the host is this app's own, puts what is alive on the level it plays, starts again
-/// after an edit, and ends with the document.
+/// Simulate is offered only where the host is this app's own, puts what is alive on the level it plays, is given
+/// an edit as it plays, and ends with the document.
 #[test]
 fn a_simulated_level_shows_what_is_alive_until_it_is_closed() {
     let mut harness = canvas_on(DemoConnection::new(), Vec2::new(1500.0, 800.0));
@@ -3191,9 +3191,11 @@ fn a_simulated_level_shows_what_is_alive_until_it_is_closed() {
         view.move_edit(Vec2::new(16.0, 0.0)).unwrap()
     };
     session.edit(edit);
-    harness.run_steps(60);
+    harness.run_steps(6);
     let session = harness.state_mut().session_mut().unwrap();
-    assert_ne!(session.simulation.as_ref().unwrap().started, started, "started again with the edit");
+    let simulation = session.simulation.as_ref().unwrap();
+    assert_ne!(simulation.started, started, "given the edit");
+    assert_eq!(simulation.state, bigstar_protocol::SimulationState::Running, "and never stopped for it");
 
     let level = session.active.unwrap();
     session.close_level(level);

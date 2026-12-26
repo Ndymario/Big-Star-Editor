@@ -539,27 +539,30 @@ impl Session {
         let revisions = self.revisions_beside(level);
         if let Some(simulation) = &mut self.simulation {
             simulation.started = revisions;
-            simulation.state = SimulationState::Loading;
+            // An edit goes into the running game, which plays on.
+            if restart || simulation.state != SimulationState::Running {
+                simulation.state = SimulationState::Loading;
+            }
         }
         self.request(Request::Simulate { level, restart }, Pending::Simulate);
     }
 
-    /// Per-frame work of a simulation: the next frame asked for, and the game started again once edits settle. Whether
-    /// it wants to be called again without anything else happening.
-    pub fn follow_simulation(&mut self, now: f64) -> bool {
+    /// Per-frame work of a simulation: the next frame asked for, and the game given the edits since the last. Whether it
+    /// wants to be called again without anything else happening.
+    pub fn follow_simulation(&mut self) -> bool {
         let Some(level) = self.simulation.as_ref().map(|simulation| simulation.level) else { return false };
         let revisions = self.revisions_beside(level);
         let busy = self.busy();
-        let Some(simulation) = &mut self.simulation else { return false };
+        let Some(simulation) = &self.simulation else { return false };
         let keys = simulation.keys;
-        let settling = revisions != simulation.started;
+        let outdated = revisions != simulation.started;
         let failed = matches!(simulation.state, SimulationState::Failed(_));
-        if simulation.outdated(revisions, now) && !busy {
+        if outdated && !busy {
             self.start_simulation_again(false);
         } else if !failed && !self.pending.values().any(|kind| *kind == Pending::SimulationFrame) {
             self.request(Request::SimulationFrame { keys }, Pending::SimulationFrame);
         }
-        settling || !failed
+        outdated || !failed
     }
 
     /// The revisions of the open areas of the game level `level` is an area of: a pipe can lead to any of them.
@@ -572,7 +575,7 @@ impl Session {
     fn take_simulation(&mut self, state: SimulationState, frame: Option<SimulationFrame>) {
         let Some(simulation) = &mut self.simulation else { return };
         // An answer from before the game was started again says nothing about this start.
-        if self.pending.values().any(|kind| *kind == Pending::Simulate) {
+        if simulation.state == SimulationState::Loading && self.pending.values().any(|kind| *kind == Pending::Simulate) {
             return;
         }
         simulation.state = state;

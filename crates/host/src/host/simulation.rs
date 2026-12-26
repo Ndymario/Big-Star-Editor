@@ -156,14 +156,20 @@ impl Simulation {
         Ok(Self { child, input, latest, game, loaded: (nothing, 0) })
     }
 
-    fn load(&mut self, course: Course, contents: u64, rom: &[u8]) -> Result<()> {
-        let number = {
+    /// Starts the level, or hands the running game the changes to the one it is in when `restart` is off.
+    fn load(&mut self, course: Course, contents: u64, rom: &[u8], restart: bool) -> Result<()> {
+        let (number, keep) = {
             let mut latest = lock(&self.latest);
             let number = latest.load + 1;
-            *latest = Latest { load: number, course: course.name.clone(), ..Latest::default() };
-            number
+            let keep = !restart && latest.course == course.name && !matches!(latest.state, SimulationState::Failed(_));
+            if keep {
+                latest.load = number;
+            } else {
+                *latest = Latest { load: number, course: course.name.clone(), ..Latest::default() };
+            }
+            (number, u32::from(keep))
         };
-        let head: Vec<u8> = [number, course.world, course.stage, course.area].iter().flat_map(|value| value.to_le_bytes()).collect();
+        let head: Vec<u8> = [number, course.world, course.stage, course.area, keep].iter().flat_map(|value| value.to_le_bytes()).collect();
         write_message(&mut self.input, b'L', &[&head, rom])
             .map_err(|e| Error::new(ErrorCode::ExternalToolFailed, format!("the simulator took no level: {e}")))?;
         self.loaded = (course, contents);
@@ -234,7 +240,7 @@ impl Shared {
             none => none.insert(Simulation::start(game)?),
         };
         if restart || !alive || simulation.loaded != (course.clone(), contents) {
-            simulation.load(course, contents, &write_edited_rom(&rom, &edits, None)?)?;
+            simulation.load(course, contents, &write_edited_rom(&rom, &edits, None)?, restart)?;
         }
         Ok(Response::Done)
     }
@@ -279,7 +285,7 @@ mod tests {
     }
 
     /// Against a real USA ROM, named by `BIGSTAR_NSMB_ROM`, and a built `bigstar-sim`: an unsaved edit is in the game a
-    /// moment later. Skipped without either.
+    /// moment later, and Mario has not started over. Skipped without either.
     #[test]
     fn an_unsaved_edit_is_played() {
         let Some(rom) = std::env::var_os("BIGSTAR_NSMB_ROM").filter(|_| program().is_ok()) else { return };
@@ -287,9 +293,9 @@ mod tests {
         let mut session = host.session();
         session.handle(Request::OpenRom { path: rom.into_string().unwrap() }).unwrap();
         let Response::Level(level) = session.handle(Request::OpenLevel { area: "course/A01_1".into() }).unwrap() else { panic!() };
-        let frame_of = |session: &mut HostSession| {
+        let frame_of = |session: &mut HostSession, keys: u16| {
             for _ in 0..1500 {
-                match session.handle(Request::SimulationFrame { keys: 0 }).unwrap() {
+                match session.handle(Request::SimulationFrame { keys }).unwrap() {
                     Response::Simulation { state: SimulationState::Failed(why), .. } => panic!("{why}"),
                     Response::Simulation { frame: Some(frame), .. } => return frame,
                     _ => std::thread::sleep(std::time::Duration::from_millis(10)),
@@ -298,18 +304,21 @@ mod tests {
             panic!("no frame");
         };
         session.handle(Request::Simulate { level: level.level, restart: false }).unwrap();
-        let frame = frame_of(&mut session);
+        let frame = frame_of(&mut session, 0);
         assert_eq!(frame.area.as_ref(), Some(&level.area));
-        assert!(frame.actors.iter().any(|actor| actor.id == 21), "Mario");
+        let walked = |frame: &SimulationFrame| frame.actors.iter().find(|actor| actor.id == 21).expect("Mario").moved[0];
+        // He does not listen for the level's first moments.
+        let mut steps = (0..200).map(|_| walked(&frame_of(&mut session, bigstar_protocol::sim_keys::RIGHT)));
+        let before = steps.find(|moved| *moved > 8.0).expect("Mario walks");
 
-        // A Goomba beside where Mario starts, which makes the course file longer than the ROM's.
-        let goomba = bigstar_formats::NsmbLevelStageObject { id: 148, x: 12, y: 26, ..Default::default() };
+        // A Goomba in view, which makes the course file longer than the ROM's.
+        let goomba = bigstar_formats::NsmbLevelStageObject { id: 148, x: 17, y: 26, ..Default::default() };
         let added = LevelEntityInsertions { sprites: vec![bigstar_level::SpriteInsertion { value: goomba, hash: None }], ..Default::default() };
         let edit = LevelEdit::Add { items: added, name: "Add Goomba".into() };
         session.handle(Request::EditLevel { level: level.level, base_revision: level.revision, edit }).unwrap();
         session.handle(Request::Simulate { level: level.level, restart: false }).unwrap();
-        let frame = frame_of(&mut session);
-        assert!(frame.actors.iter().any(|actor| actor.sprite == Some((148, 12, 26))), "{:?}", frame.actors);
+        let frame = (0..60).map(|_| frame_of(&mut session, 0)).find(|frame| frame.actors.iter().any(|actor| actor.sprite == Some((148, 17, 26))));
+        assert!(walked(&frame.expect("the Goomba")) >= before, "Mario plays on");
         session.handle(Request::StopSimulation).unwrap();
         assert!(session.handle(Request::SimulationFrame { keys: 0 }).is_err());
     }
