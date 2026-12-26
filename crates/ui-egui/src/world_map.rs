@@ -137,9 +137,22 @@ const SHADOW: &str = "map/map_shadow.nsbmd";
 const BRIDGE: &str = "map/w8_bridge.nsbmd";
 const BOWSERS_CASTLE: &str = "map/w8_koppaC.nsbmd";
 const LAST_WORLD: usize = 7;
-/// Models drawn as an animation holds them, not as they rest: the model, the animation file, which of its
-/// animations, and whether at its end. The Hammer Bro stands as it starts to walk, and the bridge is lowered.
-const POSED: [(&str, &str, usize, bool); 2] = [(HAMMER_BRO, "enemy/hammer_bros.nsbca", 0, false), (BRIDGE, "map/w8_bridge.nsbca", 0, true)];
+/// How an animation file changes a model that is not drawn as it rests: its joints as the first animation starts or
+/// ends, or its textures on a frame of the first pattern animation.
+#[derive(Clone, Copy)]
+enum Pose {
+    Start,
+    End,
+    Pattern(u16),
+}
+
+/// The models drawn so, each with its animation file: the Hammer Bro stands as it starts to walk, the bridge is
+/// lowered, and the flying block is the pink one the map has, not a level's.
+const POSED: [(&str, &str, Pose); 3] = [
+    (HAMMER_BRO, "enemy/hammer_bros.nsbca", Pose::Start),
+    (BRIDGE, "map/w8_bridge.nsbca", Pose::End),
+    (FLYING_BLOCK, "enemy/pata_block.nsbtp", Pose::Pattern(1)),
+];
 
 /// The files of world `index`, from 0: those the game's own table names, when the host found it, so that a hack is
 /// drawn with its own choices; else the original game's, where some worlds borrow another's tower, castle and houses.
@@ -269,11 +282,15 @@ impl WorldMapView {
 
     /// Takes a file [`Self::files_wanted`] named. A file that cannot be read is left out of the picture.
     pub fn take_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
-        if let Some(&(model, animation, index, at_end)) = POSED.iter().find(|(model, animation, ..)| path == *model || path == *animation) {
+        if let Some(&(model, animation, pose)) = POSED.iter().find(|(model, animation, _)| path == *model || path == *animation) {
             // Drawn once both its files are here.
             self.posing.insert(path.to_owned(), bytes.to_vec());
-            if let (Some(mesh), Some(pose)) = (self.posing.get(model), self.posing.get(animation)) {
-                let posed = bigstar_formats::parse_nsbmd_mesh_posed(mesh, pose, index, at_end).map_err(|error| error.message)?;
+            if let (Some(mesh), Some(animation)) = (self.posing.get(model), self.posing.get(animation)) {
+                let posed = match pose {
+                    Pose::Pattern(frame) => bigstar_formats::parse_nsbmd_mesh_patterned(mesh, animation, 0, frame),
+                    _ => bigstar_formats::parse_nsbmd_mesh_posed(mesh, animation, 0, matches!(pose, Pose::End)),
+                }
+                .map_err(|error| error.message)?;
                 self.models.insert(model.to_owned(), posed);
             }
         } else if path.ends_with(".nsbmd") {

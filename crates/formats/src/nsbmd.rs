@@ -51,7 +51,7 @@ fn read<T>(what: &str, data: &[u8], body: impl FnOnce(apicula::nitro::Container)
 
 /// The first model of an NSBMD file in its rest pose, with the textures the file carries.
 pub fn parse_nsbmd_mesh(data: &[u8]) -> Result<ModelMesh> {
-    mesh(data, None)
+    mesh(data, None, &[])
 }
 
 /// The same model as animation `index` of an NSBCA file holds it, on that animation's first frame or its last.
@@ -62,10 +62,28 @@ pub fn parse_nsbmd_mesh_posed(data: &[u8], animation: &[u8], index: usize, at_en
         let frame = if at_end { animation.num_frames.saturating_sub(1) } else { 0 };
         Ok(animation.objects_curves.iter().map(|curves| curves.sample_at(frame)).collect())
     })?;
-    mesh(data, Some(pose))
+    mesh(data, Some(pose), &[])
 }
 
-fn mesh(data: &[u8], pose: Option<Vec<apicula::cgmath::Matrix4<f64>>>) -> Result<ModelMesh> {
+/// The same model with the textures pattern animation `index` of an NSBTP file gives its materials on `frame`.
+pub fn parse_nsbmd_mesh_patterned(data: &[u8], pattern: &[u8], index: usize, frame: u16) -> Result<ModelMesh> {
+    let what = "the pattern animation cannot be read";
+    let images = read(what, pattern, |file| {
+        let pattern = file.patterns.get(index).ok_or_else(|| bad(what, "the file has no such animation"))?;
+        // A material shows the image of the last key at or before the frame.
+        let image = |track: &apicula::nitro::pattern::PatternTrack| {
+            let key = track.keyframes.iter().rfind(|key| key.frame <= frame).or(track.keyframes.first())?;
+            Some((track.name, *pattern.texture_names.get(usize::from(key.texture_idx))?, *pattern.palette_names.get(usize::from(key.palette_idx))?))
+        };
+        Ok(pattern.material_tracks.iter().filter_map(image).collect::<Vec<_>>())
+    })?;
+    mesh(data, None, &images)
+}
+
+type Name = apicula::nitro::Name;
+
+/// `images` names the texture and palette of the materials a pattern animation has changed.
+fn mesh(data: &[u8], pose: Option<Vec<apicula::cgmath::Matrix4<f64>>>, images: &[(Name, Name, Name)]) -> Result<ModelMesh> {
     use apicula::primitives::{DynamicState, PolyType, Primitives};
     let what = "the model cannot be read";
     read(what, data, |file| {
@@ -79,8 +97,11 @@ fn mesh(data: &[u8], pose: Option<Vec<apicula::cgmath::Matrix4<f64>>>) -> Result
             .materials
             .iter()
             .map(|material| {
-                let texture = material.texture_name.and_then(|name| file.textures.iter().find(|texture| texture.name == name));
-                let palette = material.palette_name.and_then(|name| file.palettes.iter().find(|palette| palette.name == name));
+                let changed = images.iter().find(|(name, ..)| *name == material.name);
+                let (texture_name, palette_name) =
+                    changed.map_or((material.texture_name, material.palette_name), |(_, texture, palette)| (Some(*texture), Some(*palette)));
+                let texture = texture_name.and_then(|name| file.textures.iter().find(|texture| texture.name == name));
+                let palette = palette_name.and_then(|name| file.palettes.iter().find(|palette| palette.name == name));
                 let texture = texture.and_then(|texture| {
                     let (width, height) = texture.params.dim();
                     let pixels = apicula::nds::decode_texture(texture, palette).ok()?.0;
