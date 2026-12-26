@@ -349,8 +349,13 @@ const NODE_BITS: [(u16, &str); 9] = [
     (0x040, key!("world_map.node_bit.cutscene_4")),
 ];
 
-const PATH_BITS: [(u16, &str); 3] =
-    [(0x01, key!("world_map.path_bit.hidden")), (0x02, key!("world_map.path_bit.sign")), (0x04, key!("world_map.path_bit.pipe"))];
+const PATH_BITS: [(u16, &str); 5] = [
+    (0x01, key!("world_map.path_bit.hidden")),
+    (0x02, key!("world_map.path_bit.sign")),
+    (0x04, key!("world_map.path_bit.pipe")),
+    (0x40, key!("world_map.path_bit.building")),
+    (0x80, key!("world_map.path_bit.leftover")),
+];
 
 const EXIT_BITS: [(u16, &str); 2] = [(0x10, key!("world_map.exit_bit.with_a")), (0x40, key!("world_map.exit_bit.backwards"))];
 
@@ -360,6 +365,10 @@ const DIRECTIONS: [(u8, &str); 4] = [
     (2, key!("world_map.direction.up")),
     (3, key!("world_map.direction.left")),
 ];
+
+/// The bit of a path that has no walk of its own: it names another path's, and joins a node nothing leads to. The
+/// game's Worlds 3, 6 and 8 have such paths, whose own walks are missing from their `move` files.
+const LEFTOVER: u8 = 0x80;
 
 /// What Bowser Jr.'s own paths are drawn in: a purple no other path has.
 const BOWSER_JR: egui::Color32 = egui::Color32::from_rgb(200, 120, 255);
@@ -490,7 +499,9 @@ fn routes(world: &WorldMap, tilt: Tilt, curves: &[Vec<[f32; 3]>], bowser_jr: boo
             if let Some((from, to)) = ends
                 && !found.iter().any(|(known, ..)| *known == path)
             {
-                let curve = world.paths.get(path).and_then(|record| curves.get(usize::from(record.animation))).filter(|curve| curve.len() > 1);
+                // A leftover path names another path's walk, which lies somewhere else: only its ends are known.
+                let record = world.paths.get(path).filter(|record| record.bits & LEFTOVER == 0);
+                let curve = record.and_then(|record| curves.get(usize::from(record.animation))).filter(|curve| curve.len() > 1);
                 found.push((path, curve.map_or_else(|| vec![from, to], |curve| curve.iter().map(|&point| tilt.plane(point)).collect())));
             }
         }
@@ -682,6 +693,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         let his = only_bowser_jr(world, path);
         let color = match bits {
             _ if his => BOWSER_JR,
+            bits if bits & LEFTOVER != 0 => t.subtle,
             bits if bits & 0x02 != 0 => t.warning,
             bits if bits & 0x04 != 0 => t.success,
             bits if bits & 0x01 != 0 => t.subtle,
@@ -693,7 +705,8 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         let color = if over_model && !lit && !his { egui::Color32::WHITE.lerp_to_gamma(color, 0.35) } else { color };
         // A pipe is not walked: the line through the air between its ends is where the view travels, so it is drawn
         // thin and broken, and named.
-        let pipe = bits & 0x04 != 0;
+        let leftover = bits & LEFTOVER != 0;
+        let pipe = bits & 0x04 != 0 || leftover;
         let stroke = Stroke::new(
             if lit {
                 5.0
@@ -719,6 +732,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         let Some(&middle) = line.get(line.len() / 2) else { continue };
         let middle = if let [a, b] = line.as_slice() { *a + (*b - *a) / 2.0 } else { middle };
         let name = match (pipe, his) {
+            _ if leftover => tr!("world_map.leftover_path", path = path),
             (true, _) => tr!("world_map.pipe_path", path = path),
             (_, true) => tr!("world_map.bowser_jr_path", path = path),
             _ => path.to_string(),
@@ -1028,7 +1042,8 @@ fn loose_paths(world: &WorldMap, curves: &[Vec<[f32; 3]>]) -> Vec<usize> {
     for node in &world.nodes {
         for exit in &node.exits {
             let path = usize::from(exit.path);
-            let curve = world.paths.get(path).and_then(|record| curves.get(usize::from(record.animation)));
+            let curve =
+                world.paths.get(path).filter(|record| record.bits & LEFTOVER == 0).and_then(|record| curves.get(usize::from(record.animation)));
             let ends = curve.and_then(|curve| curve.first().zip(curve.last()));
             let (Some((first, last)), Some(other)) = (ends, world.nodes.get(usize::from(exit.destination))) else { continue };
             let apart = |point: &[f32; 3], node: &WorldMapNode| {
