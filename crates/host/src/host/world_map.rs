@@ -33,24 +33,23 @@ fn parse_patches(text: &str) -> Result<Vec<(u32, Vec<u8>)>> {
     Ok(patches)
 }
 
-/// A source file that turns `clean` into `edited`, or `None` when they are the same.
+/// A source file that turns `clean` into `edited`, or `None` when they are the same. Patches are whole words at word
+/// addresses: NCPatcher reads an odd address as one of THUMB code and patches the byte before it.
 fn write_patches(clean: &[u8], edited: &[u8], ram_address: u32) -> Option<String> {
     let mut text = String::from(PATCH_HEADER);
-    let mut offset = 0;
-    while offset < edited.len() {
-        let differs = |at: usize| clean.get(at) != edited.get(at);
-        if !differs(offset) {
-            offset += 1;
-            continue;
+    let differs = |word: &usize| clean.get(*word..word + 4) != edited.get(*word..word + 4);
+    let mut words = (0..edited.len()).step_by(4).peekable();
+    while let Some(start) = words.find(differs) {
+        let mut end = start + 4;
+        while words.next_if(differs).is_some() {
+            end += 4;
         }
-        let end = (offset..edited.len()).find(|at| !differs(*at)).unwrap_or(edited.len());
-        text.push_str(&format!("\nncp_over(0x{:08X}, {WORLD_MAP_OVERLAY})\n", ram_address + offset as u32));
-        for row in edited.get(offset..end).unwrap_or_default().chunks(16) {
+        text.push_str(&format!("\nncp_over(0x{:08X}, {WORLD_MAP_OVERLAY})\n", ram_address + start as u32));
+        for row in edited.get(start..end.min(edited.len())).unwrap_or_default().chunks(16) {
             let bytes: Vec<String> = row.iter().map(|byte| format!("0x{byte:02X}")).collect();
             text.push_str(&format!("\t.byte {}\n", bytes.join(", ")));
         }
         text.push_str("ncp_endover()\n");
-        offset = end;
     }
     (text.len() > PATCH_HEADER.len()).then_some(text)
 }
@@ -167,7 +166,7 @@ mod tests {
         edited[3] = 7;
         edited[20..40].copy_from_slice(&[0xAB; 20]);
         let text = write_patches(&clean, &edited, 0x020C_C2E0).unwrap();
-        assert!(text.contains("ncp_over(0x020CC2E3, 8)"));
+        assert!(text.contains("ncp_over(0x020CC2E0, 8)\n\t.byte 0x00, 0x00, 0x00, 0x07\n"));
         let mut applied = clean.clone();
         for (address, run) in parse_patches(&text).unwrap() {
             let start = (address - 0x020C_C2E0) as usize;
