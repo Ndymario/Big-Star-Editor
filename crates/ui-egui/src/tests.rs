@@ -2226,7 +2226,7 @@ fn the_tileset_workspace_opens_from_tools_and_saves_only_what_changed() {
     harness.get_all_by_label("Save").last().unwrap().click();
     harness.run();
     harness.run();
-    assert!(!harness.state().workspace.tileset(&GraphicsSubject::Level(level)).is_some(), "a saved workspace closes, as the dialog did");
+    assert!(harness.state().workspace.tileset(&GraphicsSubject::Level(level)).is_none(), "a saved workspace closes, as the dialog did");
     assert_eq!(view(&harness).snapshot.tileset_references.tileset_id, 9);
     let listing = harness.state().session().unwrap().filesystem.clone().expect("a write fetches the listing again");
     assert!(listing.entries.iter().any(|e| e.path == "BG_pnl/demo_t1_pnl.bin" && e.from_module));
