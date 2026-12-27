@@ -116,6 +116,8 @@ pub struct WorldMapView {
     pub tilt: f32,
     /// Whether the world's own model is drawn under the nodes.
     pub show_model: bool,
+    /// How solid the models are drawn, 0 to 100: paler, the nodes and paths stand out; at 0 they are not drawn.
+    pub model_opacity: f32,
     /// Whether the paths only cutscenes take are drawn.
     pub show_routes: bool,
     /// The node the picked node's panel offers to join it to.
@@ -304,6 +306,7 @@ impl Default for WorldMapView {
             step: "",
             tilt: 55.0,
             show_model: true,
+            model_opacity: 100.0,
             show_routes: true,
             join_to: 0,
             asked: Default::default(),
@@ -691,6 +694,11 @@ fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
     (point - (a + along * t)).length()
 }
 
+/// What the models' picture is drawn through at `opacity`, 0 to 100; `None` where that leaves nothing to draw.
+fn model_tint(opacity: f32) -> Option<egui::Color32> {
+    (opacity > 0.0).then(|| egui::Color32::WHITE.gamma_multiply(opacity.min(100.0) / 100.0))
+}
+
 /// Where a drag puts one coordinate of what it moves, in map units: on a grid of four units, as most of the game's own
 /// nodes are, whatever is dragged; with `free` (Shift) wherever the pointer is. The nearest line of the grid is never
 /// more than two units from the pointer, so nothing leaps when a thing that was off the grid starts to move.
@@ -821,8 +829,9 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
 
     let painter = painter.with_clip_rect(rect);
     // The world's own model, drawn again only when the view of it changes.
-    let model = view.models.get(&files.ground).filter(|_| view.show_model && rect.width() >= 1.0 && rect.height() >= 1.0);
-    if model.is_some() {
+    let tint = model_tint(view.model_opacity).filter(|_| view.show_model && rect.width() >= 1.0 && rect.height() >= 1.0);
+    let model = view.models.get(&files.ground).zip(tint);
+    if let Some((_, tint)) = model {
         // What must be covered: the view as this frame draws it and as its panning and zooming left it.
         let density = ui.ctx().pixels_per_point().min(2.0);
         let seen = |center: Vec2, zoom: f32| Rect::from_center_size(center.to_pos2(), rect.size() / zoom);
@@ -843,7 +852,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         }
         if let Some(((_, _, origin, scale, [width, height]), texture)) = &view.drawn {
             let shown = Rect::from_min_size(to_screen(*origin), vec2(*width as f32, *height as f32) / *scale * zoom);
-            painter.image(texture.id(), shown, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), egui::Color32::WHITE);
+            painter.image(texture.id(), shown, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), tint);
             // A picture at half detail is drawn again, sharp, once the view has been still a moment.
             if *scale != view.zoom * density {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(SETTLE));
@@ -1514,8 +1523,16 @@ pub fn show(
                 if Button::new(tr!("world_map.fit")).show(ui).clicked() {
                     view.fitted = None;
                 }
-                controls::toggle(ui, &mut view.show_model, tr!("world_map.model")).on_hover_text(tr!("world_map.model_tip"));
-                controls::toggle(ui, &mut view.show_routes, tr!("world_map.cutscene")).on_hover_text(tr!("world_map.cutscene_tip"));
+                // What is drawn, and how, is one menu: the bar has no room for each.
+                controls::menu_button(ui, tr!("world_map.view"), |ui| {
+                    controls::toggle(ui, &mut view.show_model, tr!("world_map.model")).on_hover_text(tr!("world_map.model_tip"));
+                    ui.horizontal(|ui| {
+                        ui.label(tr!("world_map.model_opacity"));
+                        let opacity = controls::number(&mut view.model_opacity).range(0.0..=100.0).speed(1.0).max_decimals(0).suffix("%");
+                        ui.add_enabled(view.show_model, opacity).on_hover_text(tr!("world_map.model_opacity_tip"));
+                    });
+                    controls::toggle(ui, &mut view.show_routes, tr!("world_map.cutscene")).on_hover_text(tr!("world_map.cutscene_tip"));
+                });
                 ui.label(tr!("world_map.tilt"));
                 let tilt = ui.add(controls::number(&mut view.tilt).range(20.0..=90.0).speed(0.5).max_decimals(0).suffix("°"));
                 // A view the person has not moved stays fitted as it tips.
@@ -1703,6 +1720,13 @@ mod tests {
         let numbers: Vec<(u16, &str)> = choices.iter().map(|(number, name)| (*number, name.as_str())).collect();
         assert_eq!(&numbers[..3], [(0, "1-1"), (2, "1-2"), (3, "Tower")]);
         assert_eq!(numbers.last().map(|(number, _)| *number), Some(WORLD_MAP_NO_LEVEL));
+    }
+
+    #[test]
+    fn the_models_fade_to_nothing() {
+        assert_eq!(model_tint(100.0), Some(egui::Color32::WHITE));
+        assert_eq!(model_tint(50.0).map(|tint| tint.a()), Some(128));
+        assert_eq!(model_tint(0.0), None, "at 0 the plain diagram is drawn");
     }
 
     #[test]
