@@ -95,6 +95,35 @@ impl Snapshots for WorldMapDoc {
     }
 }
 
+/// The lines between nodes. A connection is what an exit says: from this node, that direction leads to that node. A
+/// walk is the curve Mario follows on the way, from the world's movement file. An exit names both, and they are
+/// set apart: a connection may be one-way, or have a walk that goes somewhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lines {
+    Both,
+    Connections,
+    Walks,
+}
+
+/// What connections are drawn in: a blue no path has.
+const CONNECTION: egui::Color32 = egui::Color32::from_rgb(90, 200, 255);
+
+/// Each pair of nodes an exit joins, once: from, to, the path the first exit between them takes, and whether there is
+/// no exit back.
+fn connections(world: &WorldMap) -> Vec<(usize, usize, usize, bool)> {
+    let leads = |from: usize, to: usize| world.nodes.get(from).is_some_and(|node| node.exits.iter().any(|exit| usize::from(exit.destination) == to));
+    let mut found: Vec<(usize, usize, usize, bool)> = Vec::new();
+    for (from, node) in world.nodes.iter().enumerate() {
+        for exit in &node.exits {
+            let to = usize::from(exit.destination);
+            if !found.iter().any(|&(a, b, ..)| (a, b) == (from, to) || (a, b) == (to, from)) {
+                found.push((from, to, exit.path.into(), !leads(to, from)));
+            }
+        }
+    }
+    found
+}
+
 pub struct WorldMapView {
     /// The world shown, from 0.
     pub world: usize,
@@ -121,6 +150,8 @@ pub struct WorldMapView {
     /// Whether only the models are drawn, as the game shows the map: no numbers, names, rings or lines, and nothing
     /// to pick or move by mistake.
     pub preview: bool,
+    /// Which of the lines between nodes are drawn.
+    pub lines: Lines,
     /// Whether the paths only cutscenes take are drawn.
     pub show_routes: bool,
     /// The node the picked node's panel offers to join it to.
@@ -311,6 +342,7 @@ impl Default for WorldMapView {
             show_model: true,
             model_opacity: 100.0,
             preview: false,
+            lines: Lines::Both,
             show_routes: true,
             join_to: 0,
             asked: Default::default(),
@@ -751,7 +783,12 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
             let close = |(_, line): &(usize, Vec<Vec2>)| {
                 line.windows(2).any(|ends| matches!(ends, [a, b] if distance_to_segment(pointer, to_screen(*a), to_screen(*b)) <= 5.0))
             };
-            routes(world, tilt, &curves, view.show_routes).into_iter().find(close).map(|(path, _)| Picked::Path(path))
+            let walks = if view.lines == Lines::Connections { Vec::new() } else { routes(world, tilt, &curves, view.show_routes) };
+            let joined = connections(world)
+                .into_iter()
+                .filter(|_| view.lines != Lines::Walks)
+                .filter_map(|(from, to, path, _)| Some((path, vec![place(world, Picked::Node(from), tilt)?, place(world, Picked::Node(to), tilt)?])));
+            walks.into_iter().chain(joined).find(close).map(|(path, _)| Picked::Path(path))
         })
     };
 
@@ -896,7 +933,8 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         }
         painter.text(at, Align2::CENTER_CENTER, text, font, color);
     };
-    for (path, line) in routes(world, tilt, &curves, view.show_routes) {
+    let walks = if view.lines == Lines::Connections { Vec::new() } else { routes(world, tilt, &curves, view.show_routes) };
+    for (path, line) in walks {
         let bits = world.paths.get(path).map_or(0, |record| record.bits);
         let his = only_cutscene(world, path);
         let color = match bits {
@@ -946,6 +984,28 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
             _ => path.to_string(),
         };
         words(middle + vec2(0.0, -8.0), name, small.clone(), if over_model { egui::Color32::WHITE } else { t.muted });
+    }
+
+    // Connections lie over the walks: thin, straight and blue, with an arrow where there is no way back. Alone, they
+    // carry the paths' numbers.
+    for (from, to, path, one_way) in connections(world).into_iter().filter(|_| view.lines != Lines::Walks) {
+        let (Some(a), Some(b)) = (place(world, Picked::Node(from), tilt), place(world, Picked::Node(to), tilt)) else { continue };
+        let (a, b) = (to_screen(a), to_screen(b));
+        let lit = view.picked == Some(Picked::Path(path));
+        let stroke = if lit { Stroke::new(3.0, t.primary) } else { Stroke::new(1.5, CONNECTION) };
+        if over_model {
+            painter.line_segment([a, b], Stroke::new(stroke.width + 2.0, shade));
+        }
+        painter.line_segment([a, b], stroke);
+        if one_way && (b - a).length() > 1.0 {
+            let (along, tip) = ((b - a).normalized(), a + (b - a) * 0.6);
+            let back = tip - along * 12.0;
+            let head = vec![tip, back + along.rot90() * 6.0, back - along.rot90() * 6.0];
+            painter.add(egui::Shape::convex_polygon(head, stroke.color, Stroke::new(1.0, shade)));
+        }
+        if view.lines == Lines::Connections {
+            words(a + (b - a) / 2.0 + vec2(0.0, -8.0), path.to_string(), small.clone(), if over_model { egui::Color32::WHITE } else { t.muted });
+        }
     }
 
     // Over the models, what can be picked is ringed and not covered. What is picked has a thick white ring, with a
@@ -1543,6 +1603,19 @@ pub fn show(
                         ui.add_enabled(view.show_model, opacity).on_hover_text(tr!("world_map.model_opacity_tip"));
                     });
                     controls::toggle(ui, &mut view.show_routes, tr!("world_map.cutscene")).on_hover_text(tr!("world_map.cutscene_tip"));
+                    ui.horizontal(|ui| {
+                        ui.label(tr!("world_map.lines")).on_hover_text(tr!("world_map.lines_tip"));
+                        for (lines, name) in [
+                            (Lines::Both, tr!("world_map.lines.both")),
+                            (Lines::Connections, tr!("world_map.lines.connections")),
+                            (Lines::Walks, tr!("world_map.lines.walks")),
+                        ] {
+                            let button = Button::new(name).small().selected(view.lines == lines);
+                            if button.show(ui).on_hover_text(tr!("world_map.lines_tip")).clicked() {
+                                view.lines = lines;
+                            }
+                        }
+                    });
                     if controls::toggle(ui, &mut view.preview, tr!("world_map.preview")).on_hover_text(tr!("world_map.preview_tip")).changed() {
                         view.picked = None;
                     }
@@ -1734,6 +1807,17 @@ mod tests {
         let numbers: Vec<(u16, &str)> = choices.iter().map(|(number, name)| (*number, name.as_str())).collect();
         assert_eq!(&numbers[..3], [(0, "1-1"), (2, "1-2"), (3, "Tower")]);
         assert_eq!(numbers.last().map(|(number, _)| *number), Some(WORLD_MAP_NO_LEVEL));
+    }
+
+    #[test]
+    fn a_connection_is_listed_once_and_known_when_it_has_no_way_back() {
+        let node = |exits: &[(u8, u8)]| WorldMapNode {
+            exits: exits.iter().map(|&(destination, path)| WorldMapExit { destination, path, bits: 0 }).collect(),
+            ..WorldMapNode::default()
+        };
+        // 0 and 1 are joined both ways by path 0; 2 leads to 0 by path 1, and nothing leads back.
+        let world = WorldMap { nodes: vec![node(&[(1, 0)]), node(&[(0, 0)]), node(&[(0, 1)])], ..WorldMap::default() };
+        assert_eq!(connections(&world), [(0, 1, 0, false), (2, 0, 1, true)]);
     }
 
     #[test]
