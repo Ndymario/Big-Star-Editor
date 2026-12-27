@@ -1437,7 +1437,7 @@ pub fn show(
     services: &dyn crate::Services,
     key: &str,
 ) -> Shown {
-    let before = doc.maps.clone();
+    let mut before = doc.maps.clone();
     let mut save = false;
     let mut blender = None;
     let (room, clean) = (doc.maps.room, !doc.dirty());
@@ -1448,10 +1448,13 @@ pub fn show(
             let button = Button::new(tr!("common.save")).with_icon(icons::SAVE).enabled(doc.dirty());
             save = (if doc.dirty() { button.primary() } else { button }).show(ui).on_hover_text(tr!("world_map.save_tip")).clicked();
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                match history_buttons(ui, doc.can_undo(), doc.can_redo()) {
-                    Some(HistoryButton::Undo) => doc.undo(),
-                    Some(HistoryButton::Redo) => doc.redo(),
-                    None => {}
+                // A step back or forward is not itself an edit: what the frame started from is what it left.
+                if let Some(asked) = history_buttons(ui, doc.can_undo(), doc.can_redo()) {
+                    match asked {
+                        HistoryButton::Undo => doc.undo(),
+                        HistoryButton::Redo => doc.redo(),
+                    }
+                    before = doc.maps.clone();
                 }
                 if Button::new(tr!("world_map.fit")).show(ui).clicked() {
                     view.fitted = None;

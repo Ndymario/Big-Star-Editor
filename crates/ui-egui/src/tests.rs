@@ -3204,6 +3204,26 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     harness.state_mut().workspace.world_maps.as_mut().unwrap().0.redo();
     harness.run();
     assert!(harness.state().workspace.world_maps.as_ref().unwrap().0.dirty());
+    // The toolbar's own buttons step back through every edit and forward again; an edit after a step back ends Redo.
+    let press = |harness: &mut Harness<'static, BigStarApp>, label: &str| {
+        harness.get_all_by_label(label).last().unwrap().click();
+        harness.run();
+    };
+    press(&mut harness, "Cutscene 4");
+    assert_eq!(bits(&harness), 0xc9);
+    press(&mut harness, "Undo");
+    assert_eq!(bits(&harness), 0x89);
+    press(&mut harness, "Undo");
+    assert_eq!(bits(&harness), 0x9, "a second Undo goes a step further back");
+    press(&mut harness, "Redo");
+    press(&mut harness, "Redo");
+    assert_eq!(bits(&harness), 0xc9);
+    press(&mut harness, "Undo");
+    press(&mut harness, "Cutscene 3");
+    assert_eq!(bits(&harness), 0xa9);
+    assert!(!harness.state().workspace.world_maps.as_ref().unwrap().0.can_redo());
+    press(&mut harness, "Undo");
+    assert_eq!(bits(&harness), 0x89);
     // A node dragged on the map lands on the grid of four, and the whole drag is one undo step.
     let node = |harness: &Harness<'static, BigStarApp>| harness.state().workspace.world_maps.as_ref().unwrap().0.maps.worlds[1].nodes[0].position;
     assert_eq!(node(&harness), [-288, 0, 0]);
