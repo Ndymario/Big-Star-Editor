@@ -1042,6 +1042,10 @@ fn world_map_overlay(base: u32) -> Vec<u8> {
         put_u16(&mut data, record + 0x22, 1);
         put_u16(&mut data, record + 0x24, 4);
     }
+    // The camera's views: two for each world, as the game has them.
+    for _ in 0..8 {
+        data.extend(words(&[0x9000, 0x15_0000, (-0x2_3000i32) as u32, 0x1_2000, (-0x1_9000i32) as u32, 0x21_4000, (-0x2_b000i32) as u32, 0x1_4000]));
+    }
     // The lower screen's marks: nine lists of two, and the table that names them.
     let lists: Vec<u32> = (0..9u16)
         .map(|list| {
@@ -1069,6 +1073,9 @@ fn world_maps_are_found_read_and_written_in_place() {
     assert_eq!(world.routes, vec![vec![WorldMapStep { path: 0, bits: 0x20 }, WorldMapStep { path: 0, bits: 0x14 }]]);
     assert_eq!(world.marks, vec![[11, 55], [33, -13]]);
     assert_eq!((maps.worlds[0].marks_late.len(), maps.worlds[7].marks_late.clone()), (0, vec![[11, 55], [39, -13]]));
+    let played = WorldMapCamera { height: 0x9000, distance: 0x15_0000, pitch: -0x2_3000, field_of_view: 0x1_2000 };
+    assert_eq!((world.views.len(), world.views[0]), (2, played));
+    assert!((played.tilt_degrees() - 49.2).abs() < 0.05 && (world.views[1].tilt_degrees() - 60.5).abs() < 0.05);
     assert!(world.signs.is_empty());
     assert_eq!(world.buildings, vec![WorldMapMarker { index: 1, position: [0x20000, 0, -0x20000] }]);
     assert_eq!(world.toad_houses.len(), 1);
@@ -1088,7 +1095,12 @@ fn world_maps_are_found_read_and_written_in_place() {
     edited.worlds[2].routes[0][1] = WorldMapStep { path: 0, bits: 0x06 };
     edited.worlds[2].marks[1] = [200, 35];
     edited.worlds[7].marks_late[0] = [300, 75];
+    // One world's camera is tipped further and stands back; the others keep theirs.
+    edited.worlds[2].views[0].set_tilt_degrees(70.0);
+    edited.worlds[2].views[0].distance = 400 << 12;
+    assert_eq!(edited.worlds[2].views[0].pitch, -0x3_1c70);
     write_world_maps(&mut written, base, &edited).unwrap();
+    assert_eq!(parse_world_maps(&written, base).unwrap().worlds[3].views, maps.worlds[3].views);
     assert_eq!(parse_world_maps(&written, base).unwrap(), edited);
     assert_eq!(written.len(), overlay.len());
 
@@ -1105,6 +1117,10 @@ fn world_maps_are_found_read_and_written_in_place() {
     let mut astray = maps.clone();
     astray.worlds[0].nodes[0].exits[0].destination = 2;
     assert!(write_world_maps(&mut written, base, &astray).is_err());
+    // A view the camera would not stay sound with, or that could not be found again, is refused.
+    let mut tipped = maps.clone();
+    tipped.worlds[0].views[1].field_of_view = 0;
+    assert!(write_world_maps(&mut written, base, &tipped).is_err());
     assert_eq!(parse_world_maps(&written, base).unwrap(), edited);
 
     assert!(parse_world_maps(&[0u8; 0x400], base).is_err());
@@ -1130,12 +1146,15 @@ fn world_maps_grow_into_new_tables_after_the_overlay() {
     let mark = world_map_mark(world, &world.marks, [-0x160 + 64, 0, 64]);
     assert_eq!(mark, [26, 75]);
     world.marks.push(mark);
+    world.views[1].field_of_view = 30 << 12;
     let grown = grow_world_maps(&overlay, base, &maps).unwrap();
     assert_eq!(parse_world_maps(&grown.image, base).unwrap(), maps);
     // Every word that points into the new tables is listed, and nothing before them changed but the table of worlds.
     assert!(grown.pointers.iter().all(|at| u32::from_le_bytes(grown.image[*at..at + 4].try_into().unwrap()) >= base + grown.start as u32));
     // The table of worlds is at 0x40, and the table of the lower screen's marks ends the overlay.
-    let tables = |at: &usize| (0x40..0x40 + 8 * 0x28).contains(at) || *at >= overlay.len() - 9 * 8;
+    // Before the marks' lists are the camera's views, which are edited where they are.
+    let views = overlay.len() - 9 * 8 - 9 * 8 - 8 * 32;
+    let tables = |at: &usize| (0x40..0x40 + 8 * 0x28).contains(at) || *at >= overlay.len() - 9 * 8 || (views..views + 8 * 32).contains(at);
     assert!((0..overlay.len()).filter(|at| overlay[*at] != grown.image[*at]).all(|at| tables(&at)));
 
     // No more than the game has room for, and nothing the world does not have.

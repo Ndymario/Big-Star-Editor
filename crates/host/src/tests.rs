@@ -2000,7 +2000,14 @@ fn a_real_roms_world_maps_are_read_and_saved() {
     assert!(maps.worlds.iter().all(|world| world.marks.len() == world.nodes.len()));
     assert_eq!((first.marks[0], first.marks[1], maps.worlds[7].marks_late.len()), ([11, 55], [31, 55], 18));
 
+    // The camera's two views are the same for every world: tipped 49 degrees as played, 60 zoomed out.
+    let view = bigstar_formats::WorldMapCamera { height: 0x9000, distance: 0x15_0000, pitch: -0x2_3000, field_of_view: 0x1_2000 };
+    assert!(maps.worlds.iter().all(|world| world.views.len() == 2 && world.views[0] == view));
+    assert_eq!(first.views[1], bigstar_formats::WorldMapCamera { height: -0x1_9000, distance: 0x21_4000, pitch: -0x2_b000, field_of_view: 0x1_4000 });
+
     let mut edited = maps.clone();
+    edited.worlds[0].views[0].set_tilt_degrees(75.0);
+    edited.worlds[4].views[1].distance = 600 << 12;
     edited.worlds[0].marks[1] = [40, 35];
     edited.worlds[7].marks_late[3] = [100, 75];
     edited.worlds[5].routes[3][1] = bigstar_formats::WorldMapStep { path: 9, bits: 0x10 };

@@ -86,6 +86,17 @@ they are; with it they are written anew at their new lengths, and the game's tab
 The picture itself, with its dots and lines and the tiles that show a path once it opens, is files of the ROM and
 tables the editor does not write: an added node has a mark but no dot.
 
+### The camera's views
+
+Overlay 8 also holds how the game's camera looks at each world: two views a world, as it is played and zoomed out, each
+of four words (the height of the point looked at, the distance, the pitch, the field of view). The editor finds the
+table by its shape, shows the values in the whole world's panel as tilt in degrees, distance and height in map units
+and field of view in degrees, and writes them where they are: the table keeps its place and size, in a ROM and in a
+project, with the module on or off. The game's eight worlds all have the same values. A view outside what the game's
+camera stays sound with is refused: height within 1024 units, distance 16 to 2047, tilt 0 to 90 degrees, field of view
+1 to 89; the panel's own fields are narrower. Of a world's flags the game reads two: 0x2 turns fog on, and 0x4 keeps
+the camera's upright when it is tipped past overhead.
+
 ### The save patch (experimental)
 
 The save file has one flag byte for each node and path, 25 and 30 to a world, and the game's code is compiled around

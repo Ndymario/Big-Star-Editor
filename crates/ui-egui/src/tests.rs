@@ -3257,6 +3257,18 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     harness.state_mut().workspace.world_maps.as_mut().unwrap().1.picked = None;
     harness.run();
     assert!(harness.query_by_label("Add node").is_none());
+    // The whole world's panel names the two flags the game reads and shows the camera's two views; a flag set there is
+    // an edit like any other.
+    let flags = |harness: &Harness<'static, BigStarApp>| harness.state().workspace.world_maps.as_ref().unwrap().0.maps.worlds[1].flags;
+    harness.get_by_label("Fog").click();
+    harness.run();
+    assert_eq!(flags(&harness), 2);
+    harness.state_mut().workspace.world_maps.as_mut().unwrap().0.undo();
+    harness.run();
+    assert_eq!(flags(&harness), 0);
+    for label in ["Camera", "As played", "Zoomed out", "Field of view"] {
+        assert!(harness.query_all_by_label(label).next().is_some(), "{label}");
+    }
     harness.get_by_label("Turn on the world map module").click();
     harness.run();
     harness.run();
@@ -3264,6 +3276,9 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     let nodes = |harness: &Harness<'static, BigStarApp>| harness.state().workspace.world_maps.as_ref().unwrap().0.maps.worlds[1].nodes.len();
     let before = nodes(&harness);
     assert!(!harness.state().workspace.world_maps.as_ref().unwrap().0.dirty(), "turning the module on is not an edit");
+    // The button is under the list of nodes, in a long panel.
+    harness.get_by_label("Add node").scroll_to_me();
+    harness.run();
     harness.get_by_label("Add node").click();
     harness.run();
     assert_eq!(nodes(&harness), before + 1);
@@ -3284,6 +3299,8 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     harness.run();
     let most = |harness: &Harness<'static, BigStarApp>| harness.state().workspace.world_maps.as_ref().unwrap().0.maps.most();
     assert_eq!(most(&harness), (25, 30));
+    harness.get_by_label("Allow 50 nodes and 60 paths (experimental)").scroll_to_me();
+    harness.run();
     harness.get_by_label("Allow 50 nodes and 60 paths (experimental)").click();
     harness.run();
     harness.run();

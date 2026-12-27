@@ -28,6 +28,7 @@ const MARKER_RECORD: usize = 0x10;
 const EXIT_END: u8 = 0xFF;
 /// The lists of lower-screen marks: one a world, and the last world's second.
 const MARK_LISTS: usize = WORLD_MAP_COUNT + 1;
+const VIEW_RECORD: usize = 16;
 /// What the game has room for in a world while it runs, and the most steps of a route that are read back.
 pub const WORLD_MAP_MAX_EXITS: usize = 8;
 pub const WORLD_MAP_MAX_SIGNS: usize = 5;
@@ -90,6 +91,44 @@ pub struct WorldMapMarker {
     pub position: [i32; 3],
 }
 
+/// How the game's camera looks at a world, as the game keeps it: fixed point with 12 fraction bits. `height` is how
+/// far above the ground the point it looks at is, `distance` how far back it stands, `pitch` how far it is tipped
+/// down in sixteenths of an angle unit of which 65536 make a turn (negative looks down), and `field_of_view` whole
+/// degrees. Use [`WorldMapCamera::tilt_degrees`] for the pitch as an angle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldMapCamera {
+    pub height: i32,
+    pub distance: i32,
+    pub pitch: i32,
+    pub field_of_view: i32,
+}
+
+impl WorldMapCamera {
+    /// The ranges the game's camera stays sound in, which are also what tells the table of views from other data:
+    /// the point looked at within 1024 units of the ground, the camera 16 to 2047 units back (its far plane is at
+    /// 2048), tipped down by no more than a quarter turn, seeing 1 to 89 whole degrees.
+    pub fn fits(&self) -> bool {
+        (-0x40_0000..=0x40_0000).contains(&self.height)
+            && (0x1_0000..=0x7F_F000).contains(&self.distance)
+            && (-0x4_0000..=0).contains(&self.pitch)
+            && (0x1000..=0x5_9000).contains(&self.field_of_view)
+            && self.field_of_view % 0x1000 == 0
+    }
+
+    /// How far the camera is tipped down, in degrees: 90 looks straight down.
+    pub fn tilt_degrees(&self) -> f32 {
+        -(self.pitch as f32) / 16.0 * 360.0 / 65536.0
+    }
+
+    /// Sets the tilt; the game drops the pitch's low four bits, so it is kept a multiple of sixteen.
+    pub fn set_tilt_degrees(&mut self, degrees: f32) {
+        self.pitch = -((degrees * 65536.0 / 360.0).round() as i32) * 16;
+    }
+}
+
+/// The views the game has of each world: as it is played, and zoomed out.
+pub const WORLD_MAP_VIEWS: usize = 2;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldMap {
     pub nodes: Vec<WorldMapNode>,
@@ -115,6 +154,10 @@ pub struct WorldMap {
     /// The same for the picture the last world changes to once its second half opens; empty in the others.
     #[serde(default)]
     pub marks_late: Vec<[i16; 2]>,
+    /// The camera's [`WORLD_MAP_VIEWS`] views of the world, the one it is played in first; empty where the table of
+    /// them was not found.
+    #[serde(default)]
+    pub views: Vec<WorldMapCamera>,
 }
 
 /// Where a node at `position` would be marked on the lower screen's map, going by the marked node nearest to it:
@@ -228,6 +271,21 @@ impl Overlay<'_> {
         (0..=self.length.saturating_sub(MARK_LISTS * 8))
             .step_by(4)
             .find(|offset| (0..MARK_LISTS).all(|list| self.mark_list(offset + list * 8).is_some()))
+    }
+
+    fn view(&self, offset: usize) -> Option<WorldMapCamera> {
+        let word = |index: usize| self.i32(offset + index * 4).ok();
+        let view = WorldMapCamera { height: word(0)?, distance: word(1)?, pitch: word(2)?, field_of_view: word(3)? };
+        view.fits().then_some(view)
+    }
+
+    /// Where the table of the camera's views is: two for each world, and nothing else in the overlay is sixteen
+    /// such records in a row.
+    fn views_table(&self) -> Option<usize> {
+        let records = WORLD_MAP_COUNT * WORLD_MAP_VIEWS;
+        (0..=self.length.saturating_sub(records * VIEW_RECORD))
+            .step_by(4)
+            .find(|offset| (0..records).all(|record| self.view(offset + record * VIEW_RECORD).is_some()))
     }
 
     fn marks(&self, record: usize) -> Vec<[i16; 2]> {
@@ -354,6 +412,11 @@ pub fn parse_world_maps(overlay: &[u8], ram_address: u32) -> Result<WorldMaps> {
             last.marks_late = overlay.marks(table + WORLD_MAP_COUNT * 8);
         }
     }
+    if let Some(table) = overlay.views_table() {
+        for (index, world) in worlds.iter_mut().enumerate() {
+            world.views = (0..WORLD_MAP_VIEWS).filter_map(|view| overlay.view(table + (index * WORLD_MAP_VIEWS + view) * VIEW_RECORD)).collect();
+        }
+    }
     Ok(WorldMaps { worlds, room: None, more: None })
 }
 
@@ -416,6 +479,28 @@ fn put_markers(data: &mut [u8], offset: usize, markers: &[WorldMapMarker]) -> Re
     Ok(())
 }
 
+/// Refuses a camera view the game's camera would not stay sound with, or that a later read would not find again.
+fn check_views(maps: &WorldMaps) -> Result<()> {
+    let sound = |world: &WorldMap| (world.views.is_empty() || world.views.len() == WORLD_MAP_VIEWS) && world.views.iter().all(WorldMapCamera::fits);
+    if maps.worlds.iter().all(sound) {
+        return Ok(());
+    }
+    Err(invalid("a world's camera view is out of range: height within 1024 units, distance 16 to 2047, tilt 0 to 90 degrees, field of view 1 to 89"))
+}
+
+/// Writes each world's camera views over the table of them at `table`. The table keeps its place and size, so this
+/// is the same for a ROM and for a project's new tables.
+fn put_views(image: &mut [u8], table: Option<usize>, maps: &WorldMaps) -> Result<()> {
+    let Some(table) = table else { return Ok(()) };
+    for (index, world) in maps.worlds.iter().enumerate() {
+        for (number, view) in world.views.iter().enumerate() {
+            let words = [view.height, view.distance, view.pitch, view.field_of_view];
+            put(image, table + (index * WORLD_MAP_VIEWS + number) * VIEW_RECORD, &words.map(i32::to_le_bytes).concat())?;
+        }
+    }
+    Ok(())
+}
+
 /// The lists of lower-screen marks in the order the game keeps them.
 fn mark_lists(maps: &WorldMaps) -> impl Iterator<Item = &Vec<[i16; 2]>> {
     maps.worlds.iter().map(|world| &world.marks).chain(maps.worlds.last().map(|world| &world.marks_late))
@@ -466,6 +551,7 @@ pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) 
     if mark_lists(maps).flatten().any(|[x, y]| !(-64..512).contains(x) || !(-64..192).contains(y)) {
         return Err(invalid("a node's mark on the lower screen is off its map: x is -64 to 511, y -64 to 191"));
     }
+    check_views(maps)?;
     for (number, ((((world, layout), exits), current), routes)) in maps.worlds.iter().zip(&layouts).zip(&exits).zip(&current).zip(&routes).enumerate()
     {
         let number = number + 1;
@@ -523,6 +609,8 @@ pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) 
             put(overlay, list + mark * 4, &[x.to_le_bytes(), y.to_le_bytes()].concat())?;
         }
     }
+    let views = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address }.views_table();
+    put_views(overlay, views, maps)?;
     Ok(())
 }
 
@@ -573,6 +661,7 @@ pub fn grow_world_maps(overlay: &[u8], ram_address: u32, maps: &WorldMaps) -> Re
     if mark_lists(maps).flatten().any(|[x, y]| !(-64..512).contains(x) || !(-64..192).contains(y)) {
         return Err(invalid("a node's mark on the lower screen is off its map: x is -64 to 511, y -64 to 191"));
     }
+    check_views(maps)?;
     let mut image = overlay.to_vec();
     image.resize(image.len().next_multiple_of(4), 0);
     let start = image.len();
@@ -646,6 +735,8 @@ pub fn grow_world_maps(overlay: &[u8], ram_address: u32, maps: &WorldMaps) -> Re
         growing.pointers.push(record);
         put(&mut growing.image, record + 4, &(marks.len().min(WORLD_MAP_MORE_NODES) as u32).to_le_bytes())?;
     }
+    let views = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address }.views_table();
+    put_views(&mut growing.image, views, maps)?;
     growing.pointers.sort_unstable();
     Ok(GrownWorldMaps { image: growing.image, start, pointers: growing.pointers })
 }

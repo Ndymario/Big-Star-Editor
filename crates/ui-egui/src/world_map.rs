@@ -7,8 +7,8 @@
 
 use bigstar_formats::{
     ModelMesh, WORLD_MAP_MAX_BUILDINGS, WORLD_MAP_MAX_EXITS, WORLD_MAP_MAX_ROUTES, WORLD_MAP_MAX_SIGNS, WORLD_MAP_MAX_STEPS,
-    WORLD_MAP_MAX_TOAD_HOUSES, WORLD_MAP_NO_LEVEL, WorldMap, WorldMapExit, WorldMapMarker, WorldMapNode, WorldMapPath, WorldMapStep, WorldMaps,
-    world_map_mark,
+    WORLD_MAP_MAX_TOAD_HOUSES, WORLD_MAP_NO_LEVEL, WorldMap, WorldMapCamera, WorldMapExit, WorldMapMarker, WorldMapNode, WorldMapPath, WorldMapStep,
+    WorldMaps, world_map_mark,
 };
 use bigstar_protocol::LevelGroup;
 use egui::{Align2, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -439,6 +439,9 @@ const NODE_BITS: [(u16, &str); 9] = [
     (0x020, key!("world_map.node_bit.cutscene_3")),
     (0x040, key!("world_map.node_bit.cutscene_4")),
 ];
+
+/// The two bits of a world's flags the game reads.
+const WORLD_BITS: [(u16, &str); 2] = [(0x2, key!("world_map.world_bit.fog")), (0x4, key!("world_map.world_bit.upright"))];
 
 const PATH_BITS: [(u16, &str); 5] = [
     (0x01, key!("world_map.path_bit.hidden")),
@@ -1085,6 +1088,32 @@ fn bit_fields(ui: &mut Ui, bits: &mut u16, names: &[(u16, &'static str)]) {
     });
 }
 
+/// A camera view's values, in the units a person thinks in, each kept where the game's camera stays sound.
+fn camera_fields(ui: &mut Ui, view: &mut WorldMapCamera) {
+    field(ui, tr!("world_map.camera.tilt"), |ui| {
+        let mut degrees = view.tilt_degrees();
+        if ui.add(controls::number(&mut degrees).range(10.0..=89.0).speed(0.25).max_decimals(1).suffix("°")).changed() {
+            view.set_tilt_degrees(degrees);
+        }
+    });
+    for (name, value, range) in
+        [(tr!("world_map.camera.distance"), &mut view.distance, 64.0..=1024.0), (tr!("world_map.camera.height"), &mut view.height, -256.0..=256.0)]
+    {
+        field(ui, name, |ui| {
+            let mut units = fixed(*value);
+            if ui.add(controls::number(&mut units).range(range).speed(0.5).max_decimals(2)).changed() {
+                *value = (units * 4096.0).round() as i32;
+            }
+        });
+    }
+    field(ui, tr!("world_map.camera.field_of_view"), |ui| {
+        let mut degrees = view.field_of_view >> 12;
+        if ui.add(controls::number(&mut degrees).range(5..=60).suffix("°")).changed() {
+            view.field_of_view = degrees << 12;
+        }
+    });
+}
+
 fn position_fields(ui: &mut Ui, position: &mut [i32; 3], fixed_point: bool) {
     for value in position {
         if fixed_point {
@@ -1346,10 +1375,7 @@ fn world_panel(
         }
     });
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label(tr!("world_map.world_flags"));
-        ui.add(controls::number(&mut world.flags).hexadecimal(4, false, true));
-    });
+    controls::section(ui, tr!("world_map.world_flags"), |ui| bit_fields(ui, &mut world.flags, &WORLD_BITS));
     ui.add_space(6.0);
     controls::group(ui, "world-map-nodes", tr_n!("world_map.nodes", nodes), true, |ui| {
         for (index, node) in world.nodes.iter().enumerate() {
@@ -1437,6 +1463,17 @@ fn world_panel(
             });
         }
     });
+    // Last, as what is least often changed: the lists above are how nodes and paths are reached.
+    if !world.views.is_empty() {
+        ui.add_space(6.0);
+        controls::section(ui, tr!("world_map.camera"), |ui| {
+            controls::hint(ui, tr!("world_map.camera_tip"));
+            for (number, view) in world.views.iter_mut().enumerate() {
+                ui.label(if number == 0 { tr!("world_map.camera.played") } else { tr!("world_map.camera.zoomed_out") });
+                fields(ui, &format!("world-map-camera-{number}"), |ui| camera_fields(ui, view));
+            }
+        });
+    }
     (grow, set_more)
 }
 

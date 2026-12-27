@@ -194,6 +194,10 @@ fn demo_world_maps() -> bigstar_formats::WorldMaps {
             files: Vec::new(),
             marks: nodes.iter().map(|node| [(128 + node.2 * 15 / 64) as i16, (55 + node.3 * 20 / 64) as i16]).collect(),
             marks_late: Vec::new(),
+            views: vec![
+                bigstar_formats::WorldMapCamera { height: 0x9000, distance: 0x15_0000, pitch: -0x2_3000, field_of_view: 0x1_2000 },
+                bigstar_formats::WorldMapCamera { height: -0x1_9000, distance: 0x21_4000, pitch: -0x2_b000, field_of_view: 0x1_4000 },
+            ],
         }
     };
     WorldMaps { worlds: (0..8).map(world).collect(), room: Some(false), more: None }
