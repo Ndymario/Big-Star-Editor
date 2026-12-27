@@ -3296,6 +3296,24 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     harness.run();
     assert_eq!(most(&harness), (25, 30));
 
+    // In the preview nothing on the map is picked by a click or moved by a drag.
+    let at = harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(-288, 0);
+    click(&mut harness, at, PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(harness.state().workspace.world_maps.as_ref().unwrap().1.picked, Some(crate::world_map::Picked::Node(0)));
+    harness.get_all_by_label("Show").last().unwrap().click();
+    harness.run();
+    harness.get_by_label("Preview").click();
+    harness.run();
+    assert_eq!(harness.state().workspace.world_maps.as_ref().unwrap().1.picked, None);
+    let at = harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(-288, 0);
+    let place = node(&harness);
+    click(&mut harness, at, PointerButton::Primary, Modifiers::NONE);
+    drag(&mut harness, at, at + Vec2::new(40.0, 0.0), Modifiers::NONE);
+    assert_eq!(harness.state().workspace.world_maps.as_ref().unwrap().1.picked, None);
+    assert_eq!(node(&harness), place);
+    harness.state_mut().workspace.world_maps.as_mut().unwrap().1.preview = false;
+    harness.run();
+
     // A trackpad's two fingers pan the map and leave its zoom; with Cmd (Ctrl elsewhere) they zoom about the pointer.
     let spot = |harness: &Harness<'_, BigStarApp>, x: i32| harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(x, 0);
     let scroll = |harness: &Harness<'_, BigStarApp>, delta: Vec2, modifiers: Modifiers| {

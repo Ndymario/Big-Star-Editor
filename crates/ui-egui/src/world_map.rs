@@ -118,6 +118,9 @@ pub struct WorldMapView {
     pub show_model: bool,
     /// How solid the models are drawn, 0 to 100: paler, the nodes and paths stand out; at 0 they are not drawn.
     pub model_opacity: f32,
+    /// Whether only the models are drawn, as the game shows the map: no numbers, names, rings or lines, and nothing
+    /// to pick or move by mistake.
+    pub preview: bool,
     /// Whether the paths only cutscenes take are drawn.
     pub show_routes: bool,
     /// The node the picked node's panel offers to join it to.
@@ -307,6 +310,7 @@ impl Default for WorldMapView {
             tilt: 55.0,
             show_model: true,
             model_opacity: 100.0,
+            preview: false,
             show_routes: true,
             join_to: 0,
             asked: Default::default(),
@@ -733,6 +737,10 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
 
     // What is under the pointer: a node first, then what stands beside the nodes, then a path.
     let hit = |world: &WorldMap, pointer: Pos2| -> Option<Picked> {
+        // In the preview nothing that could be picked is drawn, so nothing is.
+        if view.preview {
+            return None;
+        }
         let near = |picked: Picked, reach: f32| place(world, picked, tilt).is_some_and(|at| (to_screen(at) - pointer).length() <= reach);
         let things = (0..world.nodes.len())
             .map(Picked::Node)
@@ -858,6 +866,9 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(SETTLE));
             }
         }
+    }
+    if view.preview {
+        return;
     }
     // Without it, a grid of the 64 units the game's own nodes are spaced by, on the ground.
     let (first, last) = (tilt.ground(to_world(rect.min), 0.0), tilt.ground(to_world(rect.max), 0.0));
@@ -1532,6 +1543,9 @@ pub fn show(
                         ui.add_enabled(view.show_model, opacity).on_hover_text(tr!("world_map.model_opacity_tip"));
                     });
                     controls::toggle(ui, &mut view.show_routes, tr!("world_map.cutscene")).on_hover_text(tr!("world_map.cutscene_tip"));
+                    if controls::toggle(ui, &mut view.preview, tr!("world_map.preview")).on_hover_text(tr!("world_map.preview_tip")).changed() {
+                        view.picked = None;
+                    }
                 });
                 ui.label(tr!("world_map.tilt"));
                 let tilt = ui.add(controls::number(&mut view.tilt).range(20.0..=90.0).speed(0.5).max_decimals(0).suffix("°"));
