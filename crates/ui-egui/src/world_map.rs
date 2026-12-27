@@ -691,6 +691,13 @@ fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
     (point - (a + along * t)).length()
 }
 
+/// Where a drag puts one coordinate of what it moves, in map units: on a grid of four units, as most of the game's own
+/// nodes are, whatever is dragged; with `free` (Shift) wherever the pointer is. The nearest line of the grid is never
+/// more than two units from the pointer, so nothing leaps when a thing that was off the grid starts to move.
+fn dragged_to(units: f32, free: bool) -> f32 {
+    if free { units } else { (units / 4.0).round() * 4.0 }
+}
+
 /// The canvas: draws the world and lets its nodes, signs and buildings be picked and, once picked, dragged.
 fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     let t = Tokens::get(ui.ctx());
@@ -744,20 +751,19 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     if response.dragged() {
         match (view.dragging, pointer) {
             (Some((picked, grab)), Some(pointer)) if response.dragged_by(egui::PointerButton::Primary) => {
-                // Nodes sit on a grid of four units, as most of the game's own do; Shift places them freely.
                 let free = ui.input(|input| input.modifiers.shift);
                 // It moves over the ground, at the height it has.
                 let height = position(world, picked).map_or(0.0, |[_, y, _]| y);
                 let at = tilt.ground(to_world(pointer) + grab, height);
+                let (x, z) = (dragged_to(at.x, free), dragged_to(at.y, free));
                 view.step = key!("world_map.step.move");
                 if let Picked::Node(index) = picked {
-                    let snap = |value: f32| if free { value.round() as i32 } else { (value / 4.0).round() as i32 * 4 };
+                    // A node's place is in whole units.
                     if let Some(node) = world.nodes.get_mut(index) {
-                        node.position = [snap(at.x), node.position[1], snap(at.y)];
+                        node.position = [x.round() as i32, node.position[1], z.round() as i32];
                     }
                 } else if let Some(marker) = marker_mut(world, picked) {
-                    let snap = |value: f32| if free { (value * 4096.0).round() as i32 } else { value.round() as i32 * 4096 };
-                    marker.position = [snap(at.x), marker.position[1], snap(at.y)];
+                    marker.position = [(x * 4096.0).round() as i32, marker.position[1], (z * 4096.0).round() as i32];
                 }
             }
             _ => {
@@ -1697,6 +1703,12 @@ mod tests {
         let numbers: Vec<(u16, &str)> = choices.iter().map(|(number, name)| (*number, name.as_str())).collect();
         assert_eq!(&numbers[..3], [(0, "1-1"), (2, "1-2"), (3, "Tower")]);
         assert_eq!(numbers.last().map(|(number, _)| *number), Some(WORLD_MAP_NO_LEVEL));
+    }
+
+    #[test]
+    fn a_drag_lands_on_the_grid_of_four_unless_shift_is_held() {
+        assert_eq!([dragged_to(-257.4, false), dragged_to(17.9, false), dragged_to(2.1, false)], [-256.0, 16.0, 4.0]);
+        assert_eq!(dragged_to(-257.4, true), -257.4);
     }
 
     #[test]
