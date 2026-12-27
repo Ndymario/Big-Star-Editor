@@ -72,7 +72,8 @@ pub struct WorldMapPath {
     pub bits: u8,
 }
 
-/// One step of a route Bowser Jr. runs across the map: the path he takes, and how.
+/// One step of a cutscene's route across the map: the path taken, and how. Bowser Jr. runs the routes; Mario jumps
+/// into and out of a tower or castle by the first step of its route, and leaves the map by the rest.
 /// Bit 0x10 of `bits` takes the path backwards. 0x04 has him shrink into the building whose number is the low two
 /// bits, 0x08 has him grow out of one, and 0x20 has Peach call out as the step starts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,7 +100,7 @@ pub struct WorldMap {
     /// The two wandering enemies: the node each starts on, and its kind (0 a Hammer Bro, 1 a flying ? block).
     pub roaming: [[u8; 2]; 2],
     pub flags: u16,
-    /// The routes Bowser Jr. runs: the first when the world is first entered, the next four when a node with the
+    /// The cutscenes' routes: the first when the world is first entered, the next four when a node with the
     /// cutscene bit of that number is cleared. The game's worlds have three to five.
     #[serde(default)]
     pub routes: Vec<Vec<WorldMapStep>>,

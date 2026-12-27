@@ -68,7 +68,7 @@ they are, so no list changes length.
 whole, as data the build places in the ARM9 binary (about 11 KB for the eight worlds), and patches only the game's
 table of worlds to point at them. No game code changes. Nodes, paths, exits, signs, buildings and route steps can then
 be added and removed, up to what the game has room for while it runs and in its save file: 25 nodes, 30 paths, 5 signs,
-4 towers and castles, 8 Toad houses and 5 routes a world. A patch file an earlier save left in another module is taken
+4 towers and castles, 8 Toad houses and 5 cutscene routes a world. A patch file an earlier save left in another module is taken
 over and removed, so only one file patches the maps. To turn the module off, take its line out of `ncpatcher.yaml`; the
 game then reads its own tables again.
 

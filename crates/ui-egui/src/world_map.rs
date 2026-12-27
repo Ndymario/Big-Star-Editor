@@ -116,7 +116,7 @@ pub struct WorldMapView {
     pub tilt: f32,
     /// Whether the world's own model is drawn under the nodes.
     pub show_model: bool,
-    /// Whether the paths only Bowser Jr. takes are drawn.
+    /// Whether the paths only cutscenes take are drawn.
     pub show_routes: bool,
     /// The node the picked node's panel offers to join it to.
     join_to: u8,
@@ -422,8 +422,8 @@ const DIRECTIONS: [(u8, &str); 4] = [
 /// game's Worlds 3, 6 and 8 have such paths, whose own walks are missing from their `move` files.
 const LEFTOVER: u8 = 0x80;
 
-/// What Bowser Jr.'s own paths are drawn in: a purple no other path has.
-const BOWSER_JR: egui::Color32 = egui::Color32::from_rgb(200, 120, 255);
+/// What the paths only cutscenes take are drawn in: a purple no other path has.
+const CUTSCENE: egui::Color32 = egui::Color32::from_rgb(200, 120, 255);
 
 /// What the bits of a route's step do, in words; the low two bits of one that enters a building are its number.
 fn step_words(bits: u8) -> String {
@@ -653,15 +653,16 @@ fn place(world: &WorldMap, picked: Picked, tilt: Tilt) -> Option<Vec2> {
 
 /// Each path once, as the line it is drawn by: the curve the game walks it by when that is known, else straight
 /// between the nodes of the first exit that takes it.
-/// Whether only Bowser Jr. takes `path`: a step of one of his routes does, and no node's exit.
-fn only_bowser_jr(world: &WorldMap, path: usize) -> bool {
+/// Whether only a cutscene takes `path`: a step of a route does, and no node's exit. Mario jumps into and out of
+/// towers and castles by such paths and leaves the map by one; Bowser Jr. runs them too.
+fn only_cutscene(world: &WorldMap, path: usize) -> bool {
     let stepped = world.routes.iter().flatten().any(|step| usize::from(step.path) == path);
     stepped && !world.nodes.iter().flat_map(|node| &node.exits).any(|exit| usize::from(exit.path) == path)
 }
 
-/// The paths to draw, each with its line: those the nodes' exits take, and with `bowser_jr` the ones only he takes,
+/// The paths to draw, each with its line: those the nodes' exits take, and with `cutscene` the ones only cutscenes take,
 /// which have a line only once the world's walks are read.
-fn routes(world: &WorldMap, tilt: Tilt, curves: &[Vec<[f32; 3]>], bowser_jr: bool) -> Vec<(usize, Vec<Vec2>)> {
+fn routes(world: &WorldMap, tilt: Tilt, curves: &[Vec<[f32; 3]>], cutscene: bool) -> Vec<(usize, Vec<Vec2>)> {
     let mut found: Vec<(usize, Vec<Vec2>)> = Vec::new();
     for (index, node) in world.nodes.iter().enumerate() {
         for exit in &node.exits {
@@ -677,7 +678,7 @@ fn routes(world: &WorldMap, tilt: Tilt, curves: &[Vec<[f32; 3]>], bowser_jr: boo
             }
         }
     }
-    for path in (0..world.paths.len()).filter(|path| bowser_jr && only_bowser_jr(world, *path)) {
+    for path in (0..world.paths.len()).filter(|path| cutscene && only_cutscene(world, *path)) {
         let curve = world.paths.get(path).and_then(|record| curves.get(usize::from(record.animation))).filter(|curve| curve.len() > 1);
         found.extend(curve.map(|curve| (path, curve.iter().map(|&point| tilt.plane(point)).collect())));
     }
@@ -871,9 +872,9 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     };
     for (path, line) in routes(world, tilt, &curves, view.show_routes) {
         let bits = world.paths.get(path).map_or(0, |record| record.bits);
-        let his = only_bowser_jr(world, path);
+        let his = only_cutscene(world, path);
         let color = match bits {
-            _ if his => BOWSER_JR,
+            _ if his => CUTSCENE,
             bits if bits & LEFTOVER != 0 => t.subtle,
             bits if bits & 0x02 != 0 => t.warning,
             bits if bits & 0x04 != 0 => t.success,
@@ -882,7 +883,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         };
         let lit = view.picked == Some(Picked::Path(path));
         let line: Vec<Pos2> = line.into_iter().map(to_screen).collect();
-        // His paths keep their purple over the models: paled, they would pass for walked ones.
+        // Cutscene paths keep their purple over the models: paled, they would pass for walked ones.
         let color = if over_model && !lit && !his { egui::Color32::WHITE.lerp_to_gamma(color, 0.35) } else { color };
         // A pipe is not walked: the line through the air between its ends is where the view travels, so it is drawn
         // thin and broken, and named.
@@ -915,7 +916,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         let name = match (pipe, his) {
             _ if leftover => tr!("world_map.leftover_path", path = path),
             (true, _) => tr!("world_map.pipe_path", path = path),
-            (_, true) => tr!("world_map.bowser_jr_path", path = path),
+            (_, true) => tr!("world_map.cutscene_path", path = path),
             _ => path.to_string(),
         };
         words(middle + vec2(0.0, -8.0), name, small.clone(), if over_model { egui::Color32::WHITE } else { t.muted });
@@ -1508,7 +1509,7 @@ pub fn show(
                     view.fitted = None;
                 }
                 controls::toggle(ui, &mut view.show_model, tr!("world_map.model")).on_hover_text(tr!("world_map.model_tip"));
-                controls::toggle(ui, &mut view.show_routes, tr!("world_map.bowser_jr")).on_hover_text(tr!("world_map.bowser_jr_tip"));
+                controls::toggle(ui, &mut view.show_routes, tr!("world_map.cutscene")).on_hover_text(tr!("world_map.cutscene_tip"));
                 ui.label(tr!("world_map.tilt"));
                 let tilt = ui.add(controls::number(&mut view.tilt).range(20.0..=90.0).speed(0.5).max_decimals(0).suffix("°"));
                 // A view the person has not moved stays fitted as it tips.

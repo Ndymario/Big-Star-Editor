@@ -1990,7 +1990,7 @@ fn a_real_roms_world_maps_are_read_and_saved() {
     assert_eq!(first.files[..2], ["map/w1.nsbmd", "map/w1_move.nsbca"]);
     assert_eq!((maps.worlds[3].files[0].as_str(), maps.worlds[3].files[8].as_str()), ("map/w4.nsbmd", "map/w2_tower.nsbmd"));
 
-    // Bowser Jr.'s routes: three in most worlds, five in the last; the first ends by going into the tower.
+    // The cutscene routes: three in most worlds, five in the last; the first ends by going into the tower.
     let routes: Vec<usize> = maps.worlds.iter().map(|world| world.routes.len()).collect();
     assert_eq!(routes, [3, 3, 3, 3, 3, 4, 3, 5]);
     let steps: Vec<(u8, u8)> = first.routes[0].iter().map(|step| (step.path, step.bits)).collect();

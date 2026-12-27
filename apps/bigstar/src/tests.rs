@@ -165,8 +165,8 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
             harness.render().unwrap().save(dir.join(format!("world-map-{world}.png"))).unwrap();
         }
         // The world goes to Blender as a model file, the nodes and paths, and the two scripts.
-        // The paths only Bowser Jr. takes are drawn, and his routes listed.
-        harness.get_by_label("Bowser Jr.'s routes");
+        // The paths only cutscenes take are drawn, and the routes listed.
+        harness.get_by_label("Cutscene routes");
         harness.get_by_label("Blender").click();
         harness.step();
         harness.get_by_label("Open in Blender").click();
