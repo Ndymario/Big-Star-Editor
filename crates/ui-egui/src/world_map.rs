@@ -202,7 +202,30 @@ fn picture_for(need: Rect, sharp: f32, moving: bool, every_frame: bool, have: Op
         (false, false) => 0.125,
     };
     let wide = need.expand2(need.size() * margin);
-    Some((wide.min.to_vec2(), scale, [(wide.width() * scale).ceil() as usize, (wide.height() * scale).ceil() as usize]))
+    // In whole steps, so that one picture after another is mostly the same size and `put_picture` writes over it.
+    let pixels = |units: f32| ((units * scale / PICTURE_STEP).ceil() * PICTURE_STEP) as usize;
+    Some((wide.min.to_vec2(), scale, [pixels(wide.width()), pixels(wide.height())]))
+}
+
+/// The step a picture's size is a multiple of, in pixels.
+const PICTURE_STEP: f32 = 64.0;
+
+/// Puts a new picture in the one texture the models are drawn from, over the old one where it is the same size. A new
+/// texture for every picture is one made and one destroyed every frame of a zoom or a drag, the old one while the
+/// graphics card may still be drawing from it; on Windows the background was seen to flash while that went on.
+fn put_picture(ctx: &egui::Context, texture: Option<egui::TextureHandle>, image: egui::ColorImage) -> egui::TextureHandle {
+    let options = egui::TextureOptions::LINEAR;
+    match texture {
+        Some(mut texture) if texture.size() == image.size => {
+            texture.set_partial([0, 0], image, options);
+            texture
+        }
+        Some(mut texture) => {
+            texture.set(image, options);
+            texture
+        }
+        None => ctx.load_texture("world-map-model", image, options),
+    }
 }
 
 /// The model files a world is drawn with.
@@ -895,7 +918,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
             let parts: Vec<world_map_model::Part<'_>> =
                 placed.iter().filter_map(|(path, turn, at)| Some((view.models.get(path)?, *turn, *at))).collect();
             let image = world_map_model::render(&parts, tilt, origin, scale, size);
-            let texture = ui.ctx().load_texture("world-map-model", image, egui::TextureOptions::LINEAR);
+            let texture = put_picture(ui.ctx(), view.drawn.take().map(|(_, texture)| texture), image);
             view.drawn = Some(((placed, view.tilt, origin, scale, size), texture));
         }
         if let Some(((_, _, origin, scale, [width, height]), texture)) = &view.drawn {
@@ -1847,6 +1870,31 @@ mod tests {
     }
 
     #[test]
+    fn a_new_picture_is_written_over_the_old_one_in_the_same_texture() {
+        let ctx = egui::Context::default();
+        let picture = |size| egui::ColorImage::filled(size, egui::Color32::RED);
+        // What a frame asks of the graphics card: how many textures it frees, and where it writes in this one.
+        let asked = |ctx: &egui::Context, id| {
+            let mut delta = ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta;
+            let at: Vec<_> = delta.set.iter().filter(|(set, _)| **set == id).flat_map(|(_, deltas)| deltas.iter().map(|delta| delta.pos)).collect();
+            let freed = delta.free.len();
+            delta.clear();
+            (freed, at)
+        };
+        let first = put_picture(&ctx, None, picture([128, 64]));
+        let id = first.id();
+        asked(&ctx, id);
+        // The same size: the one texture, written in place, and nothing freed.
+        let second = put_picture(&ctx, Some(first), picture([128, 64]));
+        assert_eq!(second.id(), id);
+        assert_eq!(asked(&ctx, id), (0, vec![Some([0, 0])]));
+        // Another size: the one texture's id still, and still nothing freed.
+        let third = put_picture(&ctx, Some(second), picture([192, 64]));
+        assert_eq!((third.id(), third.size()), (id, [192, 64]));
+        assert_eq!(asked(&ctx, id), (0, vec![None]));
+    }
+
+    #[test]
     fn a_connection_is_listed_once_and_known_when_it_has_no_way_back() {
         let node = |exits: &[(u8, u8)]| WorldMapNode {
             exits: exits.iter().map(|&(destination, path)| WorldMapExit { destination, path, bits: 0 }).collect(),
@@ -1875,16 +1923,18 @@ mod tests {
         let view = |x: f32| Rect::from_min_size(pos2(x, 0.0), vec2(400.0, 200.0));
         // Still, the picture is sharp and an eighth wider than the view on each side.
         let sharp = picture_for(view(0.0), 2.0, false, false, None).unwrap();
-        assert_eq!(sharp, (vec2(-50.0, -25.0), 2.0, [1000, 500]));
+        assert_eq!(sharp, (vec2(-50.0, -25.0), 2.0, [1024, 512]));
         assert_eq!(picture_for(view(0.0), 2.0, false, false, Some(sharp)), None);
         // A pan within the margin keeps it; past the margin, one is drawn at half detail and a quarter wider.
         assert_eq!(picture_for(view(40.0), 2.0, true, false, Some(sharp)), None);
         let coarse = picture_for(view(80.0), 2.0, true, false, Some(sharp)).unwrap();
-        assert_eq!(coarse, (vec2(-20.0, -50.0), 1.0, [600, 300]));
+        assert_eq!(coarse, (vec2(-20.0, -50.0), 1.0, [640, 320]));
         assert_eq!(picture_for(view(170.0), 2.0, true, false, Some(coarse)), None);
         // Once still, the coarse one no longer serves.
         assert_eq!(picture_for(view(170.0), 2.0, false, false, Some(coarse)).map(|(_, scale, _)| scale), Some(2.0));
         // A zoom needs a new picture every frame, so none is drawn wider than the view.
-        assert_eq!(picture_for(view(0.0), 3.0, true, true, Some(sharp)), Some((vec2(0.0, 0.0), 1.5, [600, 300])));
+        // Its size goes in steps, so most frames of a zoom have the size of the one before.
+        assert_eq!(picture_for(view(0.0), 3.0, true, true, Some(sharp)), Some((vec2(0.0, 0.0), 1.5, [640, 320])));
+        assert_eq!(picture_for(view(0.0), 3.1, true, true, Some(sharp)).map(|(.., size)| size), Some([640, 320]));
     }
 }
