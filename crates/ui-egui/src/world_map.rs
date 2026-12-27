@@ -660,7 +660,7 @@ fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
     (point - (a + along * t)).length()
 }
 
-/// The canvas: draws the world and lets its nodes, signs and buildings be picked and dragged.
+/// The canvas: draws the world and lets its nodes, signs and buildings be picked and, once picked, dragged.
 fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     let t = Tokens::get(ui.ctx());
     let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
@@ -706,11 +706,9 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     if response.drag_started_by(egui::PointerButton::Primary)
         && let Some(pointer) = ui.input(|input| input.pointer.press_origin())
     {
-        let grabbed = hit(world, pointer).filter(|picked| !matches!(picked, Picked::Path(_)));
+        // Only what is already picked moves, so that a drag meant for the map does not carry off what it began on.
+        let grabbed = hit(world, pointer).filter(|picked| view.picked == Some(*picked) && !matches!(picked, Picked::Path(_)));
         view.dragging = grabbed.and_then(|picked| Some((picked, place(world, picked, tilt)? - to_world(pointer))));
-        if let Some((picked, _)) = view.dragging {
-            view.picked = Some(picked);
-        }
     }
     if response.dragged() {
         match (view.dragging, pointer) {
@@ -881,9 +879,11 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         words(middle + vec2(0.0, -8.0), name, small.clone(), if over_model { egui::Color32::WHITE } else { t.muted });
     }
 
-    // Over the models, what can be picked is ringed and not covered.
+    // Over the models, what can be picked is ringed and not covered. What is picked has a thick white ring, with a
+    // dark edge that keeps it apart from pale ground and from a light theme's plain diagram.
+    let halo = Stroke::new(6.5, shade);
     let outline = |picked: Picked| match (view.picked == Some(picked), over_model) {
-        (true, _) => Stroke::new(2.5, t.primary),
+        (true, _) => Stroke::new(3.5, egui::Color32::WHITE),
         (false, true) => Stroke::new(1.5, egui::Color32::from_white_alpha(170)),
         (false, false) => Stroke::new(1.0, t.border_strong),
     };
@@ -896,6 +896,9 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         for index in 0..list.len() {
             let Some(at) = place(world, picked(index), tilt) else { continue };
             let square = Rect::from_center_size(to_screen(at), Vec2::splat(11.0));
+            if view.picked == Some(picked(index)) {
+                painter.rect_stroke(square, 2.0, halo, egui::StrokeKind::Outside);
+            }
             painter.rect(square, 2.0, filled(color.gamma_multiply(0.35)), outline(picked(index)), egui::StrokeKind::Outside);
         }
     }
@@ -910,6 +913,9 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
             17..=19 | 23 => (9.0, t.success),
             _ => (5.0, t.muted),
         };
+        if view.picked == Some(Picked::Node(index)) {
+            painter.circle_stroke(at, radius, halo);
+        }
         painter.circle(at, radius, filled(fill), outline(Picked::Node(index)));
         match level_mark(node.kind) {
             Some(mark) if over_model => words(at - vec2(0.0, radius + 8.0), mark, egui::FontId::proportional(12.0), egui::Color32::WHITE),

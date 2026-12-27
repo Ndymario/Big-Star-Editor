@@ -1257,7 +1257,7 @@
   "world_map.find_a_level": "Find a level",
   "world_map.fit": "Fit",
   "world_map.flags": "Flags",
-  "world_map.help": "Click a node, a path or a marker to edit it. Drag a node to move it over the ground (Shift for no grid) and drag the map to pan. A mouse wheel zooms; on a trackpad two fingers pan and pinching zooms. The models and the curves of the paths are read from the ROM's files and are not edited here. The number of nodes, paths and exits cannot change yet.",
+  "world_map.help": "Click a node, a path or a marker to pick it; what is picked has a white ring. Drag what is picked to move it over the ground (Shift for no grid); any other drag pans the map. A mouse wheel zooms; on a trackpad two fingers pan and pinching zooms. The models are read from the ROM's files and are not edited here; the curves of the paths are reshaped in Blender. Nodes, paths and exits can be added and removed once the project's world map module is on.",
   "world_map.join": "Add path",
   "world_map.join_full": "No path could be added: the world, one of the nodes or the walk file is full.",
   "world_map.join_tip": "Adds a path to that node, walked in a straight line, with an exit here and one back. Reshape the walk in Blender. The path stays closed in the game until a node's list of paths to reveal names it; the start's list is open from the first.",

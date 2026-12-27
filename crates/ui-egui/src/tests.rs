@@ -3230,6 +3230,15 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     let from = harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(-288, 0);
     // The view is tipped, so the node is dragged to where a point further up the ground is seen.
     let to = harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(-258, 17);
+    // A drag that begins on a node not yet picked pans the map and leaves the node where it was.
+    harness.state_mut().workspace.world_maps.as_mut().unwrap().1.picked = None;
+    drag(&mut harness, from, to, Modifiers::NONE);
+    assert_eq!(node(&harness), [-288, 0, 0]);
+    let from = harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(-288, 0);
+    assert!((from - to).length() < 1.0, "the map went with the pointer");
+    let to = harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(-257, 17);
+    click(&mut harness, from, PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(harness.state().workspace.world_maps.as_ref().unwrap().1.picked, Some(crate::world_map::Picked::Node(0)));
     drag(&mut harness, from, to, Modifiers::NONE);
     assert_eq!(node(&harness), [-256, 0, 16]);
     harness.state_mut().workspace.world_maps.as_mut().unwrap().0.undo();

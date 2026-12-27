@@ -1257,7 +1257,7 @@
   "world_map.find_a_level": "Procurar um nível",
   "world_map.fit": "Ajustar",
   "world_map.flags": "Sinalizadores",
-  "world_map.help": "Clique num nó, caminho ou marcador para o editar. Arraste um nó para o mover sobre o chão (Shift sem grelha) e arraste o mapa para o deslocar. A roda do rato amplia; num trackpad, dois dedos deslocam e beliscar amplia. Os modelos e as curvas dos caminhos são lidos dos ficheiros da ROM e não são editados aqui. O número de nós, caminhos e saídas ainda não pode mudar.",
+  "world_map.help": "Clique num nó, caminho ou marcador para o escolher; o que está escolhido tem um anel branco. Arraste o que está escolhido para o mover sobre o chão (Shift sem grelha); qualquer outro arrasto desloca o mapa. A roda do rato amplia; num trackpad, dois dedos deslocam e beliscar amplia. Os modelos são lidos dos ficheiros da ROM e não são editados aqui; as curvas dos caminhos são moldadas no Blender. Nós, caminhos e saídas podem ser adicionados e removidos quando o módulo de mapas do mundo do projeto está ligado.",
   "world_map.join": "Adicionar caminho",
   "world_map.join_full": "Não foi possível adicionar um caminho: o mundo, um dos nós ou o ficheiro de percursos está cheio.",
   "world_map.join_tip": "Adiciona um caminho até esse nó, percorrido em linha reta, com uma saída aqui e outra de volta. Dê forma ao percurso no Blender. O caminho fica fechado no jogo até a lista de caminhos a revelar de um nó o indicar; a lista do início está aberta desde o princípio.",
