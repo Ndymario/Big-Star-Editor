@@ -104,10 +104,17 @@ reads the new ROM and announces it, and frontends reopen their levels as they do
 
 `BigStarApp` owns a `Session` (the connection, its pending requests, and everything the host has said) and the
 widgets: the level canvas, the property and level-data panels, the picker, the Filesystem dock, the document
-workspace (egui_dock), the file editors, the tileset workspace, the Output panel. Platform services (stored values,
+workspace (egui_dock), the sound player, the file editors, the tileset workspace, the Output panel. Platform services (stored values,
 file dialogs, the embedded host) come in through the `Services` trait, so the same crate runs on the desktop, in a
 browser and under test. Everything the person does is either a local view change or a request; nothing is edited in
 the frontend that the host does not confirm.
+
+The Music & Sound tab (`sounds.rs`) reads the game's two sound archives, `sound_data.sdat` and `mgvs_sound_data.sdat`,
+through the host like any other file, so a project's own copy is what is heard. Everything after that is the frontend's:
+`bigstar_formats::parse_sound_archive` lists what an archive holds, `SoundPlayback` renders one sound as the DS's driver
+and hardware would, and `Services::play_sound` plays what it renders. The desktop does that with cpal; the browser build
+cannot yet, and says so, though it lists sounds and exports them as WAV files. Archives are read only for now. The parser
+keeps every field and the original bytes, so that writing one back can be added.
 
 How it looks is decided in one place. `theme.rs` holds the palette as tokens, light and dark, and turns them into the
 egui style; `controls.rs` and `dialogs.rs` build every button, field, drop-down, tab row, list row, status line and

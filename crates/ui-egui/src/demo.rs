@@ -92,6 +92,8 @@ fn demo_files() -> BTreeMap<String, DemoFile> {
     // Colour 1 red, colour 2 green.
     let palette = [[0, 0], 0x001fu16.to_le_bytes(), 0x03e0u16.to_le_bytes()].into_iter().flatten().chain(std::iter::repeat_n(0, 26)).collect();
     files.insert("BG_ncg/demo_ncl.bin".to_owned(), file(21, palette));
+    // Two songs and two effects made by the tests of `bigstar_formats`. There is no archive of minigame sounds.
+    files.insert("sound_data.sdat".to_owned(), file(51, include_bytes!("../assets/demo/demo.sdat").to_vec()));
     files.insert("dat/demo.narc".to_owned(), file(50, [b"NARC\xfe\xff".to_vec(), vec![0; 26]].concat()));
     // An NCPatcher runtime module with ARM and THUMB code, a hook, a constructor and destructor, and exports. New files
     // come after the game's own.

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use bigstar_client::{Connection, HostInfo, InProcess, Waker};
 use bigstar_host::Host;
-use bigstar_ui_egui::{ROM_EXTENSIONS, Services};
+use bigstar_ui_egui::{ROM_EXTENSIONS, Services, SoundFill, SoundOutput};
 
 pub struct NativeServices {
     file: Option<PathBuf>,
@@ -112,6 +112,10 @@ impl Services for NativeServices {
             "xdg-open"
         };
         std::process::Command::new(opener).arg(path).spawn().map(drop).map_err(|e| format!("could not run {opener}: {e}"))
+    }
+
+    fn play_sound(&self, fill: SoundFill) -> Result<Box<dyn SoundOutput>, String> {
+        crate::sound::play(fill)
     }
 
     fn pick_folder(&self) -> Option<String> {

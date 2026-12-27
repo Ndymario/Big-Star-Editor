@@ -13,6 +13,8 @@ mod level;
 mod message;
 mod narc;
 mod ncrt;
+mod sound_archive;
+mod synth;
 mod tex0;
 mod tile_overlay;
 mod tileset;
@@ -31,10 +33,14 @@ pub use level::*;
 pub use message::*;
 pub use narc::*;
 pub use ncrt::*;
+pub use sound_archive::*;
+pub use synth::*;
 pub use tex0::*;
 pub use tile_overlay::*;
 pub use tileset::*;
 pub use ui_resources::*;
 
+#[cfg(test)]
+mod sound_tests;
 #[cfg(test)]
 mod tests;

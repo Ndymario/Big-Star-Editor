@@ -1,7 +1,8 @@
 # Building and running from source
 
 Rust 1.90 or newer (the CI gate uses 1.96.1), and for the browser build the `wasm32-unknown-unknown` target and
-[trunk](https://trunkrs.dev).
+[trunk](https://trunkrs.dev). On Linux the desktop app plays sound through ALSA, whose development files it builds with
+(`libasound2-dev` on Debian and Ubuntu, `alsa-lib` on Arch).
 
 ```sh
 cargo run --release -p bigstar                      # desktop app

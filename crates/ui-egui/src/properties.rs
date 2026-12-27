@@ -521,11 +521,16 @@ const MUSIC_NAMES: [(u8, &str); 52] = [
     (111, "Peach Fanfare"),
 ];
 
+/// What NSMB Editor calls a piece of music, where it has a name for it.
+pub fn music_name(id: usize) -> Option<&'static str> {
+    MUSIC_NAMES.iter().find(|(number, _)| usize::from(*number) == id).map(|(_, name)| *name)
+}
+
 /// Every music number a view can name, each with its name where it has one.
 fn music_choices() -> Vec<(i64, String)> {
     (0..=u8::MAX)
         .map(|id| {
-            let name = MUSIC_NAMES.iter().find(|(number, _)| *number == id).map_or(tr!("properties.music.unnamed"), |(_, name)| name);
+            let name = music_name(usize::from(id)).unwrap_or(tr!("properties.music.unnamed"));
             (i64::from(id), name.to_owned())
         })
         .collect()

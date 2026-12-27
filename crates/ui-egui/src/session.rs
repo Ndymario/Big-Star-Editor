@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use bigstar_client::{Connection, ConnectionState, Incoming};
 use bigstar_core::Error;
+use bigstar_formats::SoundArchive;
 use bigstar_protocol::{
     ActorCatalog, DirectoryListing, DrawCommand, Event, FileWrite, FilesystemListing, FoundEntity, GraphicsSubject, LayerListing, LevelBytes,
     LevelEdit, LevelId, LevelListing, LevelSnapshot, LogLevel, ProjectData, ProjectInfo, ProjectMode, ProjectSettings, ProjectSummary,
@@ -15,6 +16,7 @@ use bigstar_protocol::{BuildConfigKind, BuildDiagnostic, BuildEvent, BuildOutcom
 
 use crate::i18n::tr;
 use crate::level_view::{ActorIndex, ActorKey, CanvasOptions, LevelView};
+use crate::sounds::ARCHIVES;
 
 /// What a request in flight was for, so its response lands in the right place.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,8 @@ enum Pending {
     Filesystem,
     ListArchive(String),
     ReadFile(FileRead),
+    /// One of `sounds::ARCHIVES`.
+    SoundArchive(usize),
     /// A file write or removal: when it is answered the listing is fetched again.
     FileChange,
     FileTargets(String),
@@ -106,6 +110,14 @@ pub enum FileRead {
     Extract,
     /// A palette or graphics file an editor pairs the open one with.
     Companion,
+}
+
+/// A sound archive as the host last gave it.
+#[derive(Default)]
+pub struct SoundSlot {
+    asked: bool,
+    /// What it holds, or why it could not be read.
+    pub archive: Option<Result<Arc<SoundArchive>, String>>,
 }
 
 /// Why a level is being opened.
@@ -198,6 +210,8 @@ pub struct Session {
     pub listed_archives: HashSet<String>,
     /// File bytes that arrived, for whoever asked: (path, why, bytes).
     pub file_reads: Vec<(String, FileRead, Vec<u8>)>,
+    /// The sound archives, once the Music & Sound tab has asked for them.
+    pub sounds: [SoundSlot; ARCHIVES.len()],
     /// Which variants already hold a module copy of a path, once asked.
     pub file_targets: Option<(String, Vec<String>)>,
     /// The ROM banner, once asked for: its bytes and the configured file an edit goes to.
@@ -267,6 +281,7 @@ impl Session {
             filesystem_requested: false,
             listed_archives: HashSet::new(),
             file_reads: Vec::new(),
+            sounds: Default::default(),
             file_targets: None,
             banner: None,
             tileset_resources: None,
@@ -565,6 +580,31 @@ impl Session {
         self.request(Request::ReadFile { path: path.to_owned() }, Pending::ReadFile(purpose));
     }
 
+    /// Fetches the sound archives if they have never been fetched.
+    pub fn request_sounds(&mut self) {
+        for (index, path) in ARCHIVES.iter().enumerate() {
+            if self.project.is_some()
+                && let Some(slot) = self.sounds.get_mut(index).filter(|slot| !slot.asked)
+            {
+                slot.asked = true;
+                self.request(Request::ReadFile { path: (*path).to_owned() }, Pending::SoundArchive(index));
+            }
+        }
+    }
+
+    /// Fetches the sound archives again if they have been. What they held stays until the answer.
+    fn refresh_sounds(&mut self) {
+        if self.sounds.iter().any(|slot| slot.asked) {
+            self.sounds.iter_mut().for_each(|slot| slot.asked = false);
+            self.request_sounds();
+        }
+    }
+
+    /// A sound archive that has been read.
+    pub fn sound_archive(&self, index: usize) -> Option<&Arc<SoundArchive>> {
+        self.sounds.get(index)?.archive.as_ref()?.as_ref().ok()
+    }
+
     pub fn write_file(&mut self, path: &str, bytes: Vec<u8>) {
         self.request(Request::WriteFile { path: path.to_owned(), bytes }, Pending::FileChange);
     }
@@ -720,6 +760,12 @@ impl Session {
                 return;
             }
             Err(error) => {
+                if let Pending::SoundArchive(index) = kind {
+                    if let Some(slot) = self.sounds.get_mut(index) {
+                        slot.archive = Some(Err(error.message));
+                    }
+                    return;
+                }
                 self.history_steps = None;
                 if kind == Pending::Filesystem {
                     self.filesystem_requested = false;
@@ -841,8 +887,17 @@ impl Session {
                 }
             }
             (Pending::ReadFile(purpose), Response::FileBytes { path, bytes }) => self.file_reads.push((path, purpose, bytes)),
+            (Pending::SoundArchive(index), Response::FileBytes { bytes, .. }) => {
+                // The same bytes again leave what is playing alone.
+                if self.sound_archive(index).is_none_or(|archive| archive.bytes != bytes)
+                    && let Some(slot) = self.sounds.get_mut(index)
+                {
+                    slot.archive = Some(bigstar_formats::parse_sound_archive(bytes).map(Arc::new).map_err(|error| error.message));
+                }
+            }
             (Pending::FileChange, Response::Done) => {
                 self.note_saved();
+                self.refresh_sounds();
                 self.refresh_filesystem();
             }
             (Pending::FileTargets(path), Response::FileTargets(holding)) => self.file_targets = Some((path, holding)),
@@ -1004,6 +1059,7 @@ impl Session {
         self.filesystem_requested = false;
         self.listed_archives.clear();
         self.file_reads.clear();
+        self.sounds = Default::default();
         self.file_targets = None;
         self.forget_project_graphics();
     }
@@ -1095,6 +1151,7 @@ impl Session {
                 if outcome.applied {
                     self.request(Request::ListLevels, Pending::ListLevels);
                     self.refresh_filesystem();
+                    self.refresh_sounds();
                 }
                 self.build.outcome = Some(outcome);
             }
@@ -1134,6 +1191,9 @@ impl Session {
                     self.request(Request::ListLevels, Pending::ListLevels);
                 }
                 self.refresh_filesystem();
+                if paths.iter().any(|path| crate::services::is_rom_name(path) || ARCHIVES.iter().any(|name| path.ends_with(name))) {
+                    self.refresh_sounds();
+                }
             }
             // Everything served before is stale. What is on screen stays there until its replacement arrives.
             Event::GraphicsChanged { generation } if generation > self.graphics_generation => {
@@ -1155,6 +1215,7 @@ impl Session {
             // A variant switch closes every level session on the host, so each open level is opened again.
             Event::SettingsChanged(settings) => {
                 self.settings = Some(settings);
+                self.refresh_sounds();
                 let open: Vec<(LevelId, String)> = self.levels.iter().map(|(&level, view)| (level, view.snapshot.area.clone())).collect();
                 for (level, area) in open {
                     self.request(Request::OpenLevel { area }, Pending::OpenLevel(Opening::Reopen(level)));
@@ -1168,6 +1229,7 @@ impl Session {
                     self.project = Some(info);
                     self.request(Request::ListLevels, Pending::ListLevels);
                     self.refresh_filesystem();
+                    self.refresh_sounds();
                 }
             }
             Event::ProjectClosed if self.own_closes > 0 => self.own_closes -= 1,

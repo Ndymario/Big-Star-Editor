@@ -2106,6 +2106,123 @@ fn search_left(harness: &mut Harness<'static, BigStarApp>, text: &str) {
     harness.run();
 }
 
+/// Services whose speakers are the test: it asks for the sound itself, and there is none once the player lets go of it.
+#[derive(Default)]
+struct Speakers {
+    files: MemoryServices,
+    playing: std::sync::Arc<std::sync::Mutex<Option<crate::SoundFill>>>,
+}
+
+struct Playing(std::sync::Arc<std::sync::Mutex<Option<crate::SoundFill>>>);
+
+impl crate::SoundOutput for Playing {
+    fn error(&self) -> Option<String> {
+        None
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+impl crate::Services for Speakers {
+    fn load(&self, key: &str) -> Option<String> {
+        self.files.load(key)
+    }
+
+    fn store(&self, key: &str, value: &str) {
+        self.files.store(key, value);
+    }
+
+    fn save_file(&self, title: &str, suggested: &str, extension: &str, bytes: &[u8]) -> Result<bool, String> {
+        self.files.save_file(title, suggested, extension, bytes)
+    }
+
+    fn play_sound(&self, fill: crate::SoundFill) -> Result<Box<dyn crate::SoundOutput>, String> {
+        let output = Playing(self.playing.clone());
+        *self.playing.lock().unwrap() = Some(fill);
+        Ok(Box::new(output))
+    }
+}
+
+/// The Music & Sound tab lists the archive, and a sound opened from it plays, stops, loses a track and is exported.
+#[test]
+fn the_sound_tab_lists_and_plays_the_archive() {
+    let services = Speakers::default();
+    let (playing, shelf) = (services.playing.clone(), services.files.shelf.clone());
+    let app = BigStarApp::with_connection(Box::new(services), Box::new(DemoConnection::new()));
+    let mut harness =
+        Harness::builder().with_size(Vec2::new(1500.0, 1000.0)).with_max_steps(16).build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
+    harness.run();
+    harness.state_mut().session_mut().unwrap().open_project("demo");
+    harness.run();
+    harness.get_by_label("Music & Sound").click();
+    harness.run();
+    // A piece of music by both its names. The minigames' archive is not there, which is said in its place alone.
+    harness.get_by_label("2 – Starman (BGM_FANFARE)");
+    harness.get_by_label_contains("mgvs_sound_data.sdat: ");
+    assert!(harness.state().session().unwrap().notice.is_none());
+    search_left(&mut harness, "coin");
+    harness.get_by_label("1 – SE_DEMO_COIN");
+    assert!(harness.query_by_label("2 – Starman (BGM_FANFARE)").is_none());
+    harness.get_by_label(CLEAR_SEARCH).click();
+    harness.run();
+
+    // The loudest of the next tenth of a second, or nothing when nothing plays.
+    let loudest = || {
+        let mut frames = vec![[0.0f32; 2]; 4800];
+        playing.lock().unwrap().as_mut().map(|fill| {
+            fill(&mut frames, 48_000);
+            frames.iter().flatten().fold(0.0f32, |most, side| most.max(side.abs()))
+        })
+    };
+    harness.get_by_label("0 – MvsL Stage (BGM_DEMO)").click();
+    harness.run_ok();
+    harness.get_by_label("0 – BANK_DEMO");
+    harness.get_by_label("0 – WAVE_DEMO");
+    assert_eq!(loudest(), None, "opening a sound does not play it");
+    harness.get_by_label("Play").click();
+    harness.run_ok();
+    assert!(loudest().unwrap() > 0.05);
+    harness.get_by_label("Mute track 1").click();
+    harness.run_ok();
+    harness.get_by_label("Mute track 2").click();
+    harness.run_ok();
+    assert_eq!(loudest(), Some(0.0));
+    harness.get_by_label("Solo track 2").click();
+    harness.run_ok();
+    assert!(loudest().unwrap() > 0.05, "a track on its own is heard though it is muted");
+    harness.get_by_label("Pause").click();
+    harness.run_ok();
+    assert_eq!(loudest(), None);
+    harness.get_by_label("0:00.3 / 0:01.0");
+    harness.get_by_label("Export WAV…").click();
+    harness.run_ok();
+    let (name, wav) = shelf.lock().unwrap().saved.pop().unwrap();
+    assert_eq!((name.as_str(), &wav[..4]), ("BGM_DEMO.wav", &b"RIFF"[..]));
+
+    // Another sound opened while one plays takes its place, and one that ends goes back to its start.
+    harness.get_by_label("Play").click();
+    harness.run_ok();
+    harness.get_by_label("2 – Starman (BGM_FANFARE)").click();
+    harness.run_ok();
+    assert!(loudest().unwrap() > 0.05);
+    while loudest().is_some_and(|loudest| loudest > 0.0) {}
+    harness.run_ok();
+    assert_eq!(loudest(), None);
+    harness.get_by_label("0:00.0 / 0:01.0");
+
+    // Nothing plays on once its project is closed.
+    harness.get_by_label("Play").click();
+    harness.run_ok();
+    assert!(loudest().is_some());
+    harness.state_mut().session_mut().unwrap().close_project();
+    harness.run_ok();
+    assert_eq!((loudest(), harness.state().workspace.sounds.open()), (None, None));
+}
+
 /// The Layers tab lists every entry of the layer list, filters them, and opens each in a workspace of its own
 /// that shows only what it has. Saving one writes its files and edits no level.
 #[test]

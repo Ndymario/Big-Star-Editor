@@ -24,6 +24,7 @@ use crate::resource_editor::{ResourceDoc, ResourceView};
 use crate::services::Services;
 use crate::session::FileRead;
 use crate::session::Session;
+use crate::sounds::{SoundAction, SoundPlayer};
 use crate::tileset_editor::{TilesetAction, TilesetDoc, TilesetView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,6 +37,8 @@ pub enum DocTab {
     /// A tileset workspace, by its key in `Workspace::tilesets`: a level's tilesets and backgrounds, or an entry of the
     /// layer list.
     Tileset(u64),
+    /// The sound in `Workspace::sounds`.
+    Sound,
 }
 
 /// A file open as a document, in the editor that understands it, or as hex.
@@ -171,6 +174,8 @@ pub struct Workspace {
     pub files: BTreeMap<u64, FileDoc>,
     next_file: u64,
     /// Tileset workspaces, by key; at most one for each thing they edit.
+    /// What is heard, and the document that plays it.
+    pub sounds: SoundPlayer,
     pub tilesets: BTreeMap<u64, (TilesetDoc, TilesetView)>,
     next_tileset: u64,
 }
@@ -193,6 +198,7 @@ impl Default for Workspace {
             asking_attach: None,
             files: BTreeMap::new(),
             next_file: 1,
+            sounds: SoundPlayer::default(),
             tilesets: BTreeMap::new(),
             next_tileset: 1,
         }
@@ -212,7 +218,7 @@ impl Workspace {
             .iter_all_tabs()
             .filter_map(|(_, tab)| match tab {
                 DocTab::Level(id) => Some(*id),
-                DocTab::Preview | DocTab::File(_) | DocTab::Tileset(_) => None,
+                DocTab::Preview | DocTab::File(_) | DocTab::Tileset(_) | DocTab::Sound => None,
             })
             .collect();
         ids.extend(self.detached.iter().copied());
@@ -360,8 +366,17 @@ impl Workspace {
         key
     }
 
+    /// Shows a sound in its document, or plays it there.
+    pub fn sound(&mut self, session: &Session, services: &dyn Services, action: SoundAction) {
+        self.sounds.act(session, services, action);
+        self.raise(DocTab::Sound);
+    }
+
     fn raise_file(&mut self, key: u64) {
-        let tab = DocTab::File(key);
+        self.raise(DocTab::File(key));
+    }
+
+    fn raise(&mut self, tab: DocTab) {
         if self.dock.find_tab(&tab).is_none() {
             self.push_tab(tab);
         }
@@ -512,6 +527,8 @@ impl Workspace {
         let levels = &session.levels;
         let project = session.project.is_some();
         self.tilesets.retain(|_, (doc, _)| doc.level().map_or(project, |level| levels.contains_key(&level)));
+        self.sounds.sync(session);
+        let sound = self.sounds.open().is_some();
         let files = &self.files;
         let tilesets = &self.tilesets;
         self.dock.retain_tabs(|tab| match tab {
@@ -519,6 +536,7 @@ impl Workspace {
             DocTab::File(key) => files.contains_key(key),
             DocTab::Tileset(key) => tilesets.contains_key(key),
             DocTab::Preview => true,
+            DocTab::Sound => sound,
         });
         self.detached.retain(|level| levels.contains_key(level));
         if self.preview.is_some_and(|level| !levels.contains_key(&level)) {
@@ -690,6 +708,7 @@ impl Workspace {
     pub fn show(&mut self, ui: &mut Ui, session: &mut Session, pool: &mut TexturePool, keyboard: bool, services: &dyn Services) {
         let mut files = std::mem::take(&mut self.files);
         let mut tilesets = std::mem::take(&mut self.tilesets);
+        let mut sounds = std::mem::take(&mut self.sounds);
         let mut viewer = Viewer {
             session,
             services,
@@ -702,6 +721,7 @@ impl Workspace {
             closed_files: Vec::new(),
             tilesets: &mut tilesets,
             closed_tilesets: Vec::new(),
+            sounds: &mut sounds,
         };
         DockArea::new(&mut self.dock)
             .style(crate::theme::dock_style(ui))
@@ -709,6 +729,7 @@ impl Workspace {
             .show_leaf_collapse_buttons(false)
             .show_inside(ui, &mut viewer);
         let Viewer { close, detach, session, closed_files, closed_tilesets, .. } = viewer;
+        self.sounds = sounds;
         for key in closed_files {
             files.remove(&key);
         }
@@ -801,6 +822,7 @@ struct Viewer<'a, 'f> {
     closed_files: Vec<u64>,
     tilesets: &'f mut BTreeMap<u64, (TilesetDoc, TilesetView)>,
     closed_tilesets: Vec<u64>,
+    sounds: &'f mut SoundPlayer,
     pool: &'a mut TexturePool,
     keyboard: bool,
     close: Vec<LevelId>,
@@ -835,6 +857,7 @@ impl TabViewer for Viewer<'_, '_> {
                 Some((doc, _)) => format!("{} — {}", tr!("workspace.tab.layer"), doc.title).into(),
                 None => "…".into(),
             },
+            DocTab::Sound => format!("{} — {}", tr!("workspace.tab.sound"), self.sounds.title()).into(),
         }
     }
 
@@ -845,6 +868,7 @@ impl TabViewer for Viewer<'_, '_> {
                 document(ui, self.session, self.pool, level, mine);
             }
             DocTab::Preview => preview(ui, self.session, self.pool, self.preview),
+            DocTab::Sound => self.sounds.ui(ui, self.session, self.services),
             DocTab::File(key) => {
                 if let Some(doc) = self.files.get_mut(&key) {
                     file_document(ui, self.session, self.services, doc);
@@ -880,6 +904,10 @@ impl TabViewer for Viewer<'_, '_> {
                 OnCloseResponse::Ignore
             }
             DocTab::Preview => OnCloseResponse::Close,
+            DocTab::Sound => {
+                self.sounds.close();
+                OnCloseResponse::Close
+            }
             DocTab::File(key) => {
                 self.closed_files.push(key);
                 OnCloseResponse::Close
