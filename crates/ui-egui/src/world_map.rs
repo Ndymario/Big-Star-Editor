@@ -13,6 +13,7 @@ use bigstar_formats::{
 use bigstar_protocol::LevelGroup;
 use egui::{Align2, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
+use crate::canvas;
 use crate::controls::{self, Button, Row};
 use crate::history::{History, Snapshots, Undoable};
 use crate::i18n::{self, key, tr, tr_n};
@@ -206,6 +207,9 @@ fn picture_for(need: Rect, sharp: f32, moving: bool, every_frame: bool, have: Op
     let pixels = |units: f32| ((units * scale / PICTURE_STEP).ceil() * PICTURE_STEP) as usize;
     Some((wide.min.to_vec2(), scale, [pixels(wide.width()), pixels(wide.height())]))
 }
+
+/// The fine grid's step: the 64 units the game's own nodes are spaced by.
+const FINE_GRID: f32 = 64.0;
 
 /// The step a picture's size is a multiple of, in pixels.
 const PICTURE_STEP: f32 = 64.0;
@@ -774,7 +778,8 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let rect = response.rect;
     view.canvas = rect;
-    painter.rect_filled(rect, 0.0, t.well);
+    let backdrop = canvas::Colors::of(ui.visuals());
+    painter.rect_filled(rect, 0.0, backdrop.surface);
     let Some(world) = doc.maps.worlds.get_mut(view.world) else { return };
     let tilt = Tilt::degrees(view.tilt);
     let files = world_files(world, view.world);
@@ -899,6 +904,15 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     }
 
     let painter = painter.with_clip_rect(rect);
+    // The level editor's own backdrop, lying on the ground under everything: its grid of screens here every 256
+    // units, its fine grid every 64, the step the game's own nodes are spaced by.
+    let (first, last) = (tilt.ground(to_world(rect.min), 0.0), tilt.ground(to_world(rect.max), 0.0));
+    let ground = Rect::from_two_pos(pos2(first.x, first.y), pos2(last.x, last.y));
+    let on_ground = |at: Pos2| to_screen(tilt.plane([at.x, 0.0, at.y]));
+    if zoom * FINE_GRID >= 8.0 {
+        canvas::grid_lines(&painter, ground, FINE_GRID, Stroke::new(1.0, backdrop.fine_grid), on_ground);
+    }
+    canvas::grid_lines(&painter, ground, 256.0, Stroke::new(1.0, backdrop.coarse_grid), on_ground);
     // The world's own model, drawn again only when the view of it changes.
     let tint = model_tint(view.model_opacity).filter(|_| view.show_model && rect.width() >= 1.0 && rect.height() >= 1.0);
     let model = view.models.get(&files.ground).zip(tint);
@@ -933,20 +947,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     if view.preview {
         return;
     }
-    // Without it, a grid of the 64 units the game's own nodes are spaced by, on the ground.
-    let (first, last) = (tilt.ground(to_world(rect.min), 0.0), tilt.ground(to_world(rect.max), 0.0));
     let over_model = model.is_some();
-    if !over_model && zoom * 64.0 >= 12.0 {
-        let line = Stroke::new(1.0, t.border.gamma_multiply(0.5));
-        for step in (first.x / 64.0).floor() as i32..=(last.x / 64.0).ceil() as i32 {
-            let x = to_screen(tilt.plane([step as f32 * 64.0, 0.0, 0.0])).x;
-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], line);
-        }
-        for step in (first.y / 64.0).floor() as i32..=(last.y / 64.0).ceil() as i32 {
-            let y = to_screen(tilt.plane([0.0, 0.0, step as f32 * 64.0])).y;
-            painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], line);
-        }
-    }
 
     let small = egui::FontId::proportional(10.0);
     // Over the model, lines and words are told apart from the ground by a dark edge.

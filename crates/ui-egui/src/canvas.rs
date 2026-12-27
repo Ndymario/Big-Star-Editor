@@ -81,16 +81,30 @@ fn embedded(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &
 }
 
 /// The canvas paints itself, so every chrome colour is derived from the active theme.
-struct Colors {
-    surface: Color32,
+pub(crate) struct Colors {
+    pub(crate) surface: Color32,
     frame: Color32,
-    coarse_grid: Color32,
-    fine_grid: Color32,
+    pub(crate) coarse_grid: Color32,
+    pub(crate) fine_grid: Color32,
     outline: Color32,
     label_text: Color32,
     marker: Color32,
     highlight: Color32,
     dark: bool,
+}
+
+/// A grid's lines across `area`, every `step` of its own units; `screen` is where a point of it is drawn.
+pub(crate) fn grid_lines(painter: &Painter, area: Rect, step: f32, stroke: Stroke, screen: impl Fn(Pos2) -> Pos2) {
+    let mut x = (area.left() / step).floor() * step;
+    while x <= area.right() {
+        painter.line_segment([screen(Pos2::new(x, area.top())), screen(Pos2::new(x, area.bottom()))], stroke);
+        x += step;
+    }
+    let mut y = (area.top() / step).floor() * step;
+    while y <= area.bottom() {
+        painter.line_segment([screen(Pos2::new(area.left(), y)), screen(Pos2::new(area.right(), y))], stroke);
+        y += step;
+    }
 }
 
 fn blend(from: Color32, to: Color32, ratio: f32) -> Color32 {
@@ -107,7 +121,7 @@ fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
 }
 
 impl Colors {
-    fn of(visuals: &egui::Visuals) -> Self {
+    pub(crate) fn of(visuals: &egui::Visuals) -> Self {
         let (surface, text, dark) = (visuals.extreme_bg_color, visuals.text_color(), visuals.dark_mode);
         Self {
             surface,
@@ -955,17 +969,7 @@ fn draw_map(painter: &Painter, view: &LevelView, tilemap: &LevelTilemap, frame: 
         art.ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
     // A coarse grid of screens over the level.
-    let grid = 256.0;
-    let mut x = (bounds.left() / grid).floor() * grid;
-    while x <= bounds.right() {
-        painter.line_segment([frame.screen(Pos2::new(x, bounds.top())), frame.screen(Pos2::new(x, bounds.bottom()))], hairline(colors.coarse_grid));
-        x += grid;
-    }
-    let mut y = (bounds.top() / grid).floor() * grid;
-    while y <= bounds.bottom() {
-        painter.line_segment([frame.screen(Pos2::new(bounds.left(), y)), frame.screen(Pos2::new(bounds.right(), y))], hairline(colors.coarse_grid));
-        y += grid;
-    }
+    grid_lines(painter, bounds, 256.0, hairline(colors.coarse_grid), |at| frame.screen(at));
 
     // Level coordinates start at the origin, so everything above or left of it is off the map. The strip is tinted and
     // its edge drawn so the limit shows while something is dragged towards it; it goes under the entities, so anything
@@ -1378,17 +1382,7 @@ fn overlays(painter: &Painter, view: &LevelView, frame: Frame, colors: &Colors) 
     let visible = frame.world_rect(painter.clip_rect());
     // Below a few points apart the lines are a wash, and there would be thousands of them.
     if view.options.show_grid && TILE * frame.zoom >= 2.0 {
-        let stroke = Stroke::new(1.0, colors.fine_grid);
-        let mut x = (visible.left() / TILE).floor() * TILE;
-        while x <= visible.right() {
-            painter.line_segment([frame.screen(Pos2::new(x, visible.top())), frame.screen(Pos2::new(x, visible.bottom()))], stroke);
-            x += TILE;
-        }
-        let mut y = (visible.top() / TILE).floor() * TILE;
-        while y <= visible.bottom() {
-            painter.line_segment([frame.screen(Pos2::new(visible.left(), y)), frame.screen(Pos2::new(visible.right(), y))], stroke);
-            y += TILE;
-        }
+        grid_lines(painter, visible, TILE, Stroke::new(1.0, colors.fine_grid), |at| frame.screen(at));
     }
     // The DS screens: hollow, so the level shows through as the game would show it. The one an entrance starts the
     // camera on is dashed; the one under the pointer is not.
@@ -1536,5 +1530,19 @@ mod tests {
         // Time runs the other way to distance, as the game counts its timer down.
         let drifting = [SurfaceWave { amplitude: 3.0, step: 0x4000, speed: 0x4000 }];
         assert_eq!(surface_height(&drifting, 2, 1), surface_height(&drifting, 1, 0));
+    }
+
+    #[test]
+    fn a_grid_has_a_line_at_every_step_across_its_area_each_way() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            let before = painter.add(Shape::Noop).0;
+            // From -10 to 130 by 64: lines at -64, 0, 64 and 128 across, and at 0 and 64 down.
+            let area = Rect::from_min_max(Pos2::new(-10.0, 0.0), Pos2::new(130.0, 100.0));
+            grid_lines(painter, area, 64.0, Stroke::new(1.0, Color32::WHITE), |at| at);
+            assert_eq!(painter.add(Shape::Noop).0 - before - 1, 4 + 2);
+        });
+        output.textures_delta.clear();
     }
 }
