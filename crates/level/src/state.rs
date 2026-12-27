@@ -9,6 +9,15 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const STAGE_OBJECTS_HASH: u32 = fnv1a_32("glue.stageObjects");
 
+/// How many terrain objects the original game's loader has room for: it gives each area's BGDat file 16 KiB, and the
+/// file ends in a two-byte terminator. A mod may allocate more, so going over is worth a warning and not an error.
+pub const STOCK_OBJECT_LIMIT: usize = (0x4000 - 2) / NSMB_BGDAT_OBJECT_SIZE;
+
+/// How many of an area's `count` terrain objects do not fit the original game's buffer.
+pub fn objects_over_stock_limit(count: usize) -> usize {
+    count.saturating_sub(STOCK_OBJECT_LIMIT)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LevelTilesetReferences {
     pub tileset_id: u16,

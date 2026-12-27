@@ -10,7 +10,7 @@ use egui::{Color32, Key, Modifiers, RichText, Ui, ViewportCommand};
 use crate::canvas::{Art, TexturePool};
 use crate::controls::{self, Button, Choice as _, Row, TextField, Width};
 use crate::files::{FilesDock, OpenRequest};
-use crate::i18n::{self, Language, tr};
+use crate::i18n::{self, Language, tr, tr_n};
 use crate::level_view::CanvasOptions;
 use crate::motion;
 use crate::picker::{self, PickerState};
@@ -1251,9 +1251,33 @@ impl BigStarApp {
                         entrances = snapshot.course.entrances.len(),
                         revision = snapshot.revision
                     );
-                    // Cut short rather than run off the window, sharing the rest of the row with a warning when there is one.
-                    let reserve = if snapshot.glue_error.is_some() { ui.available_width() / 2.0 } else { 0.0 };
-                    controls::one_line(ui, RichText::new(summary).weak(), reserve);
+                    let count = snapshot.objects.len();
+                    let over = bigstar_level::objects_over_stock_limit(count);
+                    // Cut short rather than run off the window, sharing the rest of the row with the warnings there are.
+                    let gap = ui.spacing().item_spacing.x;
+                    let row = ui.available_width();
+                    let sign = if over > 0 { icons::SIZE_SM + gap } else { 0.0 };
+                    let glue = usize::from(snapshot.glue_error.is_some());
+                    let share = |texts: usize| (row - sign + gap) / texts as f32 - gap;
+                    // With no room for its words, the object warning is its sign alone, which says the rest on hover.
+                    let worded = over > 0 && share(2 + glue) >= 48.0;
+                    controls::one_line(ui, RichText::new(summary).weak(), row - share(1 + usize::from(worded) + glue));
+                    if over > 0 {
+                        let label = tr_n!("app.objects_over_limit", over);
+                        let hint = tr!(
+                            "app.objects_over_limit_hint",
+                            count = i18n::grouped(count as i64),
+                            over = i18n::grouped(over as i64),
+                            limit = i18n::grouped(bigstar_level::STOCK_OBJECT_LIMIT as i64)
+                        );
+                        let sign = controls::warning_hint(ui, &hint);
+                        if worded {
+                            let reserve = if glue > 0 { (ui.available_width() + gap) / 2.0 } else { 0.0 };
+                            controls::one_line(ui, RichText::new(label).color(Tokens::get(ui.ctx()).warning), reserve).on_hover_text(hint);
+                        } else {
+                            sign.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+                        }
+                    }
                     if let Some(error) = &snapshot.glue_error {
                         let warning = RichText::new(tr!("app.glue_error", error)).color(Tokens::get(ui.ctx()).warning);
                         controls::one_line(ui, warning, 0.0);

@@ -1307,6 +1307,85 @@ fn each_level_is_a_document_and_the_focused_one_is_active() {
     assert!(session.levels[&first].snapshot.dirty && !session.levels[&second].snapshot.dirty);
 }
 
+fn objects(count: usize) -> LevelEntityInsertions {
+    LevelEntityInsertions { objects: vec![object(1, 0, 0, 1, 1); count], ..Default::default() }
+}
+
+#[test]
+fn an_area_over_the_stock_object_limit_warns_until_it_fits_again() {
+    const ONE_OVER: &str = "1 object over the stock limit";
+    let warned = |harness: &Harness<'_, BigStarApp>| harness.query_by_label_contains("over the stock limit").is_some();
+    let mut harness = level_with(objects(1638));
+    assert!(!warned(&harness), "a full buffer still fits");
+
+    // Paste one more, then take it back every way there is.
+    select(&mut harness, &[Item::new(Kind::Object, 0)]);
+    harness.event(egui::Event::Copy);
+    harness.step();
+    let copied = harness
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("copied");
+    harness.event(egui::Event::Paste(copied));
+    harness.run();
+    harness.get_by_label(ONE_OVER);
+    harness.get_by_label("Undo").click();
+    harness.run();
+    assert!(!warned(&harness), "undone");
+    harness.get_by_label("Redo").click();
+    harness.run();
+    harness.get_by_label(ONE_OVER);
+
+    // Only the area in front counts.
+    let first = harness.state().session().unwrap().active.unwrap();
+    open_document(&mut harness, "A01_2");
+    assert!(!warned(&harness), "the other area fits");
+    harness.state_mut().workspace.show_document(first);
+    harness.run();
+    harness.get_by_label(ONE_OVER);
+
+    select(&mut harness, &[Item::new(Kind::Object, 0)]);
+    harness.key_press(Key::Delete);
+    harness.run();
+    assert_eq!(view(&harness).snapshot.objects.len(), 1638);
+    assert!(!warned(&harness), "deleted");
+}
+
+#[test]
+fn areas_that_each_fit_the_stock_object_limit_do_not_add_up() {
+    let mut harness = level_with(objects(1000));
+    open_document(&mut harness, "A01_2");
+    let edit = LevelEdit::Add { items: objects(998), name: "Add objects".to_owned() };
+    harness.state_mut().session_mut().unwrap().edit(edit);
+    harness.run();
+    assert_eq!(view(&harness).snapshot.objects.len(), 1000);
+    assert!(harness.query_by_label_contains("over the stock limit").is_none());
+}
+
+#[test]
+fn the_object_warning_shares_a_narrow_toolbar_with_the_glue_error() {
+    // The smallest the desktop window goes, where only the sign fits, and one with room for some of the words.
+    for width in [640.0, 800.0] {
+        let mut harness = canvas_on(DemoConnection::with_level(objects(1810)), Vec2::new(width, 400.0));
+        view_mut(&mut harness).snapshot.glue_error = Some("the custom actor data ends too early".to_owned());
+        harness.run();
+        let summary = harness.get_by_label_contains("1810 objects").rect();
+        let warning = harness.get_by_label("172 objects over the stock limit").rect();
+        let glue = harness.get_by_label_contains("Custom actor data unreadable").rect();
+        assert!(summary.right() <= warning.left() && warning.right() <= glue.left(), "{summary:?} {warning:?} {glue:?}");
+        assert!(glue.right() <= width, "{glue:?} is past the window's edge, {width}");
+        harness.hover_at(warning.center());
+        harness.run();
+        harness.get_by_label_contains("the area has 1,810 objects; that's 172 over the vanilla game's 1,638 object limit.");
+    }
+}
+
 #[test]
 fn closing_a_document_with_unsaved_edits_asks_first() {
     let mut harness = canvas_on(DemoConnection::new(), Vec2::new(1500.0, 800.0));

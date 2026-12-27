@@ -375,6 +375,18 @@ fn bgdat_limits_are_enforced_on_save() {
 }
 
 #[test]
+fn objects_past_the_stock_buffer_are_counted_and_still_save() {
+    for (count, bytes, over) in [(0, 2, 0), (1638, 16_382, 0), (1639, 16_392, 1), (1810, 18_102, 172)] {
+        let mut level = EditableLevel::load(&empty_course(), &[], None).unwrap();
+        level.add_entities(LevelEntityInsertions { objects: vec![object(1, 0, 0, 0, 1, 1); count], ..Default::default() }, "Add objects").unwrap();
+        let bgdat = level.serialize_bgdat().unwrap();
+        assert_eq!((bgdat.len(), objects_over_stock_limit(count)), (bytes, over), "{count} objects");
+        let reopened = EditableLevel::load(&level.serialize_course().unwrap(), &bgdat, None).unwrap();
+        assert_eq!(reopened.objects(), level.objects(), "{count} objects");
+    }
+}
+
+#[test]
 fn sprite_fields_read_and_write_their_bits() {
     let field = SpriteFieldDefinition { key: "mode".into(), label: "Mode".into(), bit_offset: 4, bit_width: 3, ..SpriteFieldDefinition::default() };
     assert_eq!(read_sprite_field(0x70, &field), 7);
