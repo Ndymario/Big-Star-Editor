@@ -131,6 +131,8 @@ pub struct WorldMapView {
     move_files: std::collections::HashMap<String, Vec<u8>>,
     /// The models as last drawn, and what they were drawn for.
     drawn: Option<(Drawn, egui::TextureHandle)>,
+    /// When the view was last zoomed or slid, in the frame clock's seconds.
+    stirred: f64,
 }
 
 /// A model standing in the world: its file, how it is turned, and where it is.
@@ -139,6 +141,33 @@ type Placed = (String, world_map_model::Turn, [f32; 3]);
 /// What a drawing of the models depends on: where each stands, the tilt, the plane point at its top left, the pixels
 /// to a unit, and its size.
 type Drawn = (Vec<Placed>, f32, Vec2, f32, [usize; 2]);
+
+/// A picture of the models: the plane point at its top left, its pixels to a unit, and its size in pixels.
+type Picture = (Vec2, f32, [usize; 2]);
+
+/// How long after the last zoom or slide the view counts as still moving, in seconds.
+const SETTLE: f64 = 0.15;
+
+/// The picture to draw so that `need`, the part of the plane in view, is covered; `None` while the one there is, `have`,
+/// still serves. `sharp` is the pixels to a unit of a picture at full detail. While the view is `moving` a picture at
+/// half that serves too, and is what gets drawn: a quarter of the work. A picture is drawn wider than the view, so
+/// that panning only slides it, unless every frame needs a new one anyway (`every_frame`: a zoom, or a model dragged).
+fn picture_for(need: Rect, sharp: f32, moving: bool, every_frame: bool, have: Option<Picture>) -> Option<Picture> {
+    let scale = if moving { sharp / 2.0 } else { sharp };
+    if let Some((origin, had, [width, height])) = have {
+        let covered = Rect::from_min_size(origin.to_pos2(), vec2(width as f32, height as f32) / had).expand(0.01);
+        if (had == sharp || had == scale) && covered.contains_rect(need) {
+            return None;
+        }
+    }
+    let margin = match (every_frame, moving) {
+        (true, _) => 0.0,
+        (false, true) => 0.25,
+        (false, false) => 0.125,
+    };
+    let wide = need.expand2(need.size() * margin);
+    Some((wide.min.to_vec2(), scale, [(wide.width() * scale).ceil() as usize, (wide.height() * scale).ceil() as usize]))
+}
 
 /// The model files a world is drawn with.
 struct WorldFiles {
@@ -283,6 +312,7 @@ impl Default for WorldMapView {
             posing: Default::default(),
             move_files: Default::default(),
             drawn: None,
+            stirred: f64::NEG_INFINITY,
         }
     }
 }
@@ -764,6 +794,9 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
                 }
             }
         });
+        if factor != 1.0 || slide != Vec2::ZERO {
+            view.stirred = ui.input(|input| input.time);
+        }
         if factor != 1.0 {
             let before = to_world(pointer);
             view.zoom = (zoom * factor).clamp(0.2, 12.0);
@@ -783,22 +816,31 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     // The world's own model, drawn again only when the view of it changes.
     let model = view.models.get(&files.ground).filter(|_| view.show_model && rect.width() >= 1.0 && rect.height() >= 1.0);
     if model.is_some() {
-        // The view as it is after this frame's panning and zooming, and the models that have arrived.
+        // What must be covered: the view as this frame draws it and as its panning and zooming left it.
         let density = ui.ctx().pixels_per_point().min(2.0);
-        let size = [(rect.width() * density).round() as usize, (rect.height() * density).round() as usize];
-        let origin = view.center - rect.size() / 2.0 / view.zoom;
+        let seen = |center: Vec2, zoom: f32| Rect::from_center_size(center.to_pos2(), rect.size() / zoom);
+        let need = seen(center, zoom).union(seen(view.center, view.zoom));
+        let zooming = ui.input(|input| input.time) - view.stirred < SETTLE;
+        let moving = zooming || view.dragging.is_some() || response.dragged();
         let mut placed = placements(world, view.world, &files);
         placed.retain(|(path, ..)| view.models.contains_key(path));
-        let wanted: Drawn = (placed, view.tilt, origin, view.zoom * density, size);
-        if view.drawn.as_ref().is_none_or(|(drawn, _)| *drawn != wanted) {
+        let have = view.drawn.as_ref().filter(|((models, tipped, ..), _)| *models == placed && *tipped == view.tilt);
+        let have = have.map(|((_, _, origin, scale, size), _)| (*origin, *scale, *size));
+        let every_frame = view.zoom != zoom || view.dragging.is_some();
+        if let Some((origin, scale, size)) = picture_for(need, view.zoom * density, moving, every_frame, have) {
             let parts: Vec<world_map_model::Part<'_>> =
-                wanted.0.iter().filter_map(|(path, turn, at)| Some((view.models.get(path)?, *turn, *at))).collect();
-            let image = world_map_model::render(&parts, tilt, origin, view.zoom * density, size);
-            view.drawn = Some((wanted, ui.ctx().load_texture("world-map-model", image, egui::TextureOptions::LINEAR)));
+                placed.iter().filter_map(|(path, turn, at)| Some((view.models.get(path)?, *turn, *at))).collect();
+            let image = world_map_model::render(&parts, tilt, origin, scale, size);
+            let texture = ui.ctx().load_texture("world-map-model", image, egui::TextureOptions::LINEAR);
+            view.drawn = Some(((placed, view.tilt, origin, scale, size), texture));
         }
-        if let Some((_, texture)) = &view.drawn {
-            let shown = Rect::from_center_size(rect.center() + (view.center - center) * zoom, rect.size() * zoom / view.zoom);
+        if let Some(((_, _, origin, scale, [width, height]), texture)) = &view.drawn {
+            let shown = Rect::from_min_size(to_screen(*origin), vec2(*width as f32, *height as f32) / *scale * zoom);
             painter.image(texture.id(), shown, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), egui::Color32::WHITE);
+            // A picture at half detail is drawn again, sharp, once the view has been still a moment.
+            if *scale != view.zoom * density {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(SETTLE));
+            }
         }
     }
     // Without it, a grid of the 64 units the game's own nodes are spaced by, on the ground.
@@ -1654,5 +1696,23 @@ mod tests {
         let numbers: Vec<(u16, &str)> = choices.iter().map(|(number, name)| (*number, name.as_str())).collect();
         assert_eq!(&numbers[..3], [(0, "1-1"), (2, "1-2"), (3, "Tower")]);
         assert_eq!(numbers.last().map(|(number, _)| *number), Some(WORLD_MAP_NO_LEVEL));
+    }
+
+    #[test]
+    fn panning_slides_the_picture_and_moving_draws_it_at_half_detail() {
+        let view = |x: f32| Rect::from_min_size(pos2(x, 0.0), vec2(400.0, 200.0));
+        // Still, the picture is sharp and an eighth wider than the view on each side.
+        let sharp = picture_for(view(0.0), 2.0, false, false, None).unwrap();
+        assert_eq!(sharp, (vec2(-50.0, -25.0), 2.0, [1000, 500]));
+        assert_eq!(picture_for(view(0.0), 2.0, false, false, Some(sharp)), None);
+        // A pan within the margin keeps it; past the margin, one is drawn at half detail and a quarter wider.
+        assert_eq!(picture_for(view(40.0), 2.0, true, false, Some(sharp)), None);
+        let coarse = picture_for(view(80.0), 2.0, true, false, Some(sharp)).unwrap();
+        assert_eq!(coarse, (vec2(-20.0, -50.0), 1.0, [600, 300]));
+        assert_eq!(picture_for(view(170.0), 2.0, true, false, Some(coarse)), None);
+        // Once still, the coarse one no longer serves.
+        assert_eq!(picture_for(view(170.0), 2.0, false, false, Some(coarse)).map(|(_, scale, _)| scale), Some(2.0));
+        // A zoom needs a new picture every frame, so none is drawn wider than the view.
+        assert_eq!(picture_for(view(0.0), 3.0, true, true, Some(sharp)), Some((vec2(0.0, 0.0), 1.5, [600, 300])));
     }
 }
