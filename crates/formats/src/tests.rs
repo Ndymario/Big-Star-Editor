@@ -1124,6 +1124,17 @@ fn world_maps_are_found_read_and_written_in_place() {
     assert_eq!(parse_world_maps(&written, base).unwrap(), edited);
 
     assert!(parse_world_maps(&[0u8; 0x400], base).is_err());
+    // A code patch that carries its own maps leaves the table where it was, pointing out of the overlay: said so.
+    let moved: Vec<u8> = overlay
+        .chunks(4)
+        .flat_map(|word| {
+            let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            let inside = (base..base + overlay.len() as u32).contains(&value);
+            (if inside { value + 0x10_0000 } else { value }).to_le_bytes()
+        })
+        .collect();
+    let error = parse_world_maps(&moved, base).unwrap_err();
+    assert!(error.to_string().contains("moved out of overlay 8"), "{error}");
 }
 
 #[test]

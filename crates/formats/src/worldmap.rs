@@ -249,10 +249,28 @@ impl Overlay<'_> {
 
     /// Where the table of the eight worlds is.
     fn table(&self) -> Result<usize> {
-        (0..self.length.saturating_sub(WORLD_MAP_COUNT * TABLE_RECORD))
-            .step_by(4)
-            .find(|offset| self.looks_like_table(*offset))
-            .ok_or_else(|| parse_error("the world map tables are not in this overlay"))
+        (0..self.length.saturating_sub(WORLD_MAP_COUNT * TABLE_RECORD)).step_by(4).find(|offset| self.looks_like_table(*offset)).ok_or_else(|| {
+            match self.moved_table() {
+                Some(address) => parse_error(format!(
+                    "this ROM's world maps were moved out of overlay 8 by a code patch, to {address:#010x}; they cannot be opened from there yet"
+                )),
+                None => parse_error("the world map tables are not in this overlay"),
+            }
+        })
+    }
+
+    /// Where a table of eight worlds points when its lists are elsewhere in the console's memory and not in the
+    /// overlay, as a code patch that carries its own world maps leaves it.
+    fn moved_table(&self) -> Option<u32> {
+        let in_memory = |pointer: u32| (0x0200_0000..0x0240_0000).contains(&pointer);
+        (0..self.length.saturating_sub(WORLD_MAP_COUNT * TABLE_RECORD)).step_by(4).find_map(|offset| {
+            let word = |world: usize, index: usize| self.reader.u32(offset + world * TABLE_RECORD + index * 4).ok();
+            let all = (0..WORLD_MAP_COUNT).all(|world| {
+                let nodes = self.reader.u16(offset + world * TABLE_RECORD + 0x20).unwrap_or(0) as usize;
+                (0..8).all(|index| word(world, index).is_some_and(in_memory)) && (1..=WORLD_MAP_MORE_NODES).contains(&nodes)
+            });
+            word(0, 0).filter(|nodes| all && self.offset_of(*nodes).is_none())
+        })
     }
 
     /// One list of lower-screen marks, as the record at `offset` names it: where it is and how many it holds.
