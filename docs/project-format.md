@@ -86,6 +86,17 @@ they are; with it they are written anew at their new lengths, and the game's tab
 The picture itself, with its dots and lines and the tiles that show a path once it opens, is files of the ROM and
 tables the editor does not write: an added node has a mark but no dot.
 
+### Maps made with Goombatlas
+
+Goombatlas, the older world map tool, exports a world as C source that a code patch compiles into the game, and
+points that world's record in overlay 8 at the compiled lists: every list but the cutscene routes, which stay the
+original game's. In a ROM built that way the lists are in a block the ARM9 binary loads after the overlays. The editor
+reads them from there and shows the maps, for looking at only: nothing can be saved into such a ROM, since the lists
+are compiled code's data whose lengths its table does not always give. The table of such a ROM may still hold the
+original game's counts, so a list of nodes is as long as its records start with a pointer to exits, and a list of
+paths reaches to where the next list starts. A compressed ARM9, or a table that points anywhere else, is not read:
+the editor then says the maps were moved out of the overlay.
+
 ### The camera's views
 
 Overlay 8 also holds how the game's camera looks at each world: two views a world, as it is played and zoomed out, each

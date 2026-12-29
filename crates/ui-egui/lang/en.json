@@ -1265,6 +1265,7 @@
   "world_map.find_a_level": "Find a level",
   "world_map.fit": "Fit",
   "world_map.flags": "Flags",
+  "world_map.goombatlas": "These world maps were made with Goombatlas, an older tool: they are compiled into the ROM's code, so they can be looked at here but not saved. To edit them, import them into an NCPatcher project.",
   "world_map.help": "Click a node, a path or a marker to pick it; what is picked has a white ring. Drag what is picked to move it over the ground (Shift for no grid); any other drag pans the map. A mouse wheel zooms; on a trackpad two fingers pan and pinching zooms. The models are read from the ROM's files and are not edited here; the curves of the paths are reshaped in Blender. Nodes, paths and exits can be added and removed once the project's world map module is on.",
   "world_map.join": "Add path",
   "world_map.join_full": "No path could be added: the world, one of the nodes or the walk file is full.",

@@ -1137,6 +1137,57 @@ fn world_maps_are_found_read_and_written_in_place() {
     assert!(error.to_string().contains("moved out of overlay 8"), "{error}");
 }
 
+/// Maps as Goombatlas leaves them: the overlay, a gap nothing is known of, and a block of compiled lists that World 3's
+/// record points its first seven lists at, its routes and its counts left as they were. The lists are in the order
+/// a compiler lays that export out in, and the list of signs is one of zeros kept apart, as memory cleared at start.
+#[test]
+fn goombatlas_world_maps_are_read_from_the_block_they_were_compiled_into() {
+    let base = 0x020C_C2E0;
+    let overlay = world_map_overlay(base);
+    let mut memory = overlay.clone();
+    let hole = memory.len()..memory.len() + 0x100;
+    memory.resize(hole.end, 0);
+    let place = |memory: &mut Vec<u8>, bytes: Vec<u8>| {
+        let at = base + memory.len() as u32;
+        memory.extend(bytes);
+        at
+    };
+    let roaming = place(&mut memory, vec![2, 0, 1, 1]);
+    let houses = place(&mut memory, words(&[u32::MAX, 0, 0, 0]));
+    let buildings = place(&mut memory, words(&[2, 0x1000, 0, 0x2000, u32::MAX, 0, 0, 0]));
+    let paths = place(&mut memory, vec![0, 0, 0, 0, 1, 2, 0, 0, 2, 0, 0x40, 0]);
+    let places = place(&mut memory, (0..3).flat_map(|node| words(&[u32::MAX, u32::MAX, 0, node * 0x40000, 0, 0])).collect());
+    let nodes_at = memory.len();
+    memory.resize(nodes_at + 3 * 12, 0);
+    for (node, exits) in [vec![1, 0, 0, 0], vec![0, 0, 0, 0, 2, 1, 0, 0], vec![1, 1, 0, 0, 1, 2, 0, 0]].into_iter().enumerate() {
+        let list = place(&mut memory, [exits, vec![0xFF, 0, 0, 0]].concat());
+        memory[nodes_at + node * 12..][..12].copy_from_slice(&words(&[list, node as u32, 0]));
+    }
+    let signs = place(&mut memory, vec![0; 16]);
+    let record = 0x40 + 2 * 0x28;
+    let lists = [base + nodes_at as u32, paths, roaming, places, signs, buildings, houses];
+    memory[record..record + 0x1C].copy_from_slice(&words(&lists));
+
+    let maps = parse_world_maps_around(&memory, base, std::slice::from_ref(&hole)).unwrap();
+    let original = parse_world_maps(&overlay, base).unwrap();
+    // The table still says two nodes and a path: the lists themselves say three and three.
+    let world = &maps.worlds[2];
+    assert_eq!((world.nodes.len(), world.paths.len()), (3, 3));
+    assert_eq!(world.nodes[2].exits, [WorldMapExit { destination: 1, path: 1, bits: 0 }, WorldMapExit { destination: 1, path: 2, bits: 0 }]);
+    assert_eq!(world.nodes[2].position, [0x80000, 0, 0]);
+    assert_eq!((world.paths[1].cost, world.paths[2].bits, world.roaming), (2, 0x40, [[2, 0], [1, 1]]));
+    assert_eq!((world.signs.len(), world.buildings.len(), world.toad_houses.len()), (0, 1, 0));
+    // Its routes are the original's still, and the other worlds are read as ever.
+    assert_eq!(world.routes, original.worlds[2].routes);
+    assert_eq!(maps.worlds[0], original.worlds[0]);
+
+    // Without the block the maps are not found, and it is said why; a list in the gap is no list.
+    let error = parse_world_maps(&memory[..overlay.len()], base).unwrap_err();
+    assert!(error.to_string().contains("moved out of overlay 8"), "{error}");
+    put_u32(&mut memory, record + 4, base + hole.start as u32 + 8);
+    assert!(parse_world_maps_around(&memory, base, &[hole]).is_err());
+}
+
 #[test]
 fn world_maps_grow_into_new_tables_after_the_overlay() {
     let base = 0x020C_C2E0;

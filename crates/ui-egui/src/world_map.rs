@@ -1641,8 +1641,10 @@ pub fn show(
     let (mut grow, mut set_more, mut change) = (false, None, None);
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let button = Button::new(tr!("common.save")).with_icon(icons::SAVE).enabled(doc.dirty());
-            save = (if doc.dirty() { button.primary() } else { button }).show(ui).on_hover_text(tr!("world_map.save_tip")).clicked();
+            let can_save = doc.dirty() && !doc.maps.read_only;
+            let button = Button::new(tr!("common.save")).with_icon(icons::SAVE).enabled(can_save);
+            let tip = if doc.maps.read_only { tr!("world_map.goombatlas") } else { tr!("world_map.save_tip") };
+            save = (if can_save { button.primary() } else { button }).show(ui).on_hover_text(tip).clicked();
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 // A step back or forward is not itself an edit: what the frame started from is what it left.
                 if let Some(asked) = history_buttons(ui, doc.can_undo(), doc.can_redo()) {
@@ -1706,6 +1708,9 @@ pub fn show(
             });
         });
     });
+    if doc.maps.read_only {
+        ui.weak(tr!("world_map.goombatlas"));
+    }
     let names: Vec<String> = (1..=doc.maps.worlds.len()).map(|number| crate::level_list::shown_name(&format!("World {number}"))).collect();
     let tabs: Vec<(usize, &str)> = names.iter().map(String::as_str).enumerate().collect();
     let mut world = view.world;

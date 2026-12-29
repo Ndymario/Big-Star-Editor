@@ -34,6 +34,10 @@ The world map editor's understanding of the game's world map tables (`crates/for
 
 The writer for a world's `move` file (`crates/formats/src/nsbca.rs`) is Big Star Editor's own code. Its layout was worked out from the game's own files and from what apicula's reader says of the format; it uses no SDK tool, and an untouched file is written back byte for byte, which a test checks against the user's ROM. The scripts Blender runs (`crates/ui-egui/blender/`) are ours too and use only Blender's Python interface; Blender itself is not shipped or linked, only started as a program the user installed.
 
+## Goombatlas
+
+[Goombatlas](https://github.com/RicBent/Goombatlas) by RicBent is the older world map tool for the game, under the GNU GPL version 3. The world map editor reads maps that were made with it out of a ROM. Its source was read to learn the form of what it exports (which lists it writes, how each ends, and which words of the game's table it replaces); none of its code is used, and the reader is Big Star Editor's own.
+
 ## Nintendo ROM data and SDK content
 
 No Nintendo ROM, SDK, Nitro SDK, extracted assets, or game data may be committed. Tests must use synthetic fixtures only.

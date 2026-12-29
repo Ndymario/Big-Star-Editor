@@ -200,7 +200,7 @@ fn demo_world_maps() -> bigstar_formats::WorldMaps {
             ],
         }
     };
-    WorldMaps { worlds: (0..8).map(world).collect(), room: Some(false), more: None }
+    WorldMaps { worlds: (0..8).map(world).collect(), room: Some(false), more: None, read_only: false }
 }
 
 /// A version 1 banner: a round 32×32 icon in three colours and six titles.

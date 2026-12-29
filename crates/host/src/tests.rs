@@ -2032,6 +2032,37 @@ fn a_real_roms_world_maps_are_read_and_saved() {
     assert_eq!((after.ram_address, after.ram_size, after.file_id), (before.ram_address, before.ram_size, before.file_id));
 }
 
+/// A ROM whose world maps were made with Goombatlas, named by `BIGSTAR_GOOMBATLAS_ROM` and copied first: the maps are
+/// read from the overlay and the ARM9 binary, for looking at only, and a save is refused and changes nothing.
+/// Skipped without one.
+#[test]
+fn a_roms_goombatlas_world_maps_are_read_and_not_saved() {
+    let Some(rom) = std::env::var_os("BIGSTAR_GOOMBATLAS_ROM") else { return };
+    let fixture = Fixture::new("host-goombatlas-world-maps");
+    std::fs::create_dir_all(fixture.root.path().join("roms")).unwrap();
+    let file = fixture.root.path().join("roms/game.nds");
+    std::fs::copy(&rom, &file).unwrap();
+    let original = std::fs::read(&file).unwrap();
+    let mut session = fixture.rom_session();
+    session.handle(Request::OpenRom { path: fixture.full("roms/game.nds") }).unwrap();
+    let Response::WorldMaps(maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    assert!(maps.read_only);
+    for world in &maps.worlds {
+        assert!(!world.nodes.is_empty() && !world.files.is_empty());
+        // Every exit leads to a node and along a path the world has.
+        assert!(
+            world
+                .nodes
+                .iter()
+                .flat_map(|node| &node.exits)
+                .all(|exit| { usize::from(exit.destination) < world.nodes.len() && usize::from(exit.path) < world.paths.len() })
+        );
+    }
+    let error = session.handle(Request::WriteWorldMaps { maps }).unwrap_err();
+    assert!(error.message.contains("Goombatlas"), "{error:?}");
+    assert!(std::fs::read(&file).unwrap() == original);
+}
+
 /// A real NCPatcher project, named by `BIGSTAR_WORLD_MAP_PROJECT` and changed where it lies, so a scratch copy: its
 /// world map module is turned on, the maps read the same after it, and a node, a path and a route step are added.
 /// The build that proves the result is run by hand. Skipped without one.

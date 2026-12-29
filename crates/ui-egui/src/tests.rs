@@ -3266,6 +3266,16 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     harness.state_mut().workspace.world_maps.as_mut().unwrap().0.undo();
     harness.run();
     assert_eq!(flags(&harness), 0);
+    // Maps the host says can only be looked at say why, and are not saved.
+    let maps = |harness: &mut Harness<'static, BigStarApp>, read_only| {
+        harness.state_mut().workspace.world_maps.as_mut().unwrap().0.maps.read_only = read_only;
+    };
+    maps(&mut harness, true);
+    harness.run();
+    assert!(harness.query_by_label_contains("made with Goombatlas").is_some());
+    maps(&mut harness, false);
+    harness.run();
+    assert!(harness.query_by_label_contains("made with Goombatlas").is_none());
     for label in ["Camera", "As played", "Zoomed out", "Field of view"] {
         assert!(harness.query_all_by_label(label).next().is_some(), "{label}");
     }

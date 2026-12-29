@@ -13,9 +13,14 @@
 //! module's save patch, a second source file that is there or not, changes the game's code so that a world holds
 //! more: see the head of that file. It is written for the USA game, and added only where every word it replaces is
 //! the USA game's and no source of the project hooks the same place.
+//!
+//! A ROM may carry maps made with Goombatlas, the older world map tool: it exports each world as source code that
+//! is compiled into a block the ARM9 binary loads after the overlays, and points the table of worlds at it. Such
+//! maps are read from both, for looking at only: see [`Patched`].
 
 use bigstar_formats::{
-    WORLD_MAP_MAX_NODES, WORLD_MAP_MAX_PATHS, WORLD_MAP_OVERLAY, WorldMaps, grow_world_maps, parse_world_maps, world_map_files, write_world_maps,
+    WORLD_MAP_MAX_NODES, WORLD_MAP_MAX_PATHS, WORLD_MAP_OVERLAY, WorldMaps, grow_world_maps, parse_world_maps, parse_world_maps_around,
+    world_map_files, write_world_maps,
 };
 use bigstar_project::overlay_address;
 
@@ -232,6 +237,52 @@ struct MapOverlay {
     more: Option<bool>,
     /// The ROM's files by the number the game knows each by: it counts them from the first that has a name.
     files: HashMap<u32, String>,
+    /// For a ROM whose maps a code patch moved: `bytes` is then the overlay and the memory after it.
+    patched: Option<Patched>,
+}
+
+/// What of the memory after the world map overlay is known, in a ROM whose code patch carries its own maps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Patched {
+    /// The parts nothing is known of: no list may be there.
+    holes: Vec<std::ops::Range<usize>>,
+}
+
+/// The overlay with the blocks the ARM9 binary loads after it laid out behind it, as the game has them in memory.
+/// `None` where there are none, or where the binary is compressed: a patched one never is.
+fn patched_memory(overlay: &[u8], ram_address: u32, arm9: &[u8], arm9_address: u32) -> Option<(Vec<u8>, Patched)> {
+    let word = |offset: usize| arm9.get(offset..offset + 4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_le_bytes);
+    let in_file = |address: u32| address.checked_sub(arm9_address).map(|offset| offset as usize);
+    // The binary's own parameters end in two words every game has; they say where its list of blocks is.
+    let marker = arm9.windows(8).position(|window| window == [0x21, 0x06, 0xC0, 0xDE, 0xDE, 0xC0, 0x06, 0x21])?;
+    let parameters = marker.checked_sub(0x1C)?;
+    let (list, list_end, mut data) = (in_file(word(parameters)?)?, in_file(word(parameters + 4)?)?, in_file(word(parameters + 8)?)?);
+    if word(parameters + 0x14)? != 0 || list_end < list || list_end > arm9.len() {
+        return None;
+    }
+    let after = ram_address.checked_add(u32::try_from(overlay.len()).ok()?)?;
+    let mut memory = overlay.to_vec();
+    let mut blocks = 0;
+    let mut known: Vec<_> = std::iter::once(0..overlay.len()).collect();
+    for entry in (list..list_end).step_by(12) {
+        let (address, size, zeroed) = (word(entry)?, word(entry + 4)? as usize, word(entry + 8)? as usize);
+        let bytes = arm9.get(data..data.checked_add(size)?)?;
+        // Only what loads after the overlay, in the console's main memory, can be told from the overlay's own.
+        if address >= after && address < 0x0240_0000 && size + zeroed < 0x40_0000 {
+            let start = (address - ram_address) as usize;
+            memory.resize(memory.len().max(start + size + zeroed), 0);
+            memory.get_mut(start..start + size)?.copy_from_slice(bytes);
+            blocks += 1;
+            known.push(start..start + size + zeroed);
+        }
+        data += size;
+    }
+    if blocks == 0 {
+        return None;
+    }
+    known.sort_by_key(|range| range.start);
+    let holes = known.windows(2).filter_map(|pair| Some(pair.first()?.end..pair.get(1)?.start)).filter(|hole| !hole.is_empty()).collect();
+    Some((memory, Patched { holes }))
 }
 
 fn numbered_files(rom: &RomReader) -> HashMap<u32, String> {
@@ -245,11 +296,22 @@ impl Shared {
             let edited = doc.edits.get(&overlay_address(WORLD_MAP_OVERLAY)).cloned();
             let rom = open.rom.as_mut().ok_or_else(|| not_found("no ROM is open"))?;
             let entry = rom.overlay_entry(WORLD_MAP_OVERLAY).ok_or_else(|| not_found("the ROM has no world map overlay"))?;
-            let bytes = match edited {
+            let mut bytes = match edited {
                 Some(bytes) => bytes,
                 None => rom.read_overlay(WORLD_MAP_OVERLAY)?,
             };
+            // A code patch that carries its own maps has their lists in the ARM9 binary.
+            let mut patched = None;
+            if parse_world_maps(&bytes, entry.ram_address).is_err() {
+                let arm9 = rom.read_arm9()?;
+                if let Some((memory, around)) = patched_memory(&bytes, entry.ram_address, &arm9, rom.header().arm9.ram_address)
+                    && parse_world_maps_around(&memory, entry.ram_address, &around.holes).is_ok()
+                {
+                    (bytes, patched) = (memory, Some(around));
+                }
+            }
             return Ok(MapOverlay {
+                patched,
                 bytes,
                 ram_address: entry.ram_address,
                 project: None,
@@ -302,14 +364,19 @@ impl Shared {
             grown,
             more,
             files: numbered_files(&rom),
+            patched: None,
         })
     }
 
     pub(super) fn world_maps(&self) -> Result<Response> {
         let mut state = lock(&self.state);
         let open = state.open.as_mut().ok_or_else(no_project)?;
-        let MapOverlay { bytes: overlay, ram_address, files, project, grown, more, .. } = self.world_map_overlay(open)?;
-        let mut maps = parse_world_maps(&overlay, ram_address)?;
+        let MapOverlay { bytes: overlay, ram_address, files, project, grown, more, patched, .. } = self.world_map_overlay(open)?;
+        let mut maps = match &patched {
+            Some(patched) => parse_world_maps_around(&overlay, ram_address, &patched.holes)?,
+            None => parse_world_maps(&overlay, ram_address)?,
+        };
+        maps.read_only = patched.is_some();
         maps.room = project.map(|_| grown);
         maps.more = more;
         // What each world is drawn with; without the table the editor draws by the original game's.
@@ -322,7 +389,12 @@ impl Shared {
     pub(super) fn write_world_maps(&self, maps: &WorldMaps) -> Result<Response> {
         let mut state = lock(&self.state);
         let open = state.open.as_mut().ok_or_else(no_project)?;
-        let MapOverlay { bytes: mut overlay, ram_address, project, left, grown, more, .. } = self.world_map_overlay(open)?;
+        let MapOverlay { bytes: mut overlay, ram_address, project, left, grown, more, patched, .. } = self.world_map_overlay(open)?;
+        if patched.is_some() {
+            return Err(invalid(
+                "These world maps were made with Goombatlas and are compiled into the ROM's code, so they cannot be saved here. Import them into an NCPatcher project to edit them.",
+            ));
+        }
         let mut pointers = Vec::new();
         match &project {
             Some((clean, _)) if grown => {
@@ -485,6 +557,29 @@ fn enable_module(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_blocks_an_arm9_loads_after_the_overlay_are_laid_out_behind_it() {
+        let (arm9_address, overlay_address) = (0x0200_0000u32, 0x020C_0000u32);
+        let overlay = vec![7u8; 0x20];
+        let words = |values: &[u32]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>();
+        let build = |compressed_end: u32| {
+            let mut arm9 = vec![0u8; 0x20];
+            // The parameters: the list of blocks, where their bytes start, and whether the binary is compressed.
+            arm9.extend(words(&[arm9_address + 0x58, arm9_address + 0x70, arm9_address + 0x48, 0, 0, compressed_end, 0]));
+            arm9.extend(words(&[0xDEC0_0621, 0x2106_C0DE, 0]));
+            // Two blocks of eight bytes: one loaded below the overlay, one sixteen bytes after it with eight cleared.
+            arm9.extend([1u8; 8]);
+            arm9.extend([2u8; 8]);
+            arm9.extend(words(&[0x01FF_8000, 8, 0, overlay_address + 0x30, 8, 8]));
+            arm9
+        };
+        let (memory, patched) = patched_memory(&overlay, overlay_address, &build(0), arm9_address).unwrap();
+        assert_eq!(memory, [vec![7u8; 0x20], vec![0; 0x10], vec![2; 8], vec![0; 8]].concat());
+        assert_eq!((patched.holes.len(), patched.holes.first()), (1, Some(&(0x20..0x30))));
+        // A compressed binary is not a patched one.
+        assert_eq!(patched_memory(&overlay, overlay_address, &build(arm9_address + 0x70), arm9_address), None);
+    }
 
     #[test]
     fn a_patch_file_reads_back_as_the_changes_it_was_written_from() {
