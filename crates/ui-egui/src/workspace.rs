@@ -930,7 +930,7 @@ impl TabViewer for Viewer<'_, '_> {
                     self.session.read_file(&path, FileRead::WorldMap);
                 }
                 for (path, bytes) in self.session.take_file_reads(FileRead::WorldMap) {
-                    if let Err(error) = view.take_file(&path, &bytes) {
+                    if let Err(error) = view.take_file(&path, &bytes).map_err(|error| format!("{path}: {error}")) {
                         self.session.report(error);
                     }
                 }

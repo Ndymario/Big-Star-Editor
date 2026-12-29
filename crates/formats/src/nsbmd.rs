@@ -45,6 +45,19 @@ fn bad(what: &str, why: impl std::fmt::Display) -> Error {
 
 /// Runs apicula on a file. It reads what games ship and may panic on what they do not; that is an error here.
 fn read<T>(what: &str, data: &[u8], body: impl FnOnce(apicula::nitro::Container) -> Result<T>) -> Result<T> {
+    // The game reads neither the byte order mark nor the file's size, and some tools that write these files leave
+    // them out: the walks of maps made with Goombatlas come that way. apicula wants both.
+    let mut mended = Vec::new();
+    let unmarked = data.len() > 16 && data.get(4..6) != Some(&[0xFF, 0xFE]) && data.get(12..14) == Some(&[16, 0]);
+    let data = match (unmarked, u32::try_from(data.len())) {
+        (true, Ok(size)) => {
+            mended.extend_from_slice(data);
+            mended.splice(4..6, [0xFF, 0xFE]);
+            mended.splice(8..12, size.to_le_bytes());
+            &mended
+        }
+        _ => data,
+    };
     let run = || body(apicula::nitro::container::read_container(apicula::util::cur::Cur::new(data)).map_err(|error| bad(what, error))?);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err(bad(what, "the file is damaged")))
 }

@@ -420,6 +420,11 @@ mod tests {
         assert_eq!(moves, [vec![[0.0, 6.0, 0.0], [8.0, 6.0, 0.0], [16.0, 6.0, 0.0]], vec![[0.0, 2.0, 0.0], [1.0, 3.0, -1.0]]]);
         assert_eq!(write_nsbca_paths(&file, &moves).unwrap(), file);
 
+        // A file whose head has no byte order mark and no size, as some tools write it, reads the same.
+        let mut bare = file.clone();
+        bare[4..12].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(crate::parse_nsbca_paths(&bare).unwrap(), moves);
+
         // The first walk now goes away from the viewer, for a frame longer; the second is left alone.
         let turned = vec![[0.0, 6.0, 0.0], [0.0, 6.0, -8.5], [0.0, 7.0, -16.0], [0.0, 6.0, -16.0]];
         let written = write_nsbca_paths(&file, &[turned.clone(), moves[1].clone()]).unwrap();
