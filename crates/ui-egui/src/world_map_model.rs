@@ -25,7 +25,7 @@ impl Tilt {
     }
 
     /// How near the viewer a point is.
-    fn depth(self, [_, y, z]: [f32; 3]) -> f32 {
+    pub(crate) fn depth(self, [_, y, z]: [f32; 3]) -> f32 {
         y * self.sin + z * self.cos
     }
 

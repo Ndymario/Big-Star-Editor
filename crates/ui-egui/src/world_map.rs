@@ -182,6 +182,8 @@ pub struct WorldMapView {
     pub show_routes: bool,
     /// The node the picked node's panel offers to join it to.
     join_to: u8,
+    /// Whether the view's gizmo is shown, as the View menu has it.
+    pub gizmo: bool,
     /// Whether an import brings the other ROM's model and animation files along.
     import_files: bool,
     /// The files asked for, and by path the models that came of them and the curves paths are walked by, by
@@ -392,13 +394,14 @@ impl Default for WorldMapView {
             canvas: Rect::NOTHING,
             dragging: None,
             step: "",
-            tilt: 55.0,
+            tilt: DEFAULT_TILT,
             show_model: true,
             model_opacity: 100.0,
             preview: false,
             lines: Lines::Both,
             show_routes: true,
             join_to: 0,
+            gizmo: true,
             import_files: true,
             asked: Default::default(),
             models: Default::default(),
@@ -801,11 +804,93 @@ fn dragged_to(units: f32, free: bool) -> f32 {
 }
 
 /// The canvas: draws the world and lets its nodes, signs and buildings be picked and, once picked, dragged.
+/// How far the view is tipped when a map opens.
+const DEFAULT_TILT: f32 = 55.0;
+/// Where the View menu's switch for the gizmo is kept between runs.
+const GIZMO_KEY: &str = "world_map_gizmo";
+
+/// Whether the view's gizmo is shown: on until the View menu turns it off, and remembered.
+pub fn gizmo_shown(ctx: &egui::Context, services: &dyn crate::Services) -> bool {
+    let stored = || services.load(GIZMO_KEY).is_none_or(|stored| stored != "off");
+    ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(egui::Id::new(GIZMO_KEY), stored))
+}
+
+pub fn set_gizmo_shown(ctx: &egui::Context, services: &dyn crate::Services, shown: bool) {
+    services.store(GIZMO_KEY, if shown { "on" } else { "off" });
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(GIZMO_KEY), shown));
+}
+
+/// The gizmo's three axes as the view shows them: the letter, where the axis points on the screen (a unit long
+/// when it lies across the view), how near the viewer its end is, and Blender's colour for that letter. The game's
+/// y is height.
+fn gizmo_axes(tilt: Tilt) -> [(&'static str, Vec2, f32, egui::Color32); 3] {
+    let axis = |name, along: [f32; 3], colour| (name, tilt.plane(along), tilt.depth(along), colour);
+    [
+        axis("X", [1.0, 0.0, 0.0], egui::Color32::from_rgb(232, 62, 83)),
+        axis("Y", [0.0, 1.0, 0.0], egui::Color32::from_rgb(125, 183, 30)),
+        axis("Z", [0.0, 0.0, 1.0], egui::Color32::from_rgb(51, 128, 232)),
+    ]
+}
+
+/// The tilt after the gizmo is dragged `down` points: down tips the view toward straight overhead, as far as the
+/// view goes either way.
+fn gizmo_dragged(tilt: f32, down: f32) -> f32 {
+    (tilt + down * 0.5).clamp(20.0, 90.0)
+}
+
+/// The tilt after a click on the gizmo's Y: straight down, or back to how a map opens when it is that already.
+fn gizmo_snapped(tilt: f32) -> f32 {
+    if tilt >= 90.0 { DEFAULT_TILT } else { 90.0 }
+}
+
+const GIZMO_REACH: f32 = 30.0;
+const GIZMO_BALL: f32 = 9.0;
+
+fn draw_gizmo(painter: &egui::Painter, area: Rect, tilt: Tilt, hovered: bool) {
+    let center = area.center();
+    if hovered {
+        painter.circle_filled(center, area.width() / 2.0, egui::Color32::from_white_alpha(24));
+    }
+    let mut axes = gizmo_axes(tilt);
+    // The farthest first, so the nearest lies over the rest.
+    axes.sort_by(|a, b| a.2.total_cmp(&b.2));
+    for (_, along, _, colour) in axes {
+        painter.circle(center - along * GIZMO_REACH, GIZMO_BALL - 2.0, colour.gamma_multiply(0.25), Stroke::new(1.5, colour.gamma_multiply(0.7)));
+    }
+    for (name, along, _, colour) in axes {
+        let end = center + along * GIZMO_REACH;
+        painter.line_segment([center, end], Stroke::new(2.0, colour));
+        painter.circle_filled(end, GIZMO_BALL, colour);
+        painter.text(end, Align2::CENTER_CENTER, name, egui::FontId::proportional(11.0), egui::Color32::BLACK);
+    }
+}
+
 fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     let t = Tokens::get(ui.ctx());
     let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let rect = response.rect;
     view.canvas = rect;
+    // The gizmo is over the map's corner, and takes what is clicked or dragged there. A small view has no room.
+    let gizmo = (view.gizmo && !view.preview && rect.width() >= 360.0 && rect.height() >= 260.0)
+        .then(|| Rect::from_center_size(egui::pos2(rect.right() - 56.0, rect.top() + 56.0), Vec2::splat(96.0)));
+    let mut gizmo_hovered = false;
+    if let Some(area) = gizmo {
+        let handle = ui.interact(area, ui.id().with("world-map-gizmo"), Sense::click_and_drag()).on_hover_text(tr!("world_map.gizmo_tip"));
+        gizmo_hovered = handle.hovered() || handle.dragged();
+        let before = view.tilt;
+        let up = area.center() + gizmo_axes(Tilt::degrees(view.tilt))[1].1 * GIZMO_REACH;
+        if handle.dragged() {
+            view.tilt = gizmo_dragged(view.tilt, handle.drag_delta().y);
+        } else if handle.double_clicked() {
+            view.tilt = DEFAULT_TILT;
+        } else if handle.clicked() && handle.interact_pointer_pos().is_some_and(|at| (at - up).length() <= GIZMO_BALL + 2.0) {
+            view.tilt = gizmo_snapped(view.tilt);
+        }
+        // A view the person has not moved stays fitted as it tips.
+        if view.tilt != before && !view.moved {
+            view.fitted = None;
+        }
+    }
     let backdrop = canvas::Colors::of(ui.visuals());
     painter.rect_filled(rect, 0.0, backdrop.surface);
     let Some(world) = doc.maps.worlds.get_mut(view.world) else { return };
@@ -1107,6 +1192,9 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
             None => {}
         }
         words(at + vec2(0.0, radius + 8.0), index.to_string(), small.clone(), if over_model { egui::Color32::WHITE } else { t.foreground });
+    }
+    if let Some(area) = gizmo {
+        draw_gizmo(&painter, area, Tilt::degrees(view.tilt), gizmo_hovered);
     }
 }
 
@@ -1957,6 +2045,27 @@ mod tests {
         let third = put_picture(&ctx, Some(second), picture([192, 64]));
         assert_eq!((third.id(), third.size()), (id, [192, 64]));
         assert_eq!(asked(&ctx, id), (0, vec![None]));
+    }
+
+    #[test]
+    fn the_gizmo_shows_the_views_axes_and_tips_the_view() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        // Straight down: x across, z down the screen, and y at the viewer, its ball over the middle.
+        let [x, y, z] = gizmo_axes(Tilt::degrees(90.0));
+        assert!(near(x.1.x, 1.0) && near(x.1.y, 0.0) && near(z.1.y, 1.0) && near(y.1.length(), 0.0));
+        assert!(y.2 > z.2 && y.2 > x.2);
+        // Tipped, y points up the screen and z is the nearer.
+        let [_, y, z] = gizmo_axes(Tilt::degrees(30.0));
+        assert!(y.1.y < -0.8 && z.1.y > 0.4 && z.2 > y.2);
+        assert_eq!((gizmo_dragged(55.0, 10.0), gizmo_dragged(55.0, 500.0), gizmo_dragged(55.0, -500.0)), (60.0, 90.0, 20.0));
+        assert_eq!((gizmo_snapped(55.0), gizmo_snapped(90.0)), (90.0, DEFAULT_TILT));
+
+        // The View menu's switch is on until turned off, and a new run finds it as it was left.
+        let services = crate::MemoryServices::default();
+        let ctx = egui::Context::default();
+        assert!(gizmo_shown(&ctx, &services));
+        set_gizmo_shown(&ctx, &services, false);
+        assert!(!gizmo_shown(&ctx, &services) && !gizmo_shown(&egui::Context::default(), &services));
     }
 
     #[test]

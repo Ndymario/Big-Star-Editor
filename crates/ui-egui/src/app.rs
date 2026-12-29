@@ -1157,6 +1157,13 @@ impl BigStarApp {
                             builds.show_output = !builds.show_output;
                             ui.close();
                         }
+                        // The world map view's axes, in its corner: only a world map has them.
+                        let gizmo = crate::world_map::gizmo_shown(&ctx, services);
+                        let item = Button::menu(tr!("app.menu.world_map_gizmo")).selected(gizmo).enabled(workspace.world_maps.is_some());
+                        if item.show(ui).on_disabled_hover_text(tr!("app.menu.world_map_gizmo_off")).clicked() {
+                            crate::world_map::set_gizmo_shown(&ctx, services, !gizmo);
+                            ui.close();
+                        }
                     });
                     if !rom_mode {
                         controls::bar_menu(ui, tr!("app.menu.build"), |ui| builds.build_menu(ui, session));
