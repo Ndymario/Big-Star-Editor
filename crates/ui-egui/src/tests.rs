@@ -3243,6 +3243,29 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     assert_eq!(node(&harness), [-256, 0, 16]);
     harness.state_mut().workspace.world_maps.as_mut().unwrap().0.undo();
     assert_eq!(node(&harness), [-288, 0, 0]);
+    // Turned a quarter, half way round, and seen from below, the node is still picked where it is seen and lands
+    // where it is dragged to.
+    for (tilt, turn) in [(55.0, 90.0), (40.0, 180.0), (-50.0, -120.0)] {
+        harness.state_mut().workspace.world_maps.as_mut().unwrap().1.look(tilt, turn);
+        harness.state_mut().workspace.world_maps.as_mut().unwrap().1.picked = None;
+        harness.run();
+        let from = harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(-288, 0);
+        let to = harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(-257, 17);
+        click(&mut harness, from, PointerButton::Primary, Modifiers::NONE);
+        assert_eq!(harness.state().workspace.world_maps.as_ref().unwrap().1.picked, Some(crate::world_map::Picked::Node(0)), "{tilt} {turn}");
+        drag(&mut harness, from, to, Modifiers::NONE);
+        assert_eq!(node(&harness), [-256, 0, 16], "{tilt} {turn}");
+        harness.state_mut().workspace.world_maps.as_mut().unwrap().0.undo();
+    }
+    // Seen from its edge the ground gives no place to drag to: the node stays.
+    harness.state_mut().workspace.world_maps.as_mut().unwrap().1.look(0.0, 30.0);
+    harness.run();
+    let from = harness.state().workspace.world_maps.as_ref().unwrap().1.screen_of(-288, 0);
+    click(&mut harness, from, PointerButton::Primary, Modifiers::NONE);
+    drag(&mut harness, from, from + egui::vec2(40.0, 25.0), Modifiers::NONE);
+    assert_eq!(node(&harness), [-288, 0, 0]);
+    harness.state_mut().workspace.world_maps.as_mut().unwrap().1.look(55.0, 0.0);
+    harness.run();
     harness.get_all_by_label("Save").last().unwrap().click();
     harness.run();
     harness.run();

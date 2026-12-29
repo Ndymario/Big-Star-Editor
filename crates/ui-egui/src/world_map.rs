@@ -184,6 +184,12 @@ pub struct WorldMapView {
     join_to: u8,
     /// Whether the view's gizmo is shown, as the View menu has it.
     pub gizmo: bool,
+    /// How far the view is turned around the upright, in degrees. The game never turns its own.
+    pub turn: f32,
+    /// Whether the view is kept to the game's: not turned, and tipped as far as the game's camera goes.
+    pub limited: bool,
+    /// The gizmo is being dragged: the models are drawn at half detail until it is let go.
+    orbiting: bool,
     /// Whether an import brings the other ROM's model and animation files along.
     import_files: bool,
     /// The files asked for, and by path the models that came of them and the curves paths are walked by, by
@@ -204,9 +210,9 @@ pub struct WorldMapView {
 /// A model standing in the world: its file, how it is turned, and where it is.
 type Placed = (String, world_map_model::Turn, [f32; 3]);
 
-/// What a drawing of the models depends on: where each stands, the tilt, the plane point at its top left, the pixels
+/// What a drawing of the models depends on: where each stands, the tilt and the turn, the plane point at its top left, the pixels
 /// to a unit, and its size.
-type Drawn = (Vec<Placed>, f32, Vec2, f32, [usize; 2]);
+type Drawn = (Vec<Placed>, [f32; 2], Vec2, f32, [usize; 2]);
 
 /// A picture of the models: the plane point at its top left, its pixels to a unit, and its size in pixels.
 type Picture = (Vec2, f32, [usize; 2]);
@@ -402,6 +408,9 @@ impl Default for WorldMapView {
             show_routes: true,
             join_to: 0,
             gizmo: true,
+            turn: 0.0,
+            limited: false,
+            orbiting: false,
             import_files: true,
             asked: Default::default(),
             models: Default::default(),
@@ -415,10 +424,42 @@ impl Default for WorldMapView {
 }
 
 impl WorldMapView {
+    /// How the view looks at the world. A limited view is brought back inside the game's own first.
+    fn camera(&mut self) -> Tilt {
+        let before = (self.tilt, self.turn);
+        if self.limited {
+            (self.tilt, self.turn) = (self.tilt.clamp(TILT_LIMITS.0, TILT_LIMITS.1), 0.0);
+        }
+        self.tilt = self.tilt.clamp(-90.0, 90.0);
+        self.turned_from(before);
+        Tilt::turned(self.tilt, self.turn)
+    }
+
+    /// The view was tipped and turned as `before` and is now as its fields say: one the person has not moved is
+    /// fitted again, and one they have keeps the place on the ground at its middle there.
+    fn turned_from(&mut self, before: (f32, f32)) {
+        let was = Tilt::turned(before.0, before.1);
+        if before == (self.tilt, self.turn) {
+        } else if !self.moved {
+            self.fitted = None;
+        } else if !was.edge_on() {
+            let middle = was.ground(self.center, 0.0);
+            self.center = Tilt::turned(self.tilt, self.turn).plane([middle.x, 0.0, middle.y]);
+        }
+    }
+
+    /// Tips and turns the view (tests).
+    #[cfg(test)]
+    pub fn look(&mut self, tilt: f32, turn: f32) {
+        let before = (self.tilt, self.turn);
+        (self.tilt, self.turn) = (tilt, turn);
+        self.turned_from(before);
+    }
+
     /// Where a map point is on the screen (tests).
     #[cfg(test)]
     pub fn screen_of(&self, x: i32, z: i32) -> Pos2 {
-        self.canvas.center() + (Tilt::degrees(self.tilt).plane([x as f32, 0.0, z as f32]) - self.center) * self.zoom
+        self.canvas.center() + (Tilt::turned(self.tilt, self.turn).plane([x as f32, 0.0, z as f32]) - self.center) * self.zoom
     }
 
     /// The files `world`, the one shown, is drawn with that have not been asked for yet: its models, and the
@@ -803,21 +844,24 @@ fn dragged_to(units: f32, free: bool) -> f32 {
     if free { units } else { (units / 4.0).round() * 4.0 }
 }
 
-/// The canvas: draws the world and lets its nodes, signs and buildings be picked and, once picked, dragged.
 /// How far the view is tipped when a map opens.
 const DEFAULT_TILT: f32 = 55.0;
-/// Where the View menu's switch for the gizmo is kept between runs.
-const GIZMO_KEY: &str = "world_map_gizmo";
+/// How far a view kept to the game's is tipped at the least and the most: what the editor's view went between before
+/// it could be turned, which holds every tilt the game's own camera is given.
+const TILT_LIMITS: (f32, f32) = (20.0, 90.0);
+/// Where the View menu's switches for the gizmo, and for keeping the view to the game's, are kept between runs.
+pub const GIZMO_KEY: &str = "world_map_gizmo";
+pub const LIMIT_KEY: &str = "world_map_limit_view";
 
-/// Whether the view's gizmo is shown: on until the View menu turns it off, and remembered.
-pub fn gizmo_shown(ctx: &egui::Context, services: &dyn crate::Services) -> bool {
-    let stored = || services.load(GIZMO_KEY).is_none_or(|stored| stored != "off");
-    ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(egui::Id::new(GIZMO_KEY), stored))
+/// A switch of the View menu that is kept between runs, by the name it is kept under; `default` until it is flipped.
+pub fn view_switch(ctx: &egui::Context, services: &dyn crate::Services, key: &'static str, default: bool) -> bool {
+    let stored = || services.load(key).map_or(default, |stored| stored == "on");
+    ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(egui::Id::new(key), stored))
 }
 
-pub fn set_gizmo_shown(ctx: &egui::Context, services: &dyn crate::Services, shown: bool) {
-    services.store(GIZMO_KEY, if shown { "on" } else { "off" });
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new(GIZMO_KEY), shown));
+pub fn set_view_switch(ctx: &egui::Context, services: &dyn crate::Services, key: &'static str, on: bool) {
+    services.store(key, if on { "on" } else { "off" });
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(key), on));
 }
 
 /// The gizmo's three axes as the view shows them: the letter, where the axis points on the screen (a unit long
@@ -832,15 +876,50 @@ fn gizmo_axes(tilt: Tilt) -> [(&'static str, Vec2, f32, egui::Color32); 3] {
     ]
 }
 
-/// The tilt after the gizmo is dragged `down` points: down tips the view toward straight overhead, as far as the
-/// view goes either way.
-fn gizmo_dragged(tilt: f32, down: f32) -> f32 {
-    (tilt + down * 0.5).clamp(20.0, 90.0)
+/// A turn as an angle from -180° up to 180°.
+fn wrapped(turn: f32) -> f32 {
+    (turn + 180.0).rem_euclid(360.0) - 180.0
 }
 
-/// The tilt after a click on the gizmo's Y: straight down, or back to how a map opens when it is that already.
-fn gizmo_snapped(tilt: f32) -> f32 {
-    if tilt >= 90.0 { DEFAULT_TILT } else { 90.0 }
+/// The tilt and turn after the gizmo is dragged by `by` points, half a degree a point: down tips the view toward
+/// straight overhead, and across turns it the way the near side is pulled. A limited view only tips, as far as the
+/// game's does.
+fn gizmo_dragged((tilt, turn): (f32, f32), by: Vec2, limited: bool) -> (f32, f32) {
+    if limited {
+        ((tilt + by.y * 0.5).clamp(TILT_LIMITS.0, TILT_LIMITS.1), 0.0)
+    } else {
+        ((tilt + by.y * 0.5).clamp(-90.0, 90.0), wrapped(turn - by.x * 0.5))
+    }
+}
+
+/// The tilt and turn that bring an end of an axis to face the viewer: `axis` 0 to 2 for x, y and z, its `positive`
+/// end or the other. A view that has that end facing it already goes round to the far one. A limited view has only
+/// straight down, and from there the tilt a map opens with.
+fn gizmo_snapped(axis: usize, positive: bool, (tilt, turn): (f32, f32), limited: bool) -> Option<(f32, f32)> {
+    if limited {
+        return (axis == 1 && positive).then_some((if tilt >= 90.0 { DEFAULT_TILT } else { 90.0 }, 0.0));
+    }
+    let facing = |positive: bool| match (axis, positive) {
+        (0, true) => (0.0, 90.0),
+        (0, false) => (0.0, -90.0),
+        // Looking down or up, the view keeps the turn it has.
+        (1, true) => (90.0, turn),
+        (1, false) => (-90.0, turn),
+        (_, true) => (0.0, 0.0),
+        (_, false) => (0.0, -180.0),
+    };
+    let wanted = facing(positive);
+    let there = (wanted.0 - tilt).abs() < 0.01 && wrapped(wanted.1 - turn).abs() < 0.01;
+    Some(if there { facing(!positive) } else { wanted })
+}
+
+/// The end of an axis of the gizmo that is at `pointer`, the nearest to the viewer where two lie over each other:
+/// the axis and whether it is the positive end.
+fn gizmo_end(center: Pos2, tilt: Tilt, pointer: Pos2) -> Option<(usize, bool)> {
+    let ends =
+        gizmo_axes(tilt).into_iter().enumerate().flat_map(|(axis, (_, along, depth, _))| [(axis, true, along, depth), (axis, false, -along, -depth)]);
+    let hit = ends.filter(|(_, _, along, _)| (center + *along * GIZMO_REACH - pointer).length() <= GIZMO_BALL + 2.0);
+    hit.max_by(|a, b| a.3.total_cmp(&b.3)).map(|(axis, positive, ..)| (axis, positive))
 }
 
 const GIZMO_REACH: f32 = 30.0;
@@ -865,6 +944,7 @@ fn draw_gizmo(painter: &egui::Painter, area: Rect, tilt: Tilt, hovered: bool) {
     }
 }
 
+/// The canvas: draws the world and lets its nodes, signs and buildings be picked and, once picked, dragged.
 fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     let t = Tokens::get(ui.ctx());
     let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
@@ -877,24 +957,27 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     if let Some(area) = gizmo {
         let handle = ui.interact(area, ui.id().with("world-map-gizmo"), Sense::click_and_drag()).on_hover_text(tr!("world_map.gizmo_tip"));
         gizmo_hovered = handle.hovered() || handle.dragged();
-        let before = view.tilt;
-        let up = area.center() + gizmo_axes(Tilt::degrees(view.tilt))[1].1 * GIZMO_REACH;
+        let before = (view.tilt, view.turn);
+        let camera = view.camera();
+        view.orbiting = handle.dragged();
         if handle.dragged() {
-            view.tilt = gizmo_dragged(view.tilt, handle.drag_delta().y);
+            (view.tilt, view.turn) = gizmo_dragged(before, handle.drag_delta(), view.limited);
         } else if handle.double_clicked() {
-            view.tilt = DEFAULT_TILT;
-        } else if handle.clicked() && handle.interact_pointer_pos().is_some_and(|at| (at - up).length() <= GIZMO_BALL + 2.0) {
-            view.tilt = gizmo_snapped(view.tilt);
+            (view.tilt, view.turn) = (DEFAULT_TILT, 0.0);
+        } else if handle.clicked()
+            && let Some((axis, positive)) = handle.interact_pointer_pos().and_then(|at| gizmo_end(area.center(), camera, at))
+            && let Some(snapped) = gizmo_snapped(axis, positive, before, view.limited)
+        {
+            (view.tilt, view.turn) = snapped;
         }
-        // A view the person has not moved stays fitted as it tips.
-        if view.tilt != before && !view.moved {
-            view.fitted = None;
-        }
+        view.turned_from(before);
+    } else {
+        view.orbiting = false;
     }
     let backdrop = canvas::Colors::of(ui.visuals());
     painter.rect_filled(rect, 0.0, backdrop.surface);
     let Some(world) = doc.maps.worlds.get_mut(view.world) else { return };
-    let tilt = Tilt::degrees(view.tilt);
+    let tilt = view.camera();
     let files = world_files(world, view.world);
     let curves = view.curves.get(&files.moves).cloned().unwrap_or_default();
 
@@ -942,7 +1025,8 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         && let Some(pointer) = ui.input(|input| input.pointer.press_origin())
     {
         // Only what is already picked moves, so that a drag meant for the map does not carry off what it began on.
-        let grabbed = hit(world, pointer).filter(|picked| view.picked == Some(*picked) && !matches!(picked, Picked::Path(_)));
+        // Nor does anything move over a ground seen from its edge, where a place on it cannot be told.
+        let grabbed = hit(world, pointer).filter(|picked| view.picked == Some(*picked) && !matches!(picked, Picked::Path(_)) && !tilt.edge_on());
         view.dragging = grabbed.and_then(|picked| Some((picked, place(world, picked, tilt)? - to_world(pointer))));
     }
     if response.dragged() {
@@ -1019,13 +1103,20 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     let painter = painter.with_clip_rect(rect);
     // The level editor's own backdrop, lying on the ground under everything: its grid of screens here every 256
     // units, its fine grid every 64, the step the game's own nodes are spaced by.
-    let (first, last) = (tilt.ground(to_world(rect.min), 0.0), tilt.ground(to_world(rect.max), 0.0));
-    let ground = Rect::from_two_pos(pos2(first.x, first.y), pos2(last.x, last.y));
+    // The ground in view, turned as it may be: what holds the view's four corners. Seen from its edge it has no grid.
+    let corners =
+        [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()].map(|corner| tilt.ground(to_world(corner), 0.0).to_pos2());
+    let ground = Rect::from_points(&corners);
     let on_ground = |at: Pos2| to_screen(tilt.plane([at.x, 0.0, at.y]));
-    if zoom * FINE_GRID >= 8.0 {
-        canvas::grid_lines(&painter, ground, FINE_GRID, Stroke::new(1.0, backdrop.fine_grid), on_ground);
+    if tilt.edge_on() {
+        let hint = egui::FontId::proportional(12.0);
+        painter.text(rect.left_bottom() + vec2(10.0, -10.0), Align2::LEFT_BOTTOM, tr!("world_map.edge_on"), hint, t.muted);
+    } else {
+        if zoom * FINE_GRID >= 8.0 {
+            canvas::grid_lines(&painter, ground, FINE_GRID, Stroke::new(1.0, backdrop.fine_grid), on_ground);
+        }
+        canvas::grid_lines(&painter, ground, 256.0, Stroke::new(1.0, backdrop.coarse_grid), on_ground);
     }
-    canvas::grid_lines(&painter, ground, 256.0, Stroke::new(1.0, backdrop.coarse_grid), on_ground);
     // The world's own model, drawn again only when the view of it changes.
     let tint = model_tint(view.model_opacity).filter(|_| view.show_model && rect.width() >= 1.0 && rect.height() >= 1.0);
     let model = view.models.get(&files.ground).zip(tint);
@@ -1035,18 +1126,18 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         let seen = |center: Vec2, zoom: f32| Rect::from_center_size(center.to_pos2(), rect.size() / zoom);
         let need = seen(center, zoom).union(seen(view.center, view.zoom));
         let zooming = ui.input(|input| input.time) - view.stirred < SETTLE;
-        let moving = zooming || view.dragging.is_some() || response.dragged();
+        let moving = zooming || view.dragging.is_some() || response.dragged() || view.orbiting;
         let mut placed = placements(world, view.world, &files);
         placed.retain(|(path, ..)| view.models.contains_key(path));
-        let have = view.drawn.as_ref().filter(|((models, tipped, ..), _)| *models == placed && *tipped == view.tilt);
+        let have = view.drawn.as_ref().filter(|((models, tipped, ..), _)| *models == placed && *tipped == [view.tilt, view.turn]);
         let have = have.map(|((_, _, origin, scale, size), _)| (*origin, *scale, *size));
-        let every_frame = view.zoom != zoom || view.dragging.is_some();
+        let every_frame = view.zoom != zoom || view.dragging.is_some() || view.orbiting;
         if let Some((origin, scale, size)) = picture_for(need, view.zoom * density, moving, every_frame, have) {
             let parts: Vec<world_map_model::Part<'_>> =
                 placed.iter().filter_map(|(path, turn, at)| Some((view.models.get(path)?, *turn, *at))).collect();
             let image = world_map_model::render(&parts, tilt, origin, scale, size);
             let texture = put_picture(ui.ctx(), view.drawn.take().map(|(_, texture)| texture), image);
-            view.drawn = Some(((placed, view.tilt, origin, scale, size), texture));
+            view.drawn = Some(((placed, [view.tilt, view.turn], origin, scale, size), texture));
         }
         if let Some(((_, _, origin, scale, [width, height]), texture)) = &view.drawn {
             let shown = Rect::from_min_size(to_screen(*origin), vec2(*width as f32, *height as f32) / *scale * zoom);
@@ -1194,7 +1285,7 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         words(at + vec2(0.0, radius + 8.0), index.to_string(), small.clone(), if over_model { egui::Color32::WHITE } else { t.foreground });
     }
     if let Some(area) = gizmo {
-        draw_gizmo(&painter, area, Tilt::degrees(view.tilt), gizmo_hovered);
+        draw_gizmo(&painter, area, tilt, gizmo_hovered);
     }
 }
 
@@ -1829,11 +1920,16 @@ pub fn show(
                     }
                 });
                 ui.label(tr!("world_map.tilt"));
-                let tilt = ui.add(controls::number(&mut view.tilt).range(20.0..=90.0).speed(0.5).max_decimals(0).suffix("°"));
-                // A view the person has not moved stays fitted as it tips.
-                if tilt.on_hover_text(tr!("world_map.tilt_tip")).changed() && !view.moved {
-                    view.fitted = None;
+                let before = (view.tilt, view.turn);
+                let range = if view.limited { TILT_LIMITS.0..=TILT_LIMITS.1 } else { -90.0..=90.0 };
+                let tilt = ui.add(controls::number(&mut view.tilt).range(range).speed(0.5).max_decimals(0).suffix("°"));
+                tilt.on_hover_text(tr!("world_map.tilt_tip"));
+                if !view.limited {
+                    ui.label(tr!("world_map.turn"));
+                    let turn = ui.add(controls::number(&mut view.turn).range(-180.0..=180.0).speed(0.5).max_decimals(0).suffix("°"));
+                    turn.on_hover_text(tr!("world_map.turn_tip"));
                 }
+                view.turned_from(before);
                 // In Blender a path's points are moved with Blender's own tools. Only the desktop app can start it.
                 if services.can_use_blender() {
                     controls::menu_button(ui, tr!("world_map.blender"), |ui| {
@@ -2048,7 +2144,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gizmo_shows_the_views_axes_and_tips_the_view() {
+    fn the_gizmo_shows_the_views_axes_and_turns_and_tips_the_view() {
         let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
         // Straight down: x across, z down the screen, and y at the viewer, its ball over the middle.
         let [x, y, z] = gizmo_axes(Tilt::degrees(90.0));
@@ -2057,15 +2153,48 @@ mod tests {
         // Tipped, y points up the screen and z is the nearer.
         let [_, y, z] = gizmo_axes(Tilt::degrees(30.0));
         assert!(y.1.y < -0.8 && z.1.y > 0.4 && z.2 > y.2);
-        assert_eq!((gizmo_dragged(55.0, 10.0), gizmo_dragged(55.0, 500.0), gizmo_dragged(55.0, -500.0)), (60.0, 90.0, 20.0));
-        assert_eq!((gizmo_snapped(55.0), gizmo_snapped(90.0)), (90.0, DEFAULT_TILT));
 
-        // The View menu's switch is on until turned off, and a new run finds it as it was left.
+        // A drag tips and turns, all the way round; a limited view only tips, as far as the game's.
+        assert_eq!(gizmo_dragged((55.0, 0.0), vec2(-20.0, 10.0), false), (60.0, 10.0));
+        assert_eq!(gizmo_dragged((55.0, 175.0), vec2(-20.0, -500.0), false), (-90.0, -175.0));
+        assert_eq!(gizmo_dragged((55.0, 0.0), vec2(300.0, 500.0), true), (90.0, 0.0));
+        assert_eq!(gizmo_dragged((55.0, 0.0), vec2(300.0, -500.0), true), (20.0, 0.0));
+
+        // A click on an end brings it to face the viewer, and on the one facing already, the far one.
+        for (axis, positive) in [(0, true), (0, false), (1, true), (1, false), (2, true), (2, false)] {
+            let (tilt, turn) = gizmo_snapped(axis, positive, (55.0, 30.0), false).unwrap();
+            let (_, _, depth, _) = gizmo_axes(Tilt::turned(tilt, turn))[axis];
+            assert!(near(depth, if positive { 1.0 } else { -1.0 }), "{axis} {positive}: {depth}");
+            let (tilt, turn) = gizmo_snapped(axis, positive, (tilt, turn), false).unwrap();
+            assert!(near(gizmo_axes(Tilt::turned(tilt, turn))[axis].2, if positive { -1.0 } else { 1.0 }));
+        }
+        assert_eq!(gizmo_snapped(1, true, (55.0, 0.0), true), Some((90.0, 0.0)));
+        assert_eq!(gizmo_snapped(1, true, (90.0, 0.0), true), Some((DEFAULT_TILT, 0.0)));
+        assert_eq!((gizmo_snapped(0, true, (55.0, 0.0), true), gizmo_snapped(1, false, (55.0, 0.0), true)), (None, None));
+        // The end under the pointer is found, the nearer of two that lie over each other.
+        let center = pos2(100.0, 100.0);
+        assert_eq!(gizmo_end(center, Tilt::degrees(55.0), center + vec2(GIZMO_REACH, 0.0)), Some((0, true)));
+        assert_eq!(gizmo_end(center, Tilt::degrees(90.0), center), Some((1, true)));
+        assert_eq!(gizmo_end(center, Tilt::degrees(55.0), center + vec2(40.0, 40.0)), None);
+
+        // Limiting a view that was turned and tipped past the game's brings it back inside.
+        let mut view = WorldMapView::default();
+        (view.tilt, view.turn, view.limited) = (-30.0, 140.0, true);
+        assert_eq!((view.camera(), view.tilt, view.turn), (Tilt::degrees(20.0), 20.0, 0.0));
+        // A view that was slid keeps the ground at its middle there as it turns.
+        (view.limited, view.moved, view.center) = (false, true, Tilt::degrees(20.0).plane([40.0, 0.0, -70.0]));
+        view.look(-60.0, 135.0);
+        assert!((view.camera().ground(view.center, 0.0) - vec2(40.0, -70.0)).length() < 1e-2);
+
+        // The View menu's switches are as they start until flipped, and a new run finds them as they were left.
         let services = crate::MemoryServices::default();
         let ctx = egui::Context::default();
-        assert!(gizmo_shown(&ctx, &services));
-        set_gizmo_shown(&ctx, &services, false);
-        assert!(!gizmo_shown(&ctx, &services) && !gizmo_shown(&egui::Context::default(), &services));
+        assert!(view_switch(&ctx, &services, GIZMO_KEY, true) && !view_switch(&ctx, &services, LIMIT_KEY, false));
+        set_view_switch(&ctx, &services, GIZMO_KEY, false);
+        set_view_switch(&ctx, &services, LIMIT_KEY, true);
+        let again = egui::Context::default();
+        assert!(!view_switch(&ctx, &services, GIZMO_KEY, true) && !view_switch(&again, &services, GIZMO_KEY, true));
+        assert!(view_switch(&again, &services, LIMIT_KEY, false));
     }
 
     #[test]

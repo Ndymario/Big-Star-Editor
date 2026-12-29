@@ -6,32 +6,53 @@
 use bigstar_formats::{ModelMaterial, ModelMesh, ModelVertex};
 use egui::{Color32, Vec2, vec2};
 
-/// How far the view is tipped: 90° looks straight down.
+/// How the view looks at the world: tipped down from level by an angle, 90° being straight down and less than none
+/// from below, and turned around the upright by another.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tilt {
     sin: f32,
     cos: f32,
+    turn_sin: f32,
+    turn_cos: f32,
 }
 
 impl Tilt {
+    /// A view tipped by `degrees` that faces the way the game's does (tests).
+    #[cfg(test)]
     pub fn degrees(degrees: f32) -> Self {
-        let (sin, cos) = degrees.clamp(20.0, 90.0).to_radians().sin_cos();
-        Self { sin, cos }
+        Self::turned(degrees, 0.0)
+    }
+
+    pub fn turned(degrees: f32, turn: f32) -> Self {
+        let ((sin, cos), (turn_sin, turn_cos)) = (degrees.to_radians().sin_cos(), turn.to_radians().sin_cos());
+        Self { sin, cos, turn_sin, turn_cos }
+    }
+
+    /// A point's x and z once the world is turned.
+    fn across(self, x: f32, z: f32) -> (f32, f32) {
+        (x * self.turn_cos - z * self.turn_sin, x * self.turn_sin + z * self.turn_cos)
     }
 
     /// Where a point of the world is on the picture's plane: x across, and down it both z and, tipped, the drop in y.
     pub fn plane(self, [x, y, z]: [f32; 3]) -> Vec2 {
+        let (x, z) = self.across(x, z);
         vec2(x, z * self.sin - y * self.cos)
     }
 
     /// How near the viewer a point is.
-    pub(crate) fn depth(self, [_, y, z]: [f32; 3]) -> f32 {
-        y * self.sin + z * self.cos
+    pub(crate) fn depth(self, [x, y, z]: [f32; 3]) -> f32 {
+        y * self.sin + self.across(x, z).1 * self.cos
     }
 
-    /// The x and z of the point at height `y` that is seen at `plane`.
+    /// Whether the ground is seen from its edge, or nearly: no place on it can be told from where it is seen.
+    pub fn edge_on(self) -> bool {
+        self.sin.abs() < 0.1
+    }
+
+    /// The x and z of the point at height `y` that is seen at `plane`. Not for a view that is [`Self::edge_on`].
     pub fn ground(self, plane: Vec2, y: f32) -> Vec2 {
-        vec2(plane.x, (plane.y + y * self.cos) / self.sin)
+        let (x, z) = (plane.x, (plane.y + y * self.cos) / self.sin);
+        vec2(x * self.turn_cos + z * self.turn_sin, z * self.turn_cos - x * self.turn_sin)
     }
 }
 
@@ -192,5 +213,16 @@ mod tests {
         let tilt = Tilt::degrees(50.0);
         let seen = tilt.plane([3.0, 6.0, -20.0]);
         assert!((tilt.ground(seen, 6.0) - vec2(3.0, -20.0)).length() < 1e-4);
+        // And so at any angle the view can be turned and tipped to, from above or below.
+        for (tipped, turn) in [(55.0, 90.0), (55.0, 180.0), (20.0, -135.0), (90.0, 30.0), (-40.0, 275.0), (-90.0, 0.0), (6.0, 61.0)] {
+            let tilt = Tilt::turned(tipped, turn);
+            let seen = tilt.plane([3.0, 6.0, -20.0]);
+            assert!((tilt.ground(seen, 6.0) - vec2(3.0, -20.0)).length() < 1e-2, "{tipped} {turn}");
+            assert!(!tilt.edge_on());
+        }
+        assert!(Tilt::turned(0.0, 45.0).edge_on() && Tilt::turned(-3.0, 0.0).edge_on());
+        // Turned a quarter, what was to the right is the nearer; turned half, right and left change places.
+        assert!(Tilt::turned(55.0, 90.0).depth([1.0, 0.0, 0.0]) > 0.5);
+        assert!((Tilt::turned(55.0, 180.0).plane([1.0, 0.0, 0.0]).x + 1.0).abs() < 1e-5);
     }
 }

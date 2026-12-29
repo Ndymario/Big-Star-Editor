@@ -1158,11 +1158,18 @@ impl BigStarApp {
                             ui.close();
                         }
                         // The world map view's axes, in its corner: only a world map has them.
-                        let gizmo = crate::world_map::gizmo_shown(&ctx, services);
-                        let item = Button::menu(tr!("app.menu.world_map_gizmo")).selected(gizmo).enabled(workspace.world_maps.is_some());
-                        if item.show(ui).on_disabled_hover_text(tr!("app.menu.world_map_gizmo_off")).clicked() {
-                            crate::world_map::set_gizmo_shown(&ctx, services, !gizmo);
-                            ui.close();
+                        // And whether that view may be turned and tipped past what the game's own camera does.
+                        use crate::world_map::{GIZMO_KEY, LIMIT_KEY, set_view_switch, view_switch};
+                        for (key, default, name, tip) in [
+                            (GIZMO_KEY, true, tr!("app.menu.world_map_gizmo"), tr!("app.menu.world_map_gizmo_tip")),
+                            (LIMIT_KEY, false, tr!("app.menu.world_map_limit"), tr!("app.menu.world_map_limit_tip")),
+                        ] {
+                            let on = view_switch(&ctx, services, key, default);
+                            let item = Button::menu(name).selected(on).enabled(workspace.world_maps.is_some()).show(ui);
+                            if item.on_hover_text(tip).on_disabled_hover_text(tr!("app.menu.world_map_gizmo_off")).clicked() {
+                                set_view_switch(&ctx, services, key, !on);
+                                ui.close();
+                            }
                         }
                     });
                     if !rom_mode {
