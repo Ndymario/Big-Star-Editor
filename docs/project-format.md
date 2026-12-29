@@ -90,21 +90,36 @@ tables the editor does not write: an added node has a mark but no dot.
 
 Goombatlas, the older world map tool, exports a world as C source that a code patch compiles into the game, and
 points that world's record in overlay 8 at the compiled lists: every list but the cutscene routes, which stay the
-original game's. In a ROM built that way the lists are in a block the ARM9 binary loads after the overlays. The editor
-reads them from there and shows the maps, for looking at only: nothing can be saved into such a ROM, since the lists
-are compiled code's data whose lengths its table does not always give. The table of such a ROM may still hold the
-original game's counts, so a list of nodes is as long as its records start with a pointer to exits, and a list of
-paths reaches to where the next list starts. A compressed ARM9, or a table that points anywhere else, is not read:
+original game's. In a ROM built that way the lists are in the ARM9 binary: in a block it loads after the overlays, or
+in room made inside the program itself. The editor lays the program, its blocks and the overlay out as the game has
+them in memory, reads the lists from there and shows the maps, for looking at only: nothing can be saved into such a
+ROM, since the lists are compiled code's data. A compressed ARM9, or a table that points anywhere else, is not read:
 the editor then says the maps were moved out of the overlay.
+
+The table of such a ROM may still hold the original game's counts, so the lengths of a world whose lists were moved
+are told from the lists. The nodes are the records that start with a pointer to a list of exits that ends, up to
+where another list starts. Nothing ends the list of paths. Where the next list of any world starts within sixty paths
+after it and all between reads as paths (a path's last byte is zero), it reaches to there: that is how a compiler lays
+the export out. Otherwise it holds the paths the nodes' exits name and those after them that read as paths and are not
+all zero. So for a ROM laid out in a way not seen yet, paths that nothing names can be missed, or memory that reads as
+a path taken for one; exits and nodes are not at risk in the same way.
 
 To edit such maps, bring them into an NCPatcher project whose world map module is on: **Import from a ROM…**, in
 the world panel's Lists section, reads another ROM's eight worlds (Goombatlas's or any the editor opens) and puts them
 in place of the open ones as one step that Undo takes back. Nothing is written before Save. Goombatlas leaves a world
 the original game's cutscene routes, so a route's steps on paths the imported world does not have are taken out, and
 the Output panel names each route that lost some. With **With its models and animations** ticked, the files that ROM
-draws and walks its maps with come along where they differ from the project's clean ROM, and Save writes them into the
-project over its own files of those names; the Output panel lists them either way. The lower screen's diagram of a
-world is a picture of its own and is not brought along.
+draws and walks its maps with come along where they differ from the project's, and Save writes them with the maps.
+Where a module of the project has a file of its own by the same name, the editor lists those files and asks first;
+without a yes the project keeps them. A copy of each such file is put in `.bigstar/backups/world-map-import-…` when
+the import is read. The lower screen's diagram of a world is a picture of its own and is not brought along.
+
+A project may itself hold such an export: sources that override words of the table of worlds. The editor looks through
+every source in the enabled modules (comments aside, and but for a component that is off and the files it writes
+itself) for an `ncp_` mark on an address inside the table. Where there is one it shows no maps, and refuses to save,
+to turn the module on and to import, naming the sources: two things would patch the same words, and the maps shown
+would be the clean ROM's and not the game's. It changes nothing of the project. The way through is to build the
+project and keep that ROM, disable the overrides by hand, then turn the module on and import from the kept ROM.
 
 ### The camera's views
 

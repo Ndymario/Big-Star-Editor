@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::graphics::{ActorCatalog, ActorDraw, ActorInput, LevelGraphics, ProjectSettings, TextureData, TextureId};
 
 /// Bumped whenever a message changes shape. The host refuses a frontend that disagrees.
-pub const PROTOCOL_VERSION: u32 = 34;
+pub const PROTOCOL_VERSION: u32 = 35;
 
 pub type RequestId = u64;
 
@@ -565,10 +565,13 @@ pub enum Response {
     },
     TilesetResources(Box<TilesetResources>),
     WorldMaps(Box<WorldMaps>),
-    /// Another ROM's world maps, repaired where they named what they do not have, and the files asked for with them.
+    /// Another ROM's world maps, repaired where they named what they do not have, and the files asked for with them:
+    /// those that differ from the project's. `replaced` names the ones a module of the project has a file of its own
+    /// for, which writing would overwrite; a copy of each is in the project's backups by now.
     ImportedWorldMaps {
         maps: Box<WorldMaps>,
         files: Vec<FileWrite>,
+        replaced: Vec<String>,
     },
     BuildConfig(BuildConfigKind),
     /// How much of an upload the host holds so far.

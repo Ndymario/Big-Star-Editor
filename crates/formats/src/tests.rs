@@ -1168,7 +1168,7 @@ fn goombatlas_world_maps_are_read_from_the_block_they_were_compiled_into() {
     let lists = [base + nodes_at as u32, paths, roaming, places, signs, buildings, houses];
     memory[record..record + 0x1C].copy_from_slice(&words(&lists));
 
-    let maps = parse_world_maps_around(&memory, base, std::slice::from_ref(&hole)).unwrap();
+    let maps = parse_world_maps_around(&memory, base, std::slice::from_ref(&hole), 0..overlay.len()).unwrap();
     let original = parse_world_maps(&overlay, base).unwrap();
     // The table still says two nodes and a path: the lists themselves say three and three.
     let world = &maps.worlds[2];
@@ -1181,11 +1181,18 @@ fn goombatlas_world_maps_are_read_from_the_block_they_were_compiled_into() {
     assert_eq!(world.routes, original.worlds[2].routes);
     assert_eq!(maps.worlds[0], original.worlds[0]);
 
+    // A linker may put the list of paths apart from the rest: it then holds the paths the nodes name and what
+    // after them reads as a path, here one more before a word that does not.
+    let apart = place(&mut memory, [vec![0, 0, 0, 0, 1, 2, 0, 0, 2, 0, 0x40, 0, 3, 0, 0x40, 0], vec![0xFF; 4], vec![0; 0x200]].concat());
+    put_u32(&mut memory, record + 4, apart);
+    let maps = parse_world_maps_around(&memory, base, std::slice::from_ref(&hole), 0..overlay.len()).unwrap();
+    assert_eq!((maps.worlds[2].nodes.len(), maps.worlds[2].paths.len()), (3, 4));
+
     // Without the block the maps are not found, and it is said why; a list in the gap is no list.
     let error = parse_world_maps(&memory[..overlay.len()], base).unwrap_err();
     assert!(error.to_string().contains("moved out of overlay 8"), "{error}");
     put_u32(&mut memory, record + 4, base + hole.start as u32 + 8);
-    assert!(parse_world_maps_around(&memory, base, &[hole]).is_err());
+    assert!(parse_world_maps_around(&memory, base, &[hole], 0..overlay.len()).is_err());
 }
 
 #[test]

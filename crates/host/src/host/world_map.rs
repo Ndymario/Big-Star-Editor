@@ -20,7 +20,7 @@
 
 use bigstar_formats::{
     WORLD_MAP_MAX_NODES, WORLD_MAP_MAX_PATHS, WORLD_MAP_OVERLAY, WorldMaps, grow_world_maps, parse_world_maps, parse_world_maps_around,
-    world_map_fault, world_map_files, write_world_maps,
+    world_map_fault, world_map_files, world_map_table, write_world_maps,
 };
 use bigstar_project::overlay_address;
 
@@ -149,6 +149,77 @@ fn hooked(text: &str) -> Vec<(u32, Option<u32>)> {
     found
 }
 
+/// A source text without its `//` and `/* */` comments: what is commented out is not built.
+fn uncommented(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("//").into_iter().chain(rest.find("/*")).min() {
+        let (before, comment) = rest.split_at(at);
+        kept.push_str(before);
+        rest = match comment.strip_prefix("/*") {
+            Some(block) => block.find("*/").map_or("", |end| block.get(end + 2..).unwrap_or_default()),
+            None => comment.find('\n').map_or("", |end| comment.get(end..).unwrap_or_default()),
+        };
+        // A comment parts what is on either side of it.
+        kept.push(' ');
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// Whether a source text changes the game's table of worlds, at `table` in the world map overlay, by a mark that is
+/// not commented out.
+fn overrides_table(text: &str, table: &std::ops::Range<u32>) -> bool {
+    hooked(&uncommented(text))
+        .into_iter()
+        .any(|(address, overlay)| table.contains(&address) && overlay.is_none_or(|number| number == WORLD_MAP_OVERLAY))
+}
+
+/// The source files under `directory`, a module's, however deep.
+fn source_files(directory: &Path, found: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            source_files(&path, found);
+        } else if path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| SOURCE_EXTENSIONS.contains(&extension)) {
+            found.push(path);
+        }
+    }
+}
+const SOURCE_EXTENSIONS: [&str; 9] = ["c", "cc", "cpp", "cxx", "h", "hpp", "inc", "s", "S"];
+
+/// The project's own sources that change the table of worlds, as a project whose maps were made with Goombatlas
+/// has them: every source in an enabled module but the files this editor writes and those of a component that is
+/// off. A module's own targets take sources by pattern, so every source in it is looked at: one the build leaves
+/// out is named too, which errs on the side of not writing over a person's maps.
+fn overriding_sources(open: &OpenProject, table: &std::ops::Range<u32>) -> Vec<PathBuf> {
+    let Some((graph, _)) = open.patcher.as_ref() else { return Vec::new() };
+    let mut found = Vec::new();
+    for module in graph.modules.iter().filter(|module| module.enabled) {
+        // What a component that is off names, as far as its pattern is plain.
+        let off: Vec<PathBuf> = module
+            .components
+            .iter()
+            .filter(|component| !component.enabled)
+            .flat_map(|component| &component.sources)
+            .map(|source| module.dir.join(source.to_string_lossy().split('*').next().unwrap_or_default()))
+            .collect();
+        let mut sources = Vec::new();
+        source_files(&module.dir, &mut sources);
+        let ours = |file: &PathBuf| file.file_name().is_some_and(|name| name == PATCH_FILE || name == SAVE_FILE);
+        found.extend(
+            sources
+                .into_iter()
+                .filter(|file| !ours(file) && !off.iter().any(|left| file.starts_with(left)))
+                // A source that is not text overrides nothing.
+                .filter(|file| overrides_table(&String::from_utf8(read_file(file).unwrap_or_default()).unwrap_or_default(), table)),
+        );
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// The ARM9 program as the game runs it, each part by where it is loaded: the parts its startup code moves, then the
 /// rest, decompressed.
 fn arm9_parts(rom: &mut RomReader) -> Result<Vec<(u32, Vec<u8>)>> {
@@ -237,67 +308,75 @@ struct MapOverlay {
     more: Option<bool>,
     /// The ROM's files by the number the game knows each by: it counts them from the first that has a name.
     files: HashMap<u32, String>,
-    /// For a ROM whose maps a code patch moved: `bytes` is then the overlay and the memory after it.
+    /// For a ROM whose maps a code patch moved: the memory they are read from.
     patched: Option<Patched>,
 }
 
-/// What of the memory after the world map overlay is known, in a ROM whose code patch carries its own maps.
+/// The console's memory around the world map overlay, in a ROM whose code patch carries its own maps: the ARM9
+/// program, the blocks it loads elsewhere, and the overlay, each where the game has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Patched {
+    memory: Vec<u8>,
+    /// Where `memory` starts.
+    base: u32,
+    /// The overlay's part of it.
+    overlay: std::ops::Range<usize>,
     /// The parts nothing is known of: no list may be there.
     holes: Vec<std::ops::Range<usize>>,
 }
 
-/// The overlay with the blocks the ARM9 binary loads after it laid out behind it, as the game has them in memory.
-/// `None` where there are none, or where the binary is compressed: a patched one never is.
-fn patched_memory(overlay: &[u8], ram_address: u32, arm9: &[u8], arm9_address: u32) -> Option<(Vec<u8>, Patched)> {
+impl Patched {
+    fn maps(&self) -> Result<WorldMaps> {
+        parse_world_maps_around(&self.memory, self.base, &self.holes, self.overlay.clone())
+    }
+}
+
+/// The memory a patched ROM's maps may be in. `None` where the ARM9 binary is compressed, which a patched one never
+/// is, or is not laid out as the SDK's.
+fn patched_memory(overlay: &[u8], ram_address: u32, arm9: &[u8], arm9_address: u32) -> Option<Patched> {
     let word = |offset: usize| arm9.get(offset..offset + 4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_le_bytes);
     let in_file = |address: u32| address.checked_sub(arm9_address).map(|offset| offset as usize);
     // The binary's own parameters end in two words every game has; they say where its list of blocks is.
     let marker = arm9.windows(8).position(|window| window == [0x21, 0x06, 0xC0, 0xDE, 0xDE, 0xC0, 0x06, 0x21])?;
     let parameters = marker.checked_sub(0x1C)?;
     let (list, list_end, mut data) = (in_file(word(parameters)?)?, in_file(word(parameters + 4)?)?, in_file(word(parameters + 8)?)?);
-    if word(parameters + 0x14)? != 0 || list_end < list || list_end > arm9.len() {
+    if word(parameters + 0x14)? != 0 || list_end < list || list_end > arm9.len() || data > arm9.len() {
         return None;
     }
-    let after = ram_address.checked_add(u32::try_from(overlay.len()).ok()?)?;
-    let mut memory = overlay.to_vec();
-    let mut blocks = 0;
-    let mut known: Vec<_> = std::iter::once(0..overlay.len()).collect();
+    // The program itself is what comes before the blocks' bytes.
+    let mut memory = arm9.get(..data)?.to_vec();
+    let mut known: Vec<_> = std::iter::once(0..data).collect();
+    let mut lay = |memory: &mut Vec<u8>, address: u32, bytes: &[u8], zeroed: usize| {
+        // Only the console's main memory, from the program on, is laid out.
+        let Some(start) = in_file(address).filter(|_| address < 0x0240_0000 && bytes.len() + zeroed < 0x40_0000) else { return };
+        let end = start + bytes.len();
+        memory.resize(memory.len().max(end + zeroed), 0);
+        if let Some(slot) = memory.get_mut(start..end) {
+            slot.copy_from_slice(bytes);
+        }
+        known.push(start..end + zeroed);
+    };
     for entry in (list..list_end).step_by(12) {
         let (address, size, zeroed) = (word(entry)?, word(entry + 4)? as usize, word(entry + 8)? as usize);
-        let bytes = arm9.get(data..data.checked_add(size)?)?;
-        // Only what loads after the overlay, in the console's main memory, can be told from the overlay's own.
-        if address >= after && address < 0x0240_0000 && size + zeroed < 0x40_0000 {
-            let start = (address - ram_address) as usize;
-            memory.resize(memory.len().max(start + size + zeroed), 0);
-            memory.get_mut(start..start + size)?.copy_from_slice(bytes);
-            blocks += 1;
-            known.push(start..start + size + zeroed);
-        }
+        lay(&mut memory, address, arm9.get(data..data.checked_add(size)?)?, zeroed);
         data += size;
     }
-    if blocks == 0 {
-        return None;
-    }
+    // Last, over whatever else is loaded there at other times.
+    lay(&mut memory, ram_address, overlay, 0);
+    let start = in_file(ram_address)?;
     known.sort_by_key(|range| range.start);
     let holes = known.windows(2).filter_map(|pair| Some(pair.first()?.end..pair.get(1)?.start)).filter(|hole| !hole.is_empty()).collect();
-    Some((memory, Patched { holes }))
+    Some(Patched { memory, base: arm9_address, overlay: start..start + overlay.len(), holes })
 }
 
-/// Where `overlay`, a ROM's world map overlay, does not hold the maps itself: the memory after it added to it, when
-/// the maps are then found there, as Goombatlas's are.
-fn goombatlas_memory(rom: &mut RomReader, overlay: &mut Vec<u8>, ram_address: u32) -> Result<Option<Patched>> {
+/// Where `overlay`, a ROM's world map overlay, does not hold the maps itself: the memory around it, when the maps
+/// are then found there, as Goombatlas's are.
+fn goombatlas_memory(rom: &mut RomReader, overlay: &[u8], ram_address: u32) -> Result<Option<Patched>> {
     if parse_world_maps(overlay, ram_address).is_ok() {
         return Ok(None);
     }
     let arm9 = rom.read_arm9()?;
-    let Some((memory, around)) = patched_memory(overlay, ram_address, &arm9, rom.header().arm9.ram_address) else { return Ok(None) };
-    if parse_world_maps_around(&memory, ram_address, &around.holes).is_err() {
-        return Ok(None);
-    }
-    *overlay = memory;
-    Ok(Some(around))
+    Ok(patched_memory(overlay, ram_address, &arm9, rom.header().arm9.ram_address).filter(|patched| patched.maps().is_ok()))
 }
 
 /// Another ROM's maps made fit to bring into a project, and what a person should know of it. A cutscene route's
@@ -338,11 +417,11 @@ impl Shared {
             let edited = doc.edits.get(&overlay_address(WORLD_MAP_OVERLAY)).cloned();
             let rom = open.rom.as_mut().ok_or_else(|| not_found("no ROM is open"))?;
             let entry = rom.overlay_entry(WORLD_MAP_OVERLAY).ok_or_else(|| not_found("the ROM has no world map overlay"))?;
-            let mut bytes = match edited {
+            let bytes = match edited {
                 Some(bytes) => bytes,
                 None => rom.read_overlay(WORLD_MAP_OVERLAY)?,
             };
-            let patched = goombatlas_memory(rom, &mut bytes, entry.ram_address)?;
+            let patched = goombatlas_memory(rom, &bytes, entry.ram_address)?;
             return Ok(MapOverlay {
                 patched,
                 bytes,
@@ -358,6 +437,16 @@ impl Shared {
         let mut rom = layers::clean_rom(open).ok_or_else(|| not_found("the project has no clean ROM to read the world maps from"))?;
         let entry = rom.overlay_entry(WORLD_MAP_OVERLAY).ok_or_else(|| not_found("the ROM has no world map overlay"))?;
         let clean = rom.read_overlay(WORLD_MAP_OVERLAY)?;
+        // Two things cannot patch the same words: where the project's own code replaces the maps, this editor shows
+        // and writes none.
+        let overriding = overriding_sources(open, &world_map_table(&clean, entry.ram_address)?);
+        if !overriding.is_empty() {
+            let files = overriding.iter().map(|file| file.strip_prefix(&open.directory).unwrap_or(file).display().to_string()).collect::<Vec<_>>();
+            return Err(invalid(format!(
+                "This project's own code replaces the world maps: {} changes the game's table of worlds in overlay {WORLD_MAP_OVERLAY}, as Goombatlas's export does (every source in an enabled module is looked at). The maps cannot be shown or saved here while it does, since they would not be the ones the game gets. To edit them here: build the project and keep that ROM, then disable those overrides (comment them out, or take the files out of the module's sources), open the world maps again, turn on the world map module and use Import from a ROM on the ROM you kept. Nothing of the project was changed.",
+                files.join(", ")
+            )));
+        }
         let mut directories = source_directories(open);
         // The module's own file is the one that counts once it is there; until then an older file's edits still show.
         let module = open
@@ -406,7 +495,7 @@ impl Shared {
         let open = state.open.as_mut().ok_or_else(no_project)?;
         let MapOverlay { bytes: overlay, ram_address, files, project, grown, more, patched, .. } = self.world_map_overlay(open)?;
         let mut maps = match &patched {
-            Some(patched) => parse_world_maps_around(&overlay, ram_address, &patched.holes)?,
+            Some(patched) => patched.maps()?,
             None => parse_world_maps(&overlay, ram_address)?,
         };
         maps.read_only = patched.is_some();
@@ -482,10 +571,10 @@ impl Shared {
         let file = super::rom::local_path(self, path)?;
         let mut rom = RomReader::open(&file)?;
         let entry = rom.overlay_entry(WORLD_MAP_OVERLAY).ok_or_else(|| not_found("that ROM has no world map overlay"))?;
-        let mut memory = rom.read_overlay(WORLD_MAP_OVERLAY)?;
-        let patched = goombatlas_memory(&mut rom, &mut memory, entry.ram_address)?;
+        let memory = rom.read_overlay(WORLD_MAP_OVERLAY)?;
+        let patched = goombatlas_memory(&mut rom, &memory, entry.ram_address)?;
         let maps = match &patched {
-            Some(patched) => parse_world_maps_around(&memory, entry.ram_address, &patched.holes)?,
+            Some(patched) => patched.maps()?,
             None => parse_world_maps(&memory, entry.ram_address)?,
         };
         let (maps, mut notes) = imported(maps, patched.is_some());
@@ -493,36 +582,55 @@ impl Shared {
         let mut theirs: Vec<String> = world_map_files(&memory, |number| names.get(&number).cloned()).unwrap_or_default().concat();
         theirs.sort();
         theirs.dedup();
-        let state = lock(&self.state);
-        let open = state.open.as_ref().ok_or_else(no_project)?;
+        let mut state = lock(&self.state);
+        let open = state.open.as_mut().ok_or_else(no_project)?;
+        // A project whose own code replaces the maps takes none: see `world_map_overlay`.
+        self.world_map_overlay(open)?;
         let mut differ = Vec::new();
-        if let Some(mut clean) = layers::clean_rom(open) {
-            // A name with no folder is the table's stand-in for no file.
-            for path in theirs.into_iter().filter(|path| path.contains('/')) {
-                if let Ok(bytes) = rom.read(&path)
-                    && clean.read(&path).ok().as_ref() != Some(&bytes)
-                {
-                    differ.push(bigstar_protocol::FileWrite { path, bytes });
-                }
+        // A name with no folder is the table's stand-in for no file.
+        for path in theirs.into_iter().filter(|path| path.contains('/')) {
+            if let Ok(bytes) = rom.read(&path)
+                && self.ensure_graphics(open)?.read_file(&path).ok().as_ref() != Some(&bytes)
+            {
+                differ.push(bigstar_protocol::FileWrite { path, bytes });
             }
+        }
+        if !files {
+            if !differ.is_empty() {
+                let names = differ.iter().map(|file| file.path.as_str()).collect::<Vec<_>>().join(", ");
+                notes.push(format!(
+                    "The maps are drawn and walked with these files of that ROM, which are not the project's and were left behind: {names}."
+                ));
+            }
+            differ.clear();
+        }
+        // The files a module of the project has its own of are the person's work: a copy of each is kept before
+        // anything can be written over it, whatever they then answer.
+        self.ensure_filesystem(open)?;
+        let mut replaced = Vec::new();
+        let mut targets = Vec::new();
+        for file in &differ {
+            if open.filesystem.as_ref().and_then(|view| view.find(&file.path)).is_some_and(|entry| !entry.module.is_empty()) {
+                let module = Self::target_module(open, &file.path)?;
+                targets.push((module_file_target(&module, &open.settings.active_variant, &file.path, &[])?, Vec::new()));
+                replaced.push(file.path.clone());
+            }
+        }
+        if !targets.is_empty() {
+            back_up(&open.directory, "world-map-import", &targets)?;
         }
         drop(state);
         if !differ.is_empty() {
             let names = differ.iter().map(|file| file.path.as_str()).collect::<Vec<_>>().join(", ");
-            notes.push(if files {
-                format!("These files of that ROM, which the maps are drawn and walked with, come along and are written when the maps are saved, over the project's own: {names}.")
-            } else {
-                format!("The maps are drawn and walked with these files of that ROM, which are not the project's and were left behind: {names}.")
-            });
-        }
-        if !files {
-            differ.clear();
+            notes.push(format!(
+                "These files of that ROM, which the maps are drawn and walked with, differ from the project's and can come along: {names}."
+            ));
         }
         self.log(LogLevel::Info, format!("Read the world maps of {}; they are in the editor, not yet saved", file.display()));
         for note in notes {
             self.log(LogLevel::Warning, note);
         }
-        Ok(Response::ImportedWorldMaps { maps: Box::new(maps), files: differ })
+        Ok(Response::ImportedWorldMaps { maps: Box::new(maps), files: differ, replaced })
     }
 
     /// Turns the world map module on: makes it, names it in the project's `modules.enabled`, and saves the maps into it.
@@ -535,7 +643,8 @@ impl Shared {
                     "A ROM edited directly has no build to place new tables, so its world maps keep their sizes. Open it as an NCPatcher project to let them grow.",
                 ));
             }
-            self.ensure_patcher(open);
+            // Nothing is made for a project whose maps cannot be read: one whose own code replaces them, say.
+            self.world_map_overlay(open)?;
             let (graph, _) = open.patcher.as_ref().ok_or_else(|| not_found("NCPatcher did not report the project's modules"))?;
             if graph.find(MODULE_KEY).is_some_and(|module| module.enabled) {
                 return Ok(Response::Done);
@@ -642,6 +751,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_source_overrides_the_table_of_worlds_only_by_a_mark_that_is_built() {
+        let table = 0x020E_79C4..0x020E_79C4 + 8 * 0x28;
+        // An invented export in Goombatlas's manner: the lists, then the words of World 2's record.
+        let export =
+            "#include \"worldmap.h\"\nNode w2_nodes[] = { {0} };\nncp_over(0x020E79EC, 8) = (u32)w2_nodes;\nncp_over(0x020E7A0C, 8) = 0x000C000B;\n";
+        assert!(overrides_table(export, &table));
+        assert!(overrides_table("ncp_over(0x020E7B00)\n\t.word 0\nncp_endover()\n", &table));
+        for built_elsewhere in [
+            "// ncp_over(0x020E79EC, 8) = (u32)w2_nodes;\n",
+            "/* ncp_over(0x020E79EC, 8) = 1;\n   ncp_over(0x020E79F0, 8) = 2; */\nint kept;\n",
+            "ncp_over(0x020E79C0, 8) = 1; // the word before the table\n",
+            "ncp_over(0x020E7B04, 8) = 1;\n",
+            "ncp_over(0x020E79EC, 9) = 1;\n",
+            "ncp_jump(0x02004000)\nvoid hook() {}\n",
+        ] {
+            assert!(!overrides_table(built_elsewhere, &table), "{built_elsewhere}");
+        }
+        assert_eq!(uncommented("a/*b*/c//d\ne"), "a c \ne");
+    }
+
+    #[test]
     fn imported_maps_lose_the_route_steps_on_paths_they_do_not_have() {
         use bigstar_formats::{WorldMap, WorldMapPath, WorldMapStep};
         let step = |path| WorldMapStep { path, bits: 0 };
@@ -660,24 +790,28 @@ mod tests {
     }
 
     #[test]
-    fn the_blocks_an_arm9_loads_after_the_overlay_are_laid_out_behind_it() {
-        let (arm9_address, overlay_address) = (0x0200_0000u32, 0x020C_0000u32);
+    fn a_patched_roms_memory_is_its_program_its_blocks_and_the_overlay_where_the_game_has_them() {
+        let (arm9_address, overlay_address) = (0x0200_0000u32, 0x0200_00A0u32);
         let overlay = vec![7u8; 0x20];
         let words = |values: &[u32]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>();
         let build = |compressed_end: u32| {
-            let mut arm9 = vec![0u8; 0x20];
+            let mut arm9 = vec![9u8; 0x20];
             // The parameters: the list of blocks, where their bytes start, and whether the binary is compressed.
             arm9.extend(words(&[arm9_address + 0x58, arm9_address + 0x70, arm9_address + 0x48, 0, 0, compressed_end, 0]));
             arm9.extend(words(&[0xDEC0_0621, 0x2106_C0DE, 0]));
-            // Two blocks of eight bytes: one loaded below the overlay, one sixteen bytes after it with eight cleared.
+            // Two blocks of eight bytes: one loaded below the program, one sixteen bytes after the overlay with
+            // eight cleared.
             arm9.extend([1u8; 8]);
             arm9.extend([2u8; 8]);
             arm9.extend(words(&[0x01FF_8000, 8, 0, overlay_address + 0x30, 8, 8]));
             arm9
         };
-        let (memory, patched) = patched_memory(&overlay, overlay_address, &build(0), arm9_address).unwrap();
-        assert_eq!(memory, [vec![7u8; 0x20], vec![0; 0x10], vec![2; 8], vec![0; 8]].concat());
-        assert_eq!((patched.holes.len(), patched.holes.first()), (1, Some(&(0x20..0x30))));
+        let patched = patched_memory(&overlay, overlay_address, &build(0), arm9_address).unwrap();
+        assert_eq!((patched.base, patched.overlay.clone()), (arm9_address, 0xA0..0xC0));
+        assert_eq!(patched.memory.get(..0x20), Some([9u8; 0x20].as_slice()));
+        assert_eq!(patched.memory.get(0xA0..), Some([vec![7u8; 0x20], vec![0; 0x10], vec![2; 8], vec![0; 8]].concat().as_slice()));
+        // Between the program, the overlay and the block nothing is known.
+        assert_eq!(patched.holes, [0x48..0xA0, 0xC0..0xD0]);
         // A compressed binary is not a patched one.
         assert_eq!(patched_memory(&overlay, overlay_address, &build(arm9_address + 0x70), arm9_address), None);
     }

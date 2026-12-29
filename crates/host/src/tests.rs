@@ -2046,6 +2046,7 @@ fn a_roms_goombatlas_world_maps_are_read_and_not_saved() {
     let mut session = fixture.rom_session();
     session.handle(Request::OpenRom { path: fixture.full("roms/game.nds") }).unwrap();
     let Response::WorldMaps(maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    println!("{:?}", maps.worlds.iter().map(|world| (world.nodes.len(), world.paths.len())).collect::<Vec<_>>());
     assert!(maps.read_only);
     for world in &maps.worlds {
         assert!(!world.nodes.is_empty() && !world.files.is_empty());
@@ -2063,6 +2064,25 @@ fn a_roms_goombatlas_world_maps_are_read_and_not_saved() {
     assert!(std::fs::read(&file).unwrap() == original);
 }
 
+/// A real NCPatcher project whose own sources replace the table of worlds, named by `BIGSTAR_WORLD_MAP_OVERRIDDEN`:
+/// its maps are not shown, and the module and an import are refused, each naming the sources; nothing of it changes.
+#[test]
+fn a_real_project_whose_code_replaces_the_world_maps_is_left_alone() {
+    let Some(project) = std::env::var_os("BIGSTAR_WORLD_MAP_OVERRIDDEN").map(std::path::PathBuf::from) else { return };
+    let options = crate::HostOptions { mount_virtual_rom: false, ..crate::HostOptions::default() };
+    let mut session = Host::for_desktop_with_options(project.parent().unwrap(), options).unwrap().session();
+    session.handle(Request::OpenProject { path: project.file_name().unwrap().to_string_lossy().into_owned() }).unwrap();
+    let config = std::fs::read(project.join("ncpatcher.yaml")).unwrap();
+    let rom = std::env::var("BIGSTAR_GOOMBATLAS_ROM").unwrap_or_default();
+    for request in [Request::WorldMaps, Request::GrowWorldMaps, Request::ImportWorldMaps { path: rom, files: true }] {
+        let refused = session.handle(request).unwrap_err();
+        assert!(refused.message.contains("own code replaces the world maps"), "{}", refused.message);
+        println!("{}", refused.message);
+    }
+    assert_eq!(std::fs::read(project.join("ncpatcher.yaml")).unwrap(), config);
+    assert!(!project.join("modules/bigstar-world-maps").exists());
+}
+
 /// A ROM with Goombatlas maps, named by `BIGSTAR_GOOMBATLAS_ROM`, brought into a real NCPatcher project, named by
 /// `BIGSTAR_WORLD_MAP_IMPORT_INTO` and changed where it lies, so a scratch copy: its world map module is turned on, the
 /// ROM's maps are read, saved into the module and read back the same. The build is run by hand. Skipped without both.
@@ -2076,7 +2096,7 @@ fn goombatlas_world_maps_are_imported_into_a_real_project() {
     session.handle(Request::GrowWorldMaps).unwrap();
     let Response::WorldMaps(ours) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
     let import = Request::ImportWorldMaps { path: rom.to_string_lossy().into_owned(), files: true };
-    let Response::ImportedWorldMaps { maps: theirs, files } = session.handle(import).unwrap() else { panic!() };
+    let Response::ImportedWorldMaps { maps: theirs, files, .. } = session.handle(import).unwrap() else { panic!() };
     let said = logged(&mut session);
     assert!(said.iter().any(|line| line.contains("made with Goombatlas")), "{said:#?}");
     println!("{said:#?}");

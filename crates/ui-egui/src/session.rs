@@ -215,7 +215,7 @@ pub struct Session {
     pub world_maps: Option<bigstar_formats::WorldMaps>,
     pub world_maps_saved: bool,
     /// Another ROM's world maps, read to be brought into the open ones, and the files that come with them.
-    pub world_maps_imported: Option<(bigstar_formats::WorldMaps, Vec<bigstar_protocol::FileWrite>)>,
+    pub world_maps_imported: Option<(bigstar_formats::WorldMaps, Vec<bigstar_protocol::FileWrite>, Vec<String>)>,
     /// The host turned the project's world map module on.
     pub world_maps_grown: bool,
     /// The host added the world map module's save patch (`true`) or took it away.
@@ -910,7 +910,9 @@ impl Session {
             (Pending::Banner, Response::Banner { bytes, target }) => self.banner = Some((bytes, target)),
             (Pending::BannerWrite, Response::Done) => self.note_saved(),
             (Pending::WorldMaps, Response::WorldMaps(maps)) => self.world_maps = Some(*maps),
-            (Pending::WorldMapsImport, Response::ImportedWorldMaps { maps, files }) => self.world_maps_imported = Some((*maps, files)),
+            (Pending::WorldMapsImport, Response::ImportedWorldMaps { maps, files, replaced }) => {
+                self.world_maps_imported = Some((*maps, files, replaced));
+            }
             (Pending::WorldMapsGrow, Response::Done) => self.world_maps_grown = true,
             (Pending::WorldMapsMore(on), Response::Done) => self.world_maps_more = Some(on),
             (Pending::WorldMapsWrite, Response::Done) => {

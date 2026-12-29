@@ -41,12 +41,14 @@ pub struct WorldMapDoc {
     sent: Option<WorldMaps>,
     /// `move` files changed in Blender, by path, that Save writes with the maps. Undo does not reach them.
     files: std::collections::BTreeMap<String, Vec<u8>>,
+    /// Imported files that would be written over the project's own, until the person says whether they may.
+    asking: Vec<(String, Vec<u8>)>,
     history: History<WorldMaps>,
 }
 
 impl WorldMapDoc {
     pub fn new(maps: WorldMaps) -> Self {
-        Self { saved: maps.clone(), sent: None, files: Default::default(), maps, history: History::default() }
+        Self { saved: maps.clone(), sent: None, files: Default::default(), asking: Vec::new(), maps, history: History::default() }
     }
 
     pub fn dirty(&self) -> bool {
@@ -55,15 +57,25 @@ impl WorldMapDoc {
 
     /// Another ROM's worlds take the place of these, as one step that Undo takes back. What the host says of this
     /// project stays: whether it has room, and the files each world is drawn with. `files` are that ROM's own, which
-    /// Save writes with the maps.
-    pub fn import(&mut self, maps: WorldMaps, files: Vec<bigstar_protocol::FileWrite>) {
-        self.files.extend(files.into_iter().map(|file| (file.path, file.bytes)));
+    /// Save writes with the maps; those in `replaced` would go over files of the project's, and wait to be allowed.
+    pub fn import(&mut self, maps: WorldMaps, files: Vec<bigstar_protocol::FileWrite>, replaced: &[String]) {
+        let (asking, free): (Vec<_>, Vec<_>) = files.into_iter().map(|file| (file.path, file.bytes)).partition(|(path, _)| replaced.contains(path));
+        self.files.extend(free);
+        self.asking = asking;
         let before = self.maps.clone();
         for (world, theirs) in self.maps.worlds.iter_mut().zip(maps.worlds) {
             *world = WorldMap { files: std::mem::take(&mut world.files), ..theirs };
         }
         self.history.begin(tr!("world_map.step.import"), &before);
         self.history.commit(&self.maps);
+    }
+
+    /// The answer to whether imported files may be written over the project's own: without a yes they are dropped.
+    fn answer_replace(&mut self, yes: bool) {
+        let asked = std::mem::take(&mut self.asking);
+        if yes {
+            self.files.extend(asked);
+        }
     }
 
     /// The host turned the project's world map module on: the lists can change length.
@@ -1654,6 +1666,30 @@ pub fn show(
     services: &dyn crate::Services,
     key: &str,
 ) -> Shown {
+    if !doc.asking.is_empty() {
+        let mut answer = None;
+        let (_, dismissed) = crate::dialogs::modal(ui.ctx(), "world-map-replace", tr!("world_map.replace.title"), 480.0, |ui| {
+            ui.label(tr!("world_map.replace.message", count = doc.asking.len()));
+            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                for (path, _) in &doc.asking {
+                    ui.weak(format!("• {path}"));
+                }
+            });
+            ui.weak(tr!("world_map.replace.backup"));
+            crate::dialogs::actions(ui, |ui| {
+                if Button::new(tr!("world_map.replace.yes")).show(ui).clicked() {
+                    answer = Some(true);
+                }
+                if Button::new(tr!("world_map.replace.keep")).primary().show(ui).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        // Backing out is not a yes.
+        if let Some(yes) = answer.or(dismissed.then_some(false)) {
+            doc.answer_replace(yes);
+        }
+    }
     let mut before = doc.maps.clone();
     let mut save = false;
     let mut blender = None;
@@ -1930,8 +1966,15 @@ mod tests {
         let maps = |world: WorldMap| WorldMaps { worlds: vec![world], room: Some(true), more: None, read_only: false };
         let (ours, theirs) = (maps(world(3, "ours.nsbmd")), maps(world(1, "theirs.nsbmd")));
         let mut doc = WorldMapDoc::new(ours.clone());
-        doc.import(theirs, vec![bigstar_protocol::FileWrite { path: "map/w1.nsbmd".to_owned(), bytes: vec![1] }]);
-        assert_eq!(doc.files.len(), 1);
+        let file = |path: &str| bigstar_protocol::FileWrite { path: path.to_owned(), bytes: vec![1] };
+        // A file the project has its own of waits for a yes, and is dropped without one.
+        doc.import(theirs.clone(), vec![file("map/w1.nsbmd"), file("map/w1_move.nsbca")], &["map/w1_move.nsbca".to_owned()]);
+        assert_eq!((doc.files.len(), doc.asking.len()), (1, 1));
+        doc.answer_replace(false);
+        assert_eq!((doc.files.len(), doc.asking.len()), (1, 0));
+        doc.import(theirs, vec![file("map/w1_move.nsbca")], &["map/w1_move.nsbca".to_owned()]);
+        doc.answer_replace(true);
+        assert_eq!(doc.files.len(), 2);
         assert_eq!((doc.maps.worlds[0].nodes.len(), doc.maps.worlds[0].files.as_slice()), (1, ["ours.nsbmd".to_owned()].as_slice()));
         assert!(doc.dirty() && doc.can_undo());
         doc.undo();

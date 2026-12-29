@@ -3276,6 +3276,18 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     maps(&mut harness, false);
     harness.run();
     assert!(harness.query_by_label_contains("made with Goombatlas").is_none());
+    // Imported files that would go over the project's own are asked about, and kept out without a yes.
+    {
+        let doc = &mut harness.state_mut().workspace.world_maps.as_mut().unwrap().0;
+        let file = bigstar_protocol::FileWrite { path: "map/w1_move.nsbca".to_owned(), bytes: vec![1] };
+        doc.import(doc.maps.clone(), vec![file], &["map/w1_move.nsbca".to_owned()]);
+    }
+    harness.run();
+    assert!(harness.query_by_label("• map/w1_move.nsbca").is_some());
+    harness.get_by_label("Keep the project's files").click();
+    harness.run();
+    assert!(harness.query_by_label("Replace the project's own files?").is_none());
+    assert!(!harness.state().workspace.world_maps.as_ref().unwrap().0.dirty());
     for label in ["Camera", "As played", "Zoomed out", "Field of view"] {
         assert!(harness.query_all_by_label(label).next().is_some(), "{label}");
     }

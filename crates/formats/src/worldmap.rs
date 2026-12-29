@@ -225,6 +225,8 @@ struct Overlay<'a> {
     /// Whether the lists are a code patch's own, as Goombatlas exports them: their lengths are then told from the
     /// lists themselves, since the table of such a ROM may still give the original game's.
     patched: bool,
+    /// The part of it that is the world map overlay itself, where the game's own tables are looked for.
+    scan: std::ops::Range<usize>,
 }
 
 impl Overlay<'_> {
@@ -259,21 +261,22 @@ impl Overlay<'_> {
 
     /// Where the table of the eight worlds is.
     fn table(&self) -> Result<usize> {
-        (0..self.length.saturating_sub(WORLD_MAP_COUNT * TABLE_RECORD)).step_by(4).find(|offset| self.looks_like_table(*offset)).ok_or_else(|| {
-            match self.moved_table() {
+        (self.scan.start..self.scan.end.saturating_sub(WORLD_MAP_COUNT * TABLE_RECORD))
+            .step_by(4)
+            .find(|offset| self.looks_like_table(*offset))
+            .ok_or_else(|| match self.moved_table() {
                 Some(address) => parse_error(format!(
                     "this ROM's world maps were moved out of overlay 8 by a code patch, to {address:#010x}; they cannot be opened from there yet"
                 )),
                 None => parse_error("the world map tables are not in this overlay"),
-            }
-        })
+            })
     }
 
     /// Where a table of eight worlds points when its lists are elsewhere in the console's memory and not in the
     /// overlay, as a code patch that carries its own world maps leaves it.
     fn moved_table(&self) -> Option<u32> {
         let in_memory = |pointer: u32| (0x0200_0000..0x0240_0000).contains(&pointer);
-        (0..self.length.saturating_sub(WORLD_MAP_COUNT * TABLE_RECORD)).step_by(4).find_map(|offset| {
+        (self.scan.start..self.scan.end.saturating_sub(WORLD_MAP_COUNT * TABLE_RECORD)).step_by(4).find_map(|offset| {
             let word = |world: usize, index: usize| self.reader.u32(offset + world * TABLE_RECORD + index * 4).ok();
             let all = (0..WORLD_MAP_COUNT).all(|world| {
                 let nodes = self.reader.u16(offset + world * TABLE_RECORD + 0x20).unwrap_or(0) as usize;
@@ -297,7 +300,7 @@ impl Overlay<'_> {
 
     /// Where the table of those lists is: nine records of a pointer and a count, with nothing else like it.
     fn marks_table(&self) -> Option<usize> {
-        (0..=self.length.saturating_sub(MARK_LISTS * 8))
+        (self.scan.start..=self.scan.end.saturating_sub(MARK_LISTS * 8))
             .step_by(4)
             .find(|offset| (0..MARK_LISTS).all(|list| self.mark_list(offset + list * 8).is_some()))
     }
@@ -312,7 +315,7 @@ impl Overlay<'_> {
     /// such records in a row.
     fn views_table(&self) -> Option<usize> {
         let records = WORLD_MAP_COUNT * WORLD_MAP_VIEWS;
-        (0..=self.length.saturating_sub(records * VIEW_RECORD))
+        (self.scan.start..=self.scan.end.saturating_sub(records * VIEW_RECORD))
             .step_by(4)
             .find(|offset| (0..records).all(|record| self.view(offset + record * VIEW_RECORD).is_some()))
     }
@@ -348,25 +351,49 @@ impl Overlay<'_> {
     }
 
     /// A code patch's lists with the lengths they have, where the table says another: Goombatlas's export can leave
-    /// the original game's counts there. Only a node starts with a pointer to its exits, and what follows the list
-    /// of nodes never does. Nothing ends the list of paths, so it reaches to where the next list of any world starts.
+    /// the original game's counts there. Only a node starts with a pointer to a list of exits that ends, so the
+    /// nodes are those, up to where another list starts. Nothing ends the list of paths. Where the next list of any
+    /// world starts close after it and all between reads as paths, it reaches to there, as a compiler lays that
+    /// export out. Otherwise it holds the paths the nodes name and those after them that read as paths, so paths
+    /// nothing names may be missed, or memory that reads as a path taken for one.
     fn measured(&self, mut layouts: Vec<Layout>) -> Vec<Layout> {
-        let nodes_of = |layout: &Layout| (0..WORLD_MAP_MORE_NODES).take_while(|node| self.pointer(layout.nodes + node * NODE_RECORD).is_ok()).count();
+        let lists = |layout: &Layout| {
+            [layout.nodes, layout.paths, layout.roaming, layout.places, layout.signs, layout.buildings, layout.toad_houses, layout.routes]
+        };
+        let firsts: Vec<usize> = layouts.iter().flat_map(lists).collect();
+        let nodes_of = |layout: &Layout| {
+            let most = firsts.iter().filter(|start| **start > layout.nodes).map(|start| (start - layout.nodes) / NODE_RECORD).min();
+            (0..most.unwrap_or(WORLD_MAP_MORE_NODES).min(WORLD_MAP_MORE_NODES))
+                .take_while(|node| self.exit_offsets(layout.nodes + node * NODE_RECORD).is_ok())
+                .count()
+        };
         let mut starts: Vec<usize> = layouts
             .iter()
             .flat_map(|layout| {
-                let lists =
-                    [layout.nodes, layout.paths, layout.roaming, layout.places, layout.signs, layout.buildings, layout.toad_houses, layout.routes];
                 let exits = (0..nodes_of(layout)).filter_map(|node| self.pointer(layout.nodes + node * NODE_RECORD).ok());
-                lists.into_iter().chain(exits).collect::<Vec<_>>()
+                lists(layout).into_iter().chain(exits).collect::<Vec<_>>()
             })
             .collect();
         starts.sort_unstable();
         for layout in &mut layouts {
+            // A world whose lists are still the overlay's own has the game's counts.
+            if self.scan.contains(&layout.nodes) {
+                continue;
+            }
             let nodes = nodes_of(layout);
             if nodes != layout.node_count {
-                let next = starts.iter().find(|start| **start > layout.paths).copied().unwrap_or(layout.paths);
-                layout.path_count = ((next - layout.paths) / 4).min(WORLD_MAP_MORE_PATHS);
+                let exits = (0..nodes).filter_map(|node| self.exit_offsets(layout.nodes + node * NODE_RECORD).ok()).flatten();
+                let named = exits.filter_map(|exit| self.reader.u8(exit + 1).ok()).map(|path| usize::from(path) + 1).max().unwrap_or(0);
+                let room = starts.iter().find(|start| **start > layout.paths).map_or(usize::MAX, |next| (next - layout.paths) / 4);
+                let word = |path: usize| self.reader.u32(layout.paths + path * 4).ok();
+                // A path's last byte is always zero.
+                let reads = |path: &usize| word(*path).is_some_and(|word| word >> 24 == 0);
+                layout.path_count = if room <= WORLD_MAP_MORE_PATHS && (named..room).all(|path| reads(&path)) {
+                    room
+                } else {
+                    let after = (named..room.min(WORLD_MAP_MORE_PATHS)).take_while(|path| reads(path) && word(*path) != Some(0)).count();
+                    (named + after).min(WORLD_MAP_MORE_PATHS)
+                };
                 layout.node_count = nodes;
             }
         }
@@ -459,17 +486,25 @@ impl Overlay<'_> {
 
 /// Reads the eight world maps out of the decompressed world map overlay, which the game loads at `ram_address`.
 pub fn parse_world_maps(overlay: &[u8], ram_address: u32) -> Result<WorldMaps> {
-    read_world_maps(overlay, ram_address, &[], false)
+    read_world_maps(overlay, ram_address, &[], None)
 }
 
-/// Reads the world maps where a code patch moved their lists out of the overlay: `memory` is the overlay and the
-/// memory after it as the game has it once loaded, and `holes` the parts of it nothing is known of.
-pub fn parse_world_maps_around(memory: &[u8], ram_address: u32, holes: &[std::ops::Range<usize>]) -> Result<WorldMaps> {
-    read_world_maps(memory, ram_address, holes, true)
+/// Reads the world maps where a code patch moved their lists out of the overlay: `memory` is the console's memory
+/// from `ram_address` as the game has it once loaded, `overlay` the part of it that is the world map overlay, and
+/// `holes` the parts nothing is known of.
+pub fn parse_world_maps_around(
+    memory: &[u8],
+    ram_address: u32,
+    holes: &[std::ops::Range<usize>],
+    overlay: std::ops::Range<usize>,
+) -> Result<WorldMaps> {
+    read_world_maps(memory, ram_address, holes, Some(overlay))
 }
 
-fn read_world_maps(memory: &[u8], ram_address: u32, holes: &[std::ops::Range<usize>], patched: bool) -> Result<WorldMaps> {
-    let overlay = Overlay { reader: LittleEndianReader::new(memory), length: memory.len(), ram_address, holes, patched };
+fn read_world_maps(memory: &[u8], ram_address: u32, holes: &[std::ops::Range<usize>], around: Option<std::ops::Range<usize>>) -> Result<WorldMaps> {
+    let patched = around.is_some();
+    let scan = around.unwrap_or(0..memory.len());
+    let overlay = Overlay { reader: LittleEndianReader::new(memory), length: memory.len(), ram_address, holes, patched, scan };
     let mut worlds = overlay.layouts()?.iter().map(|layout| overlay.world(layout)).collect::<Result<Vec<_>>>()?;
     if let Some(table) = overlay.marks_table() {
         for (index, world) in worlds.iter_mut().enumerate() {
@@ -574,6 +609,15 @@ fn mark_lists(maps: &WorldMaps) -> impl Iterator<Item = &Vec<[i16; 2]>> {
 }
 
 /// Refuses a world that names a node or a path it does not have: the game reads its tables without checking.
+/// Where the game's table of the eight worlds is in memory, in an overlay that holds it.
+pub fn world_map_table(overlay: &[u8], ram_address: u32) -> Result<std::ops::Range<u32>> {
+    let table =
+        Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: false, scan: 0..overlay.len() }
+            .table()?;
+    let start = ram_address + table as u32;
+    Ok(start..start + (WORLD_MAP_COUNT * TABLE_RECORD) as u32)
+}
+
 /// What a world names that it does not have, if anything: a node, a path, or a sign on path 0.
 pub fn world_map_fault(number: usize, world: &WorldMap) -> Option<String> {
     check_names(number, world).err().map(|fault| fault.message)
@@ -607,7 +651,14 @@ fn check_names(number: usize, world: &WorldMap) -> Result<()> {
 /// value would end a list early or point past one: the tables cannot grow, and the game reads them without checking.
 pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) -> Result<()> {
     let (layouts, exits, current, routes) = {
-        let read = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: false };
+        let read = Overlay {
+            reader: LittleEndianReader::new(overlay),
+            length: overlay.len(),
+            ram_address,
+            holes: &[],
+            patched: false,
+            scan: 0..overlay.len(),
+        };
         let layouts = read.layouts()?;
         let mut exits = Vec::new();
         for layout in &layouts {
@@ -673,7 +724,14 @@ pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) 
     }
     // The lower screen's marks keep their lists: a mark past a list's end has nowhere to go.
     let lists = {
-        let read = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: false };
+        let read = Overlay {
+            reader: LittleEndianReader::new(overlay),
+            length: overlay.len(),
+            ram_address,
+            holes: &[],
+            patched: false,
+            scan: 0..overlay.len(),
+        };
         read.marks_table().map(|table| (0..MARK_LISTS).filter_map(|list| read.mark_list(table + list * 8)).collect::<Vec<_>>())
     };
     for ((list, count), marks) in lists.into_iter().flatten().zip(mark_lists(maps)) {
@@ -681,7 +739,9 @@ pub fn write_world_maps(overlay: &mut [u8], ram_address: u32, maps: &WorldMaps) 
             put(overlay, list + mark * 4, &[x.to_le_bytes(), y.to_le_bytes()].concat())?;
         }
     }
-    let views = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: false }.views_table();
+    let views =
+        Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: false, scan: 0..overlay.len() }
+            .views_table();
     put_views(overlay, views, maps)?;
     Ok(())
 }
@@ -726,7 +786,9 @@ fn marker_bytes(markers: &[WorldMapMarker], end: i32) -> Vec<u8> {
 /// may be any length the game has room for while it runs and in its save file: 25 nodes and 30 paths, or what
 /// [`WorldMaps::most`] says with the save patch, and 5 signs, 4 buildings, 8 Toad houses and 5 routes a world. A build has to place the new tables, so this is for a project.
 pub fn grow_world_maps(overlay: &[u8], ram_address: u32, maps: &WorldMaps) -> Result<GrownWorldMaps> {
-    let table = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: false }.table()?;
+    let table =
+        Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: false, scan: 0..overlay.len() }
+            .table()?;
     if maps.worlds.len() != WORLD_MAP_COUNT {
         return Err(invalid("the game has eight world maps"));
     }
@@ -800,7 +862,8 @@ pub fn grow_world_maps(overlay: &[u8], ram_address: u32, maps: &WorldMaps) -> Re
     }
     // The lower screen's marks: a list that was read is written anew, at the length it has now.
     let marks_table =
-        Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: false }.marks_table();
+        Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: false, scan: 0..overlay.len() }
+            .marks_table();
     for (list, marks) in mark_lists(maps).enumerate().filter(|(_, marks)| !marks.is_empty()) {
         let Some(record) = marks_table.map(|table| table + list * 8) else { break };
         let at = growing.table(marks.iter().flatten().flat_map(|value| value.to_le_bytes()).collect(), &[])?;
@@ -808,7 +871,9 @@ pub fn grow_world_maps(overlay: &[u8], ram_address: u32, maps: &WorldMaps) -> Re
         growing.pointers.push(record);
         put(&mut growing.image, record + 4, &(marks.len().min(WORLD_MAP_MORE_NODES) as u32).to_le_bytes())?;
     }
-    let views = Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: false }.views_table();
+    let views =
+        Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: false, scan: 0..overlay.len() }
+            .views_table();
     put_views(&mut growing.image, views, maps)?;
     growing.pointers.sort_unstable();
     Ok(GrownWorldMaps { image: growing.image, start, pointers: growing.pointers })
