@@ -121,6 +121,16 @@ to turn the module on and to import, naming the sources: two things would patch 
 would be the clean ROM's and not the game's. It changes nothing of the project. The way through is to build the
 project and keep that ROM, disable the overrides by hand, then turn the module on and import from the kept ROM.
 
+A source that patches a word inside one of the game's own lists (a node's level, say) and leaves the table alone does
+not stop the editor. It is named in the Output panel when the maps open. With the module off, a save that changes
+anything from the patched address to the end of that list is refused, since two patches on the same words would both be
+built; a mark does not say how much it writes, so the rest of the list is taken as reached. With the module on the game
+reads the module's lists, and the Output panel says the source's patch no longer does anything.
+
+A code patch may also make the table of worlds longer than eight. Each added record lies over whatever followed the
+table in overlay 8, which is the start of some world's lists. A ROM opened or imported from is checked for records
+past the eighth that read as a world's, and the worlds whose lists they lie over are named as possibly damaged.
+
 ### The camera's views
 
 Overlay 8 also holds how the game's camera looks at each world: two views a world, as it is played and zoomed out, each

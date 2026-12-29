@@ -1141,6 +1141,21 @@ fn world_maps_are_found_read_and_written_in_place() {
 /// record points its first seven lists at, its routes and its counts left as they were. The lists are in the order
 /// a compiler lays that export out in, and the list of signs is one of zeros kept apart, as memory cleared at start.
 #[test]
+fn a_table_of_worlds_made_longer_is_seen_to_lie_over_a_worlds_lists() {
+    let base = 0x020C_C2E0;
+    let mut overlay = world_map_overlay(base);
+    assert!(world_maps_run_over(&overlay, base).is_empty());
+    // The lists are every word a save may change: here World 1's first exits come right after the table.
+    let lists = world_map_lists(&overlay, base).unwrap();
+    let after = base + 0x40 + 8 * 0x28;
+    assert!(lists.contains(&(after..after + 8)) && !lists.iter().any(|list| list.contains(&(base + 0x40))));
+    // An invented ninth record, a copy of the eighth: it lies over the start of World 1's lists, and nothing else.
+    let eighth = overlay[0x40 + 7 * 0x28..0x40 + 8 * 0x28].to_vec();
+    overlay[0x40 + 8 * 0x28..0x40 + 9 * 0x28].copy_from_slice(&eighth);
+    assert_eq!(world_maps_run_over(&overlay, base), [1]);
+}
+
+#[test]
 fn goombatlas_world_maps_are_read_from_the_block_they_were_compiled_into() {
     let base = 0x020C_C2E0;
     let overlay = world_map_overlay(base);

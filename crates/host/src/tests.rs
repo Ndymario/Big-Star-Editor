@@ -1981,6 +1981,8 @@ fn a_real_roms_world_maps_are_read_and_saved() {
     let Response::WorldMaps(maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
     let counts: Vec<(usize, usize)> = maps.worlds.iter().map(|world| (world.nodes.len(), world.paths.len())).collect();
     assert_eq!(counts, [(19, 23), (20, 24), (18, 23), (19, 23), (24, 30), (21, 26), (18, 24), (19, 22)]);
+    // The game's own table is eight worlds long, and no world is said to be damaged by a longer one.
+    assert!(!logged(&mut session).iter().any(|line| line.contains("may be damaged")));
     let first = &maps.worlds[0];
     // 1-1: the first level, to the right of the start.
     assert_eq!((first.nodes[1].level, first.nodes[1].kind, first.nodes[1].position), (0, 1, [-0x120, 0, 0]));
@@ -2047,6 +2049,8 @@ fn a_roms_goombatlas_world_maps_are_read_and_not_saved() {
     session.handle(Request::OpenRom { path: fixture.full("roms/game.nds") }).unwrap();
     let Response::WorldMaps(maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
     println!("{:?}", maps.worlds.iter().map(|world| (world.nodes.len(), world.paths.len())).collect::<Vec<_>>());
+    let said = logged(&mut session);
+    println!("{:?}", said.iter().filter(|line| line.contains("may be damaged")).collect::<Vec<_>>());
     assert!(maps.read_only);
     for world in &maps.worlds {
         assert!(!world.nodes.is_empty() && !world.files.is_empty());
@@ -2081,6 +2085,52 @@ fn a_real_project_whose_code_replaces_the_world_maps_is_left_alone() {
     }
     assert_eq!(std::fs::read(project.join("ncpatcher.yaml")).unwrap(), config);
     assert!(!project.join("modules/bigstar-world-maps").exists());
+}
+
+/// A real NCPatcher project, named by `BIGSTAR_WORLD_MAP_LIST_PATCH` and changed where it lies, so a scratch copy
+/// with the world map module off, whose clean ROM is `BIGSTAR_NSMB_ROM`: a source of its own that patches a word of
+/// World 1's nodes is named when the maps open, a save that changes that list is refused and one that does not is
+/// taken, and with the module on the patch is said to do nothing. Skipped without both.
+#[test]
+fn a_real_projects_own_patches_inside_the_lists_are_named_and_not_patched_twice() {
+    let (Some(project), Ok(rom)) =
+        (std::env::var_os("BIGSTAR_WORLD_MAP_LIST_PATCH").map(std::path::PathBuf::from), std::env::var("BIGSTAR_NSMB_ROM"))
+    else {
+        return;
+    };
+    let mut clean = bigstar_project::RomReader::open(std::path::Path::new(&rom)).unwrap();
+    let ram = clean.overlay_entry(8).unwrap().ram_address;
+    // The first list is World 1's nodes; the second word of a node holds its level.
+    let nodes = bigstar_formats::world_map_lists(&clean.read_overlay(8).unwrap(), ram).unwrap().remove(0);
+    let source = project.join("modules/coop/source9/invented_tweak.cpp");
+    // Maps saved there before may already change that list, which would itself be a patch on the same words.
+    let _ = std::fs::remove_file(project.join("modules/coop/source9/bigstar_world_maps.s"));
+    std::fs::write(&source, format!("#include \"nsmb.hpp\"\nncp_over({:#010x}, 8) = 0x000800B9;\n", nodes.start + 4)).unwrap();
+    let options = crate::HostOptions { mount_virtual_rom: false, ..crate::HostOptions::default() };
+    let mut session = Host::for_desktop_with_options(project.parent().unwrap(), options).unwrap().session();
+    session.handle(Request::OpenProject { path: project.file_name().unwrap().to_string_lossy().into_owned() }).unwrap();
+    let Response::WorldMaps(maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    let said = logged(&mut session);
+    assert!(said.iter().any(|line| line.contains("invented_tweak.cpp") && line.contains("refused")), "{said:#?}");
+    println!("{said:#?}");
+    // Another node of that list: the patch may reach it, for all its mark says.
+    let mut same = maps.clone();
+    same.worlds[0].nodes[3].level ^= 1;
+    let refused = session.handle(Request::WriteWorldMaps { maps: same }).unwrap_err();
+    assert!(refused.message.contains("invented_tweak.cpp") && refused.message.contains("Nothing was saved"), "{}", refused.message);
+    println!("{}", refused.message);
+    let mut other = maps.clone();
+    other.worlds[0].paths[2].cost ^= 1;
+    session.handle(Request::WriteWorldMaps { maps: other.clone() }).unwrap();
+    session.handle(Request::GrowWorldMaps).unwrap();
+    logged(&mut session);
+    session.handle(Request::WorldMaps).unwrap();
+    let said = logged(&mut session);
+    assert!(said.iter().any(|line| line.contains("invented_tweak.cpp") && line.contains("no longer has any effect")), "{said:#?}");
+    let mut grown = other;
+    grown.worlds[0].nodes[3].level ^= 1;
+    grown.room = Some(true);
+    session.handle(Request::WriteWorldMaps { maps: grown }).unwrap();
 }
 
 /// A ROM with Goombatlas maps, named by `BIGSTAR_GOOMBATLAS_ROM`, brought into a real NCPatcher project, named by

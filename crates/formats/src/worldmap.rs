@@ -249,14 +249,57 @@ impl Overlay<'_> {
     }
 
     fn looks_like_table(&self, offset: usize) -> bool {
-        (0..WORLD_MAP_COUNT).all(|world| {
-            let record = offset + world * TABLE_RECORD;
+        (0..WORLD_MAP_COUNT).all(|world| self.looks_like_record(offset + world * TABLE_RECORD))
+    }
+
+    fn looks_like_record(&self, record: usize) -> bool {
+        {
             let pointers = (0..8).all(|i| self.reader.u32(record + i * 4).is_ok_and(|pointer| self.offset_of(pointer).is_some()));
             let nodes = self.reader.u16(record + 0x20).unwrap_or(0) as usize;
             let paths = self.reader.u16(record + 0x22).unwrap_or(0) as usize;
             // A world with nodes and no paths is one a mod left unfinished.
             pointers && (1..=WORLD_MAP_MORE_NODES).contains(&nodes) && (usize::from(!self.patched)..=WORLD_MAP_MORE_PATHS).contains(&paths)
-        })
+        }
+    }
+
+    /// Where the lists are that the world's record at `record` names, as far as they can be told: a list that does
+    /// not read as one is left out, and one outside the overlay too.
+    fn world_lists(&self, record: usize) -> Vec<std::ops::Range<usize>> {
+        let list = |index: usize| self.reader.u32(record + index * 4).ok().and_then(|pointer| self.offset_of(pointer));
+        let count = |at: usize| self.reader.u16(record + at).map_or(0, |count| (count as usize).min(WORLD_MAP_MORE_PATHS));
+        let (nodes, paths) = (count(0x20), count(0x22));
+        let mut lists = Vec::new();
+        let mut sized = |start: Option<usize>, length: usize| lists.extend(start.map(|start| start..start + length));
+        sized(list(0), nodes * NODE_RECORD);
+        sized(list(1), paths * 4);
+        sized(list(2), 4);
+        sized(list(3), nodes * PLACE_RECORD);
+        for (index, end, most) in [(4, 0, WORLD_MAP_MAX_SIGNS), (5, -1, WORLD_MAP_MAX_BUILDINGS), (6, -1, WORLD_MAP_MAX_TOAD_HOUSES)] {
+            let markers = list(index).and_then(|at| self.markers(at, end, most).ok()).map_or(0, |markers| markers.len());
+            // The record that ends the list is part of it.
+            sized(list(index), (markers + 1).min(most) * MARKER_RECORD);
+        }
+        for node in 0..nodes {
+            let exits = list(0).and_then(|at| self.exit_offsets(at + node * NODE_RECORD).ok().zip(self.pointer(at + node * NODE_RECORD).ok()));
+            sized(exits.as_ref().map(|(_, first)| *first), exits.as_ref().map_or(0, |(exits, _)| (exits.len() + 1) * 4));
+        }
+        for route in
+            (0..WORLD_MAP_MAX_ROUTES).map_while(|route| self.reader.u32(list(7)? + route * 4).ok().and_then(|pointer| self.offset_of(pointer)))
+        {
+            sized(Some(route), self.route(route).map_or(0, |steps| (steps.len() + 1) * 2));
+        }
+        lists
+    }
+
+    /// The worlds, counted from 1, that a table made longer than eight runs over: each record past the eighth that
+    /// reads as a world's lies where the game has other things, and what it lies over of a world's lists is lost.
+    fn run_over(&self) -> Vec<usize> {
+        let Ok(table) = self.table() else { return Vec::new() };
+        let end = table + WORLD_MAP_COUNT * TABLE_RECORD;
+        let more = (0..).take_while(|extra| self.looks_like_record(end + extra * TABLE_RECORD)).count();
+        let added = end..end + more * TABLE_RECORD;
+        let hit = |world: &usize| self.world_lists(table + world * TABLE_RECORD).iter().any(|list| list.start < added.end && added.start < list.end);
+        (0..WORLD_MAP_COUNT).filter(hit).map(|world| world + 1).collect()
     }
 
     /// Where the table of the eight worlds is.
@@ -616,6 +659,28 @@ pub fn world_map_table(overlay: &[u8], ram_address: u32) -> Result<std::ops::Ran
             .table()?;
     let start = ram_address + table as u32;
     Ok(start..start + (WORLD_MAP_COUNT * TABLE_RECORD) as u32)
+}
+
+/// Where the game has the lists the table of worlds names, the lower screen's marks and the camera's views: every
+/// word of the clean overlay that a save of the maps may change, besides the table's own.
+pub fn world_map_lists(overlay: &[u8], ram_address: u32) -> Result<Vec<std::ops::Range<u32>>> {
+    let read =
+        Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: false, scan: 0..overlay.len() };
+    let table = read.table()?;
+    let mut lists: Vec<_> = (0..WORLD_MAP_COUNT).flat_map(|world| read.world_lists(table + world * TABLE_RECORD)).collect();
+    if let Some(marks) = read.marks_table() {
+        lists.extend((0..MARK_LISTS).filter_map(|list| read.mark_list(marks + list * 8)).map(|(list, count)| list..list + count * 4));
+    }
+    lists.extend(read.views_table().map(|views| views..views + WORLD_MAP_COUNT * WORLD_MAP_VIEWS * VIEW_RECORD));
+    Ok(lists.into_iter().map(|list| ram_address + list.start as u32..ram_address + list.end as u32).collect())
+}
+
+/// The worlds, counted from 1, whose lists a table of worlds made longer than eight lies over: a code patch that
+/// adds a ninth record writes it where the game keeps other lists, and those worlds then read wrong.
+pub fn world_maps_run_over(overlay: &[u8], ram_address: u32) -> Vec<usize> {
+    // The lists may be a code patch's own, outside the overlay: such a world is none the table can lie over.
+    Overlay { reader: LittleEndianReader::new(overlay), length: overlay.len(), ram_address, holes: &[], patched: true, scan: 0..overlay.len() }
+        .run_over()
 }
 
 /// What a world names that it does not have, if anything: a node, a path, or a sign on path 0.

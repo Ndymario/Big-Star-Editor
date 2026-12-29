@@ -20,7 +20,7 @@
 
 use bigstar_formats::{
     WORLD_MAP_MAX_NODES, WORLD_MAP_MAX_PATHS, WORLD_MAP_OVERLAY, WorldMaps, grow_world_maps, parse_world_maps, parse_world_maps_around,
-    world_map_fault, world_map_files, world_map_table, write_world_maps,
+    world_map_fault, world_map_files, world_map_lists, world_map_table, world_maps_run_over, write_world_maps,
 };
 use bigstar_project::overlay_address;
 
@@ -169,10 +169,28 @@ fn uncommented(text: &str) -> String {
 
 /// Whether a source text changes the game's table of worlds, at `table` in the world map overlay, by a mark that is
 /// not commented out.
+#[cfg(test)]
 fn overrides_table(text: &str, table: &std::ops::Range<u32>) -> bool {
-    hooked(&uncommented(text))
-        .into_iter()
-        .any(|(address, overlay)| table.contains(&address) && overlay.is_none_or(|number| number == WORLD_MAP_OVERLAY))
+    !patched_in(text, std::slice::from_ref(table)).is_empty()
+}
+
+/// The addresses in `places` that a source text patches, in the world map overlay or with no overlay named.
+fn patched_in(text: &str, places: &[std::ops::Range<u32>]) -> Vec<u32> {
+    let marks = hooked(&uncommented(text)).into_iter();
+    let ours = marks
+        .filter(|(address, overlay)| places.iter().any(|place| place.contains(address)) && overlay.is_none_or(|number| number == WORLD_MAP_OVERLAY));
+    ours.map(|(address, _)| address).collect()
+}
+
+/// What to say of a ROM whose table of worlds was made longer than eight, if `overlay` is one's.
+fn run_over_note(overlay: &[u8], ram_address: u32) -> Option<String> {
+    let worlds = world_maps_run_over(overlay, ram_address);
+    let names = worlds.iter().map(|world| format!("World {world}")).collect::<Vec<_>>().join(", ");
+    (!worlds.is_empty()).then(|| {
+        format!(
+            "{names} may be damaged: this ROM's table of worlds was made longer than the game's eight by a code patch, and what was added lies over the start of those lists in overlay {WORLD_MAP_OVERLAY}. Check the nodes, paths and places of {names} before trusting them."
+        )
+    })
 }
 
 /// The source files under `directory`, a module's, however deep.
@@ -188,11 +206,11 @@ fn source_files(directory: &Path, found: &mut Vec<PathBuf>) {
 }
 const SOURCE_EXTENSIONS: [&str; 9] = ["c", "cc", "cpp", "cxx", "h", "hpp", "inc", "s", "S"];
 
-/// The project's own sources that change the table of worlds, as a project whose maps were made with Goombatlas
-/// has them: every source in an enabled module but the files this editor writes and those of a component that is
+/// The project's own sources that patch any of `places`, with the addresses each patches there. Those that change
+/// the table of worlds are what a project whose maps were made with Goombatlas has: every source in an enabled module but the files this editor writes and those of a component that is
 /// off. A module's own targets take sources by pattern, so every source in it is looked at: one the build leaves
 /// out is named too, which errs on the side of not writing over a person's maps.
-fn overriding_sources(open: &OpenProject, table: &std::ops::Range<u32>) -> Vec<PathBuf> {
+fn overriding_sources(open: &OpenProject, places: &[std::ops::Range<u32>]) -> Vec<(PathBuf, Vec<u32>)> {
     let Some((graph, _)) = open.patcher.as_ref() else { return Vec::new() };
     let mut found = Vec::new();
     for module in graph.modules.iter().filter(|module| module.enabled) {
@@ -212,7 +230,11 @@ fn overriding_sources(open: &OpenProject, table: &std::ops::Range<u32>) -> Vec<P
                 .into_iter()
                 .filter(|file| !ours(file) && !off.iter().any(|left| file.starts_with(left)))
                 // A source that is not text overrides nothing.
-                .filter(|file| overrides_table(&String::from_utf8(read_file(file).unwrap_or_default()).unwrap_or_default(), table)),
+                .map(|file| {
+                    let patched = patched_in(&String::from_utf8(read_file(&file).unwrap_or_default()).unwrap_or_default(), places);
+                    (file, patched)
+                })
+                .filter(|(_, patched)| !patched.is_empty()),
         );
     }
     found.sort();
@@ -310,6 +332,26 @@ struct MapOverlay {
     files: HashMap<u32, String>,
     /// For a ROM whose maps a code patch moved: the memory they are read from.
     patched: Option<Patched>,
+    /// The project's own sources that patch words inside the game's lists, each with the words it may reach: from
+    /// where it patches to the end of that list, since a mark does not say how much it writes.
+    also: Vec<(String, std::ops::Range<u32>)>,
+}
+
+/// What to say of a project whose own sources patch words inside the game's lists.
+fn also_note(also: &[(String, std::ops::Range<u32>)], grown: bool) -> Option<String> {
+    let mut files: Vec<&str> = also.iter().map(|(file, _)| file.as_str()).collect();
+    files.dedup();
+    let then = if grown {
+        "With the world map module on the game reads the module's lists, so what those patches change of a world's nodes, exits, paths, places, signs, buildings or routes no longer has any effect; put those changes in here instead"
+    } else {
+        "The maps are shown here without those changes. Both are built into the ROM, so a save here that changes the same words is refused"
+    };
+    (!files.is_empty()).then(|| {
+        format!(
+            "This project's own code patches words inside the game's world map lists in overlay {WORLD_MAP_OVERLAY}: {}. {then}.",
+            files.join(", ")
+        )
+    })
 }
 
 /// The console's memory around the world map overlay, in a ROM whose code patch carries its own maps: the ARM9
@@ -431,6 +473,7 @@ impl Shared {
                 grown: false,
                 more: None,
                 files: numbered_files(rom),
+                also: Vec::new(),
             });
         }
         self.ensure_patcher(open);
@@ -439,7 +482,16 @@ impl Shared {
         let clean = rom.read_overlay(WORLD_MAP_OVERLAY)?;
         // Two things cannot patch the same words: where the project's own code replaces the maps, this editor shows
         // and writes none.
-        let overriding = overriding_sources(open, &world_map_table(&clean, entry.ram_address)?);
+        let table = world_map_table(&clean, entry.ram_address)?;
+        let lists = world_map_lists(&clean, entry.ram_address)?;
+        let named = |file: &Path| file.strip_prefix(&open.directory).unwrap_or(file).display().to_string();
+        let patching = overriding_sources(open, &[std::slice::from_ref(&table), &lists].concat());
+        // Inside a list a patch is a person's own change to a word or two, which is theirs to keep.
+        let reach = |address: u32| lists.iter().find(|list| list.contains(&address)).map(|list| address..list.end);
+        let also: Vec<_> =
+            patching.iter().flat_map(|(file, patched)| patched.iter().filter_map(|address| Some((named(file), reach(*address)?)))).collect();
+        let overriding: Vec<&PathBuf> =
+            patching.iter().filter(|(_, patched)| patched.iter().any(|address| table.contains(address))).map(|(file, _)| file).collect();
         if !overriding.is_empty() {
             let files = overriding.iter().map(|file| file.strip_prefix(&open.directory).unwrap_or(file).display().to_string()).collect::<Vec<_>>();
             return Err(invalid(format!(
@@ -487,17 +539,24 @@ impl Shared {
             more,
             files: numbered_files(&rom),
             patched: None,
+            also,
         })
     }
 
     pub(super) fn world_maps(&self) -> Result<Response> {
         let mut state = lock(&self.state);
         let open = state.open.as_mut().ok_or_else(no_project)?;
-        let MapOverlay { bytes: overlay, ram_address, files, project, grown, more, patched, .. } = self.world_map_overlay(open)?;
-        let mut maps = match &patched {
-            Some(patched) => patched.maps()?,
-            None => parse_world_maps(&overlay, ram_address)?,
+        let MapOverlay { bytes: overlay, ram_address, files, project, grown, more, patched, also, .. } = self.world_map_overlay(open)?;
+        let notes = [run_over_note(&overlay, ram_address), also_note(&also, grown)];
+        let read = match &patched {
+            Some(patched) => patched.maps(),
+            None => parse_world_maps(&overlay, ram_address),
         };
+        // Maps that cannot be read at all may be so for the same reason.
+        let mut maps = read.map_err(|error| match &notes[0] {
+            Some(note) => Error::new(error.code, format!("{} ({note})", error.message)),
+            None => error,
+        })?;
         maps.read_only = patched.is_some();
         maps.room = project.map(|_| grown);
         maps.more = more;
@@ -505,13 +564,17 @@ impl Shared {
         for (world, files) in maps.worlds.iter_mut().zip(world_map_files(&overlay, |number| files.get(&number).cloned()).unwrap_or_default()) {
             world.files = files;
         }
+        drop(state);
+        for note in notes.into_iter().flatten() {
+            self.log(LogLevel::Warning, note);
+        }
         Ok(Response::WorldMaps(Box::new(maps)))
     }
 
     pub(super) fn write_world_maps(&self, maps: &WorldMaps) -> Result<Response> {
         let mut state = lock(&self.state);
         let open = state.open.as_mut().ok_or_else(no_project)?;
-        let MapOverlay { bytes: mut overlay, ram_address, project, left, grown, more, patched, .. } = self.world_map_overlay(open)?;
+        let MapOverlay { bytes: mut overlay, ram_address, project, left, grown, more, patched, also, .. } = self.world_map_overlay(open)?;
         if patched.is_some() {
             return Err(invalid(
                 "These world maps were made with Goombatlas and are compiled into the ROM's code, so they cannot be saved here. Import them into an NCPatcher project to edit them.",
@@ -533,6 +596,17 @@ impl Shared {
             self.log(LogLevel::Info, "Saved the world maps into the ROM");
             return Ok(Response::Done);
         };
+        // Two things cannot patch the same words: the build would take one of them, and not say which.
+        let changed = |place: &std::ops::Range<u32>| {
+            let at = |address: u32| (address - ram_address) as usize;
+            clean.get(at(place.start)..at(place.end)) != overlay.get(at(place.start)..at(place.end))
+        };
+        if let Some((file, place)) = also.iter().find(|(_, place)| changed(place)) {
+            return Err(invalid(format!(
+                "This save changes words of the game's world map lists that the project's own code patches too: {file} patches at {:#010x} in overlay {WORLD_MAP_OVERLAY} (a patch is taken to reach the end of its list, since its mark does not say how much it writes). Take that patch out of the source and make its change here, or leave those values as they are. Nothing was saved.",
+                place.start
+            )));
+        }
         if target.as_os_str().is_empty() {
             return Err(invalid(
                 "The world maps are saved as a source file, and no enabled module compiles ARM9 sources. Add a module with an arm9 target first.",
@@ -578,6 +652,7 @@ impl Shared {
             None => parse_world_maps(&memory, entry.ram_address)?,
         };
         let (maps, mut notes) = imported(maps, patched.is_some());
+        notes.extend(run_over_note(&memory, entry.ram_address));
         let names = numbered_files(&rom);
         let mut theirs: Vec<String> = world_map_files(&memory, |number| names.get(&number).cloned()).unwrap_or_default().concat();
         theirs.sort();
@@ -768,6 +843,15 @@ mod tests {
         ] {
             assert!(!overrides_table(built_elsewhere, &table), "{built_elsewhere}");
         }
+        // A patch inside one of the game's lists is found by where it is, and said for what it does.
+        let lists = [0x020E_6000..0x020E_6018, 0x020E_6100..0x020E_6104];
+        assert_eq!(
+            patched_in("ncp_over(0x020E6004, 8) = 0x0102;\nncp_over(0x020E6018, 8) = 1;\n// ncp_over(0x020E6100, 8) = 1;\n", &lists),
+            [0x020E_6004]
+        );
+        let also = [("modules/mine/source9/tweak.cpp".to_owned(), 0x020E_6004..0x020E_6018)];
+        assert!(also_note(&also, false).unwrap().contains("tweak.cpp") && also_note(&also, false).unwrap().contains("refused"));
+        assert!(also_note(&also, true).unwrap().contains("no longer has any effect") && also_note(&[], true).is_none());
         assert_eq!(uncommented("a/*b*/c//d\ne"), "a c \ne");
     }
 
