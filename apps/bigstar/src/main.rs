@@ -146,22 +146,51 @@ fn icon() -> egui::IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../../../packaging/bigstar.png")).unwrap_or_default()
 }
 
-/// Logging goes to the terminal at `RUST_LOG`'s level; there is no logger crate in the tree, so a minimal one.
+/// Where a log record goes: what the Output panel shows goes to the terminal the app was started from, its errors
+/// and warnings on the error stream and the rest on the output stream, so it can be piped apart. Anything else is a
+/// library's, shown from a warning up on the error stream. `None` is not shown.
+fn stream_of(target: &str, level: log::Level) -> Option<bool> {
+    let output = target == bigstar_ui_egui::OUTPUT_LOG;
+    (output || level <= log::Level::Warn).then_some(output && level > log::Level::Warn)
+}
+
+/// On Windows a release build is a window program with no console: this joins the console of the terminal it was
+/// started from, when there is one, and opens none of its own, so nothing shows when started from the desktop.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn attach_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+    }
+    // The parent's console, or nothing: a failure leaves the streams closed, where writes are dropped.
+    unsafe { AttachConsole(u32::MAX) };
+}
+#[cfg(not(windows))]
+fn attach_console() {}
+
+/// Logging goes to the terminal: there is no logger crate in the tree, so a minimal one. Without a terminal the
+/// streams lead nowhere, or to the file they were sent to.
 fn env_logger_init() {
-    struct Stderr;
-    impl log::Log for Stderr {
+    use std::io::Write;
+    struct Terminal;
+    impl log::Log for Terminal {
         fn enabled(&self, metadata: &log::Metadata) -> bool {
-            metadata.level() <= log::Level::Warn
+            stream_of(metadata.target(), metadata.level()).is_some()
         }
         fn log(&self, record: &log::Record) {
-            if self.enabled(record.metadata()) {
-                eprintln!("[{}] {}", record.level(), record.args());
+            // A closed stream is no reason to stop: `println!` would panic on one.
+            match stream_of(record.target(), record.level()) {
+                Some(true) => drop(writeln!(std::io::stdout(), "{}", record.args())),
+                Some(false) => drop(writeln!(std::io::stderr(), "[{}] {}", record.level(), record.args())),
+                None => {}
             }
         }
         fn flush(&self) {}
     }
-    static LOGGER: Stderr = Stderr;
+    attach_console();
+    static LOGGER: Terminal = Terminal;
     if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Warn);
+        log::set_max_level(log::LevelFilter::Info);
     }
 }

@@ -175,6 +175,9 @@ const LOG_LIMIT: usize = 500;
 /// The level list a project keeps in its root, which the host reads in place of its own.
 const PROJECT_LEVEL_LIST: &str = "levels.yaml";
 
+/// The `log` target of what the Output panel shows: the desktop app writes it to the terminal it was started from.
+pub const OUTPUT_LOG: &str = "bigstar::output";
+
 pub struct Session {
     conn: Box<dyn Connection>,
     pub state: ConnectionState,
@@ -710,6 +713,7 @@ impl Session {
 
     /// Tells the person something went wrong.
     pub fn report(&mut self, message: String) {
+        log::error!(target: OUTPUT_LOG, "{message}");
         self.notice = Some(Notice { error: true, text: message });
     }
 
@@ -1180,6 +1184,12 @@ impl Session {
     }
 
     pub(crate) fn log_line(&mut self, level: LogLevel, text: String) {
+        let logged = match level {
+            LogLevel::Info => log::Level::Info,
+            LogLevel::Warning => log::Level::Warn,
+            LogLevel::Error => log::Level::Error,
+        };
+        log::log!(target: OUTPUT_LOG, logged, "{text}");
         self.log.push(LogLine { level, text });
         if self.log.len() > LOG_LIMIT {
             self.log.remove(0);

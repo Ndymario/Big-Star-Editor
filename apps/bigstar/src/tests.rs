@@ -340,3 +340,13 @@ fn a_world_map_grows_in_the_app_in_a_real_project() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+#[test]
+fn the_output_panels_lines_go_to_the_terminal_and_a_librarys_only_from_a_warning() {
+    let output = bigstar_ui_egui::OUTPUT_LOG;
+    assert_eq!(crate::stream_of(output, log::Level::Info), Some(true));
+    assert_eq!(crate::stream_of(output, log::Level::Warn), Some(false));
+    assert_eq!(crate::stream_of(output, log::Level::Error), Some(false));
+    assert_eq!(crate::stream_of("wgpu_core", log::Level::Info), None);
+    assert_eq!(crate::stream_of("wgpu_core", log::Level::Warn), Some(false));
+}

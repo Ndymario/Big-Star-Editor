@@ -50,7 +50,7 @@ pub use app::{BigStarApp, CANVAS_OPTIONS_KEY, CUSTOM_THEMES_KEY, EMBEDDED_ROOT_K
 pub use i18n::Language;
 pub use level_view::{DsScreens, Item, Kind, LevelView};
 pub use services::{FileShelf, MemoryServices, ROM_EXTENSIONS, Services, is_rom_name, rom_extension};
-pub use session::{BytesFor, FileRead, Opening, Session};
+pub use session::{BytesFor, FileRead, OUTPUT_LOG, Opening, Session};
 pub use workspace::{DocTab, Memory};
 
 #[cfg(test)]

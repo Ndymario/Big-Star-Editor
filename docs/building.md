@@ -63,6 +63,14 @@ cargo run -p bigstar-host-app -- patcher-info my-project --rom path/to/clean.nds
 `--rom` names. Nothing is unpacked: the ROM is read in place, through its own FAT and name table. Building a ROM is
 NCPatcher's job; see [NCPatcher integration](ncpatcher-integration.md) and [Projects](project-format.md).
 
+### The desktop app's output
+
+Started from a terminal, the desktop app writes there what its Output panel shows: plain lines on the output stream,
+warnings and errors on the error stream with their level in brackets, so the two can be piped apart or sent to a
+file. Libraries' own warnings go to the error stream as before. Started from the desktop the streams lead nowhere and
+nothing changes. On Windows the release build is a window program: it joins the console of the terminal it was
+started from and opens none of its own. Nothing secret is in those lines: a host's token is never logged.
+
 ## Tests
 
 `cargo xtask ci` is the gate. UI behaviour is tested with `egui_kittest`; `cargo run -p bigstar-ui-egui --example
