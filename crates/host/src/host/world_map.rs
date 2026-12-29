@@ -20,7 +20,7 @@
 
 use bigstar_formats::{
     WORLD_MAP_MAX_NODES, WORLD_MAP_MAX_PATHS, WORLD_MAP_OVERLAY, WorldMaps, grow_world_maps, parse_world_maps, parse_world_maps_around,
-    world_map_files, write_world_maps,
+    world_map_fault, world_map_files, write_world_maps,
 };
 use bigstar_project::overlay_address;
 
@@ -285,6 +285,48 @@ fn patched_memory(overlay: &[u8], ram_address: u32, arm9: &[u8], arm9_address: u
     Some((memory, Patched { holes }))
 }
 
+/// Where `overlay`, a ROM's world map overlay, does not hold the maps itself: the memory after it added to it, when
+/// the maps are then found there, as Goombatlas's are.
+fn goombatlas_memory(rom: &mut RomReader, overlay: &mut Vec<u8>, ram_address: u32) -> Result<Option<Patched>> {
+    if parse_world_maps(overlay, ram_address).is_ok() {
+        return Ok(None);
+    }
+    let arm9 = rom.read_arm9()?;
+    let Some((memory, around)) = patched_memory(overlay, ram_address, &arm9, rom.header().arm9.ram_address) else { return Ok(None) };
+    if parse_world_maps_around(&memory, ram_address, &around.holes).is_err() {
+        return Ok(None);
+    }
+    *overlay = memory;
+    Ok(Some(around))
+}
+
+/// Another ROM's maps made fit to bring into a project, and what a person should know of it. A cutscene route's
+/// step on a path the world does not have is taken out: Goombatlas leaves a world the original game's routes.
+fn imported(mut maps: WorldMaps, goombatlas: bool) -> (WorldMaps, Vec<String>) {
+    let mut notes = Vec::new();
+    if goombatlas {
+        notes.push("These maps were made with Goombatlas. Its export leaves each world the original game's cutscene routes: check them.".to_owned());
+    }
+    for (number, world) in maps.worlds.iter_mut().enumerate() {
+        let number = number + 1;
+        let paths = world.paths.len();
+        for (route, steps) in world.routes.iter_mut().enumerate() {
+            let before = steps.len();
+            steps.retain(|step| usize::from(step.path) < paths);
+            if steps.len() != before {
+                notes.push(format!(
+                    "World {number}, cutscene route {route}: {} step(s) on paths the world does not have were taken out.",
+                    before - steps.len()
+                ));
+            }
+        }
+        if let Some(fault) = world_map_fault(number, world) {
+            notes.push(format!("{fault}. Put it right before saving."));
+        }
+    }
+    (maps, notes)
+}
+
 fn numbered_files(rom: &RomReader) -> HashMap<u32, String> {
     let first = rom.files().iter().map(|file| file.id).min().unwrap_or(0);
     rom.files().iter().map(|file| (u32::from(file.id - first), file.path.clone())).collect()
@@ -300,16 +342,7 @@ impl Shared {
                 Some(bytes) => bytes,
                 None => rom.read_overlay(WORLD_MAP_OVERLAY)?,
             };
-            // A code patch that carries its own maps has their lists in the ARM9 binary.
-            let mut patched = None;
-            if parse_world_maps(&bytes, entry.ram_address).is_err() {
-                let arm9 = rom.read_arm9()?;
-                if let Some((memory, around)) = patched_memory(&bytes, entry.ram_address, &arm9, rom.header().arm9.ram_address)
-                    && parse_world_maps_around(&memory, entry.ram_address, &around.holes).is_ok()
-                {
-                    (bytes, patched) = (memory, Some(around));
-                }
-            }
+            let patched = goombatlas_memory(rom, &mut bytes, entry.ram_address)?;
             return Ok(MapOverlay {
                 patched,
                 bytes,
@@ -442,6 +475,56 @@ impl Shared {
         Ok(Response::Done)
     }
 
+    /// Reads the maps of the ROM at `path` for the open project to take: see [`imported`]. The files that ROM draws
+    /// its maps with and the project's clean ROM has otherwise are sent with them when `files` asks, and named
+    /// otherwise, since the maps then go without them.
+    pub(super) fn import_world_maps(&self, path: &str, files: bool) -> Result<Response> {
+        let file = super::rom::local_path(self, path)?;
+        let mut rom = RomReader::open(&file)?;
+        let entry = rom.overlay_entry(WORLD_MAP_OVERLAY).ok_or_else(|| not_found("that ROM has no world map overlay"))?;
+        let mut memory = rom.read_overlay(WORLD_MAP_OVERLAY)?;
+        let patched = goombatlas_memory(&mut rom, &mut memory, entry.ram_address)?;
+        let maps = match &patched {
+            Some(patched) => parse_world_maps_around(&memory, entry.ram_address, &patched.holes)?,
+            None => parse_world_maps(&memory, entry.ram_address)?,
+        };
+        let (maps, mut notes) = imported(maps, patched.is_some());
+        let names = numbered_files(&rom);
+        let mut theirs: Vec<String> = world_map_files(&memory, |number| names.get(&number).cloned()).unwrap_or_default().concat();
+        theirs.sort();
+        theirs.dedup();
+        let state = lock(&self.state);
+        let open = state.open.as_ref().ok_or_else(no_project)?;
+        let mut differ = Vec::new();
+        if let Some(mut clean) = layers::clean_rom(open) {
+            // A name with no folder is the table's stand-in for no file.
+            for path in theirs.into_iter().filter(|path| path.contains('/')) {
+                if let Ok(bytes) = rom.read(&path)
+                    && clean.read(&path).ok().as_ref() != Some(&bytes)
+                {
+                    differ.push(bigstar_protocol::FileWrite { path, bytes });
+                }
+            }
+        }
+        drop(state);
+        if !differ.is_empty() {
+            let names = differ.iter().map(|file| file.path.as_str()).collect::<Vec<_>>().join(", ");
+            notes.push(if files {
+                format!("These files of that ROM, which the maps are drawn and walked with, come along and are written when the maps are saved, over the project's own: {names}.")
+            } else {
+                format!("The maps are drawn and walked with these files of that ROM, which are not the project's and were left behind: {names}.")
+            });
+        }
+        if !files {
+            differ.clear();
+        }
+        self.log(LogLevel::Info, format!("Read the world maps of {}; they are in the editor, not yet saved", file.display()));
+        for note in notes {
+            self.log(LogLevel::Warning, note);
+        }
+        Ok(Response::ImportedWorldMaps { maps: Box::new(maps), files: differ })
+    }
+
     /// Turns the world map module on: makes it, names it in the project's `modules.enabled`, and saves the maps into it.
     pub(super) fn grow_world_maps(&self) -> Result<Response> {
         let maps = {
@@ -557,6 +640,24 @@ fn enable_module(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_maps_lose_the_route_steps_on_paths_they_do_not_have() {
+        use bigstar_formats::{WorldMap, WorldMapPath, WorldMapStep};
+        let step = |path| WorldMapStep { path, bits: 0 };
+        let world = WorldMap {
+            paths: vec![WorldMapPath { animation: 0, cost: 0, bits: 0 }; 3],
+            routes: vec![vec![step(0), step(7), step(2)], vec![step(1)]],
+            ..WorldMap::default()
+        };
+        let maps = WorldMaps { worlds: vec![WorldMap::default(), world], ..WorldMaps::default() };
+        let (maps, notes) = imported(maps, true);
+        assert_eq!(maps.worlds[1].routes, [vec![step(0), step(2)], vec![step(1)]]);
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("Goombatlas") && notes[1].starts_with("World 2, cutscene route 0: 1 step(s)"), "{notes:?}");
+        // Maps with nothing amiss come with nothing to say.
+        assert_eq!(imported(maps.clone(), false), (maps, Vec::new()));
+    }
 
     #[test]
     fn the_blocks_an_arm9_loads_after_the_overlay_are_laid_out_behind_it() {

@@ -53,6 +53,19 @@ impl WorldMapDoc {
         self.maps != self.saved || !self.files.is_empty()
     }
 
+    /// Another ROM's worlds take the place of these, as one step that Undo takes back. What the host says of this
+    /// project stays: whether it has room, and the files each world is drawn with. `files` are that ROM's own, which
+    /// Save writes with the maps.
+    pub fn import(&mut self, maps: WorldMaps, files: Vec<bigstar_protocol::FileWrite>) {
+        self.files.extend(files.into_iter().map(|file| (file.path, file.bytes)));
+        let before = self.maps.clone();
+        for (world, theirs) in self.maps.worlds.iter_mut().zip(maps.worlds) {
+            *world = WorldMap { files: std::mem::take(&mut world.files), ..theirs };
+        }
+        self.history.begin(tr!("world_map.step.import"), &before);
+        self.history.commit(&self.maps);
+    }
+
     /// The host turned the project's world map module on: the lists can change length.
     pub fn note_room(&mut self) {
         self.maps.room = Some(true);
@@ -157,6 +170,8 @@ pub struct WorldMapView {
     pub show_routes: bool,
     /// The node the picked node's panel offers to join it to.
     join_to: u8,
+    /// Whether an import brings the other ROM's model and animation files along.
+    import_files: bool,
     /// The files asked for, and by path the models that came of them and the curves paths are walked by, by
     /// animation number.
     asked: std::collections::HashSet<String>,
@@ -372,6 +387,7 @@ impl Default for WorldMapView {
             lines: Lines::Both,
             show_routes: true,
             join_to: 0,
+            import_files: true,
             asked: Default::default(),
             models: Default::default(),
             curves: Default::default(),
@@ -1354,9 +1370,10 @@ fn world_panel(
     picked: &mut Option<Picked>,
     (room, more, most): (Option<bool>, Option<bool>, (usize, usize)),
     clean: bool,
-) -> (bool, Option<bool>) {
+    import_files: &mut bool,
+) -> (bool, Option<bool>, bool) {
     let nodes = world.nodes.len();
-    let (mut grow, mut set_more) = (false, None);
+    let (mut grow, mut set_more, mut import) = (false, None, false);
     controls::section(ui, tr!("world_map.room"), |ui| match room {
         None => {
             ui.weak(tr!("world_map.room_rom"));
@@ -1379,6 +1396,8 @@ fn world_panel(
                     ui.weak(tr!("world_map.more_on"));
                 }
             }
+            import = Button::new(tr!("world_map.import")).show(ui).on_hover_text(tr!("world_map.import_tip")).clicked();
+            controls::checkbox(ui, import_files, tr!("world_map.import_files")).on_hover_text(tr!("world_map.import_files_tip"));
         }
     });
     ui.add_space(6.0);
@@ -1498,7 +1517,7 @@ fn world_panel(
             }
         });
     }
-    (grow, set_more)
+    (grow, set_more, import)
 }
 
 /// Joins two nodes of the world shown by a new path, whose straight walk is added to the world's `move` file; Save
@@ -1622,6 +1641,8 @@ pub struct Shown {
     pub grow: bool,
     /// The module's save patch is to be added or taken away.
     pub more: Option<bool>,
+    /// The ROM on this machine whose world maps are to be brought in, and whether with its files.
+    pub import: Option<(String, bool)>,
 }
 
 /// `key` names the open ROM or project where files for it are kept.
@@ -1638,7 +1659,7 @@ pub fn show(
     let mut blender = None;
     let (room, clean) = (doc.maps.room, !doc.dirty());
     let (more, most) = (doc.maps.more, doc.maps.most());
-    let (mut grow, mut set_more, mut change) = (false, None, None);
+    let (mut grow, mut set_more, mut change, mut import) = (false, None, None, false);
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let can_save = doc.dirty() && !doc.maps.read_only;
@@ -1730,7 +1751,7 @@ pub fn show(
                 Some(Picked::Node(index)) => node_panel(ui, world, index, levels, grown.then_some(most.1), &mut view.join_to, &mut change),
                 Some(Picked::Path(index)) => path_panel(ui, world, index, grown, &mut change),
                 Some(picked) => marker_panel(ui, world, picked, grown, &mut change),
-                None => (grow, set_more) = world_panel(ui, world, &mut view.picked, (room, more, most), clean),
+                None => (grow, set_more, import) = world_panel(ui, world, &mut view.picked, (room, more, most), clean, &mut view.import_files),
             }
         });
     });
@@ -1788,7 +1809,9 @@ pub fn show(
         doc.sent = Some(doc.maps.clone());
     }
     let files = if save { std::mem::take(&mut doc.files).into_iter().collect() } else { Vec::new() };
-    Shown { save, files, said: said.or(joined), grow, more: set_more }
+    // The dialog is the desktop's: without one there is nothing to import from.
+    let import = if import { services.pick_rom(tr!("world_map.import_title")).map(|path| (path, view.import_files)) } else { None };
+    Shown { save, files, said: said.or(joined), grow, more: set_more, import }
 }
 
 #[cfg(test)]
@@ -1898,6 +1921,21 @@ mod tests {
         let third = put_picture(&ctx, Some(second), picture([192, 64]));
         assert_eq!((third.id(), third.size()), (id, [192, 64]));
         assert_eq!(asked(&ctx, id), (0, vec![None]));
+    }
+
+    #[test]
+    fn imported_maps_take_the_place_of_these_as_one_step_and_keep_this_projects_files() {
+        let world =
+            |nodes: usize, file: &str| WorldMap { nodes: vec![WorldMapNode::default(); nodes], files: vec![file.to_owned()], ..WorldMap::default() };
+        let maps = |world: WorldMap| WorldMaps { worlds: vec![world], room: Some(true), more: None, read_only: false };
+        let (ours, theirs) = (maps(world(3, "ours.nsbmd")), maps(world(1, "theirs.nsbmd")));
+        let mut doc = WorldMapDoc::new(ours.clone());
+        doc.import(theirs, vec![bigstar_protocol::FileWrite { path: "map/w1.nsbmd".to_owned(), bytes: vec![1] }]);
+        assert_eq!(doc.files.len(), 1);
+        assert_eq!((doc.maps.worlds[0].nodes.len(), doc.maps.worlds[0].files.as_slice()), (1, ["ours.nsbmd".to_owned()].as_slice()));
+        assert!(doc.dirty() && doc.can_undo());
+        doc.undo();
+        assert_eq!(doc.maps, ours);
     }
 
     #[test]

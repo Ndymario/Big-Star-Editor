@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::graphics::{ActorCatalog, ActorDraw, ActorInput, LevelGraphics, ProjectSettings, TextureData, TextureId};
 
 /// Bumped whenever a message changes shape. The host refuses a frontend that disagrees.
-pub const PROTOCOL_VERSION: u32 = 33;
+pub const PROTOCOL_VERSION: u32 = 34;
 
 pub type RequestId = u64;
 
@@ -218,6 +218,14 @@ pub enum Request {
     /// module, for the next build. Their lists must be as long as the ones they replace unless the maps have room.
     WriteWorldMaps {
         maps: Box<WorldMaps>,
+    },
+    /// Reads the world maps of another ROM on the host's machine, to bring into the open project: one this editor
+    /// can open, maps made with Goombatlas among them. Answered with `ImportedWorldMaps`; nothing is written, and
+    /// what was repaired or does not come along is logged. `files` asks for the files that ROM draws and walks its
+    /// maps with, where they are not the project's.
+    ImportWorldMaps {
+        path: String,
+        files: bool,
     },
     /// Turns on the project's world map module, which the editor writes: with it a build places the maps' tables
     /// anew, so their lists can change length. Answered with `Done`; the maps then say they have room.
@@ -557,6 +565,11 @@ pub enum Response {
     },
     TilesetResources(Box<TilesetResources>),
     WorldMaps(Box<WorldMaps>),
+    /// Another ROM's world maps, repaired where they named what they do not have, and the files asked for with them.
+    ImportedWorldMaps {
+        maps: Box<WorldMaps>,
+        files: Vec<FileWrite>,
+    },
     BuildConfig(BuildConfigKind),
     /// How much of an upload the host holds so far.
     Uploaded {

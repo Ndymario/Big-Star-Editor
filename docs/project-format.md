@@ -97,6 +97,15 @@ original game's counts, so a list of nodes is as long as its records start with 
 paths reaches to where the next list starts. A compressed ARM9, or a table that points anywhere else, is not read:
 the editor then says the maps were moved out of the overlay.
 
+To edit such maps, bring them into an NCPatcher project whose world map module is on: **Import from a ROM…**, in
+the world panel's Lists section, reads another ROM's eight worlds (Goombatlas's or any the editor opens) and puts them
+in place of the open ones as one step that Undo takes back. Nothing is written before Save. Goombatlas leaves a world
+the original game's cutscene routes, so a route's steps on paths the imported world does not have are taken out, and
+the Output panel names each route that lost some. With **With its models and animations** ticked, the files that ROM
+draws and walks its maps with come along where they differ from the project's clean ROM, and Save writes them into the
+project over its own files of those names; the Output panel lists them either way. The lower screen's diagram of a
+world is a picture of its own and is not brought along.
+
 ### The camera's views
 
 Overlay 8 also holds how the game's camera looks at each world: two views a world, as it is played and zoomed out, each

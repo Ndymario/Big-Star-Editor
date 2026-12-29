@@ -372,6 +372,7 @@ impl Shared {
             Request::WorldMaps => self.world_maps(),
             Request::WriteWorldMaps { maps } => self.write_world_maps(&maps),
             Request::GrowWorldMaps => self.grow_world_maps(),
+            Request::ImportWorldMaps { path, files } => self.ncpatcher_only().and_then(|()| self.import_world_maps(&path, files)),
             Request::SetWorldMapSavePatch { on } => self.set_world_map_save_patch(on),
             Request::BuildConfig => self.ncpatcher_only().and_then(|()| self.build_config()),
             Request::SetPreferences { autosave_minutes, backups_kept } => {

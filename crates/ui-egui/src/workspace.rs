@@ -546,6 +546,11 @@ impl Workspace {
         {
             doc.note_saved();
         }
+        if let Some((maps, files)) = session.world_maps_imported.take()
+            && let Some((doc, _)) = &mut self.world_maps
+        {
+            doc.import(maps, files);
+        }
         if std::mem::take(&mut session.world_maps_grown)
             && let Some((doc, _)) = &mut self.world_maps
         {
@@ -937,6 +942,9 @@ impl TabViewer for Viewer<'_, '_> {
                 let shown = crate::world_map::show(ui, doc, view, levels, self.services, &key);
                 if shown.grow {
                     self.session.grow_world_maps();
+                }
+                if let Some((path, files)) = shown.import {
+                    self.session.import_world_maps(path, files);
                 }
                 if let Some(on) = shown.more {
                     self.session.set_world_map_save_patch(on);

@@ -574,6 +574,11 @@ fn mark_lists(maps: &WorldMaps) -> impl Iterator<Item = &Vec<[i16; 2]>> {
 }
 
 /// Refuses a world that names a node or a path it does not have: the game reads its tables without checking.
+/// What a world names that it does not have, if anything: a node, a path, or a sign on path 0.
+pub fn world_map_fault(number: usize, world: &WorldMap) -> Option<String> {
+    check_names(number, world).err().map(|fault| fault.message)
+}
+
 fn check_names(number: usize, world: &WorldMap) -> Result<()> {
     let node_in_range = |node: i64| (0..world.nodes.len() as i64).contains(&node);
     let path_in_range = |path: i64| (0..world.paths.len() as i64).contains(&path);

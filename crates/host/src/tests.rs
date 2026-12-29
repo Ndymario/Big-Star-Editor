@@ -2063,6 +2063,37 @@ fn a_roms_goombatlas_world_maps_are_read_and_not_saved() {
     assert!(std::fs::read(&file).unwrap() == original);
 }
 
+/// A ROM with Goombatlas maps, named by `BIGSTAR_GOOMBATLAS_ROM`, brought into a real NCPatcher project, named by
+/// `BIGSTAR_WORLD_MAP_IMPORT_INTO` and changed where it lies, so a scratch copy: its world map module is turned on, the
+/// ROM's maps are read, saved into the module and read back the same. The build is run by hand. Skipped without both.
+#[test]
+fn goombatlas_world_maps_are_imported_into_a_real_project() {
+    let (Some(rom), Some(project)) = (std::env::var_os("BIGSTAR_GOOMBATLAS_ROM"), std::env::var_os("BIGSTAR_WORLD_MAP_IMPORT_INTO")) else { return };
+    let project = std::path::PathBuf::from(project);
+    let options = crate::HostOptions { mount_virtual_rom: false, ..crate::HostOptions::default() };
+    let mut session = Host::for_desktop_with_options(project.parent().unwrap(), options).unwrap().session();
+    session.handle(Request::OpenProject { path: project.file_name().unwrap().to_string_lossy().into_owned() }).unwrap();
+    session.handle(Request::GrowWorldMaps).unwrap();
+    let Response::WorldMaps(ours) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    let import = Request::ImportWorldMaps { path: rom.to_string_lossy().into_owned(), files: true };
+    let Response::ImportedWorldMaps { maps: theirs, files } = session.handle(import).unwrap() else { panic!() };
+    let said = logged(&mut session);
+    assert!(said.iter().any(|line| line.contains("made with Goombatlas")), "{said:#?}");
+    println!("{said:#?}");
+    let mut maps = ours.clone();
+    for (world, theirs) in maps.worlds.iter_mut().zip(&theirs.worlds) {
+        *world = bigstar_formats::WorldMap {
+            files: world.files.clone(),
+            marks: world.marks.clone(),
+            marks_late: world.marks_late.clone(),
+            ..theirs.clone()
+        };
+    }
+    session.handle(Request::WriteWorldMaps { maps: maps.clone() }).unwrap();
+    session.handle(Request::WriteFiles { files }).unwrap();
+    assert_eq!(session.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(maps));
+}
+
 /// A real NCPatcher project, named by `BIGSTAR_WORLD_MAP_PROJECT` and changed where it lies, so a scratch copy: its
 /// world map module is turned on, the maps read the same after it, and a node, a path and a route step are added.
 /// The build that proves the result is run by hand. Skipped without one.

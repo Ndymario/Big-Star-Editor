@@ -58,6 +58,7 @@ enum Pending {
     BannerWrite,
     WorldMaps,
     WorldMapsWrite,
+    WorldMapsImport,
     WorldMapsGrow,
     WorldMapsMore(bool),
     TilesetResources,
@@ -213,6 +214,8 @@ pub struct Session {
     /// The world maps, once asked for, and whether the last ones sent were written.
     pub world_maps: Option<bigstar_formats::WorldMaps>,
     pub world_maps_saved: bool,
+    /// Another ROM's world maps, read to be brought into the open ones, and the files that come with them.
+    pub world_maps_imported: Option<(bigstar_formats::WorldMaps, Vec<bigstar_protocol::FileWrite>)>,
     /// The host turned the project's world map module on.
     pub world_maps_grown: bool,
     /// The host added the world map module's save patch (`true`) or took it away.
@@ -289,6 +292,7 @@ impl Session {
             open_world: None,
             world_maps: None,
             world_maps_saved: false,
+            world_maps_imported: None,
             world_maps_grown: false,
             world_maps_more: None,
             project_epoch: 0,
@@ -674,6 +678,11 @@ impl Session {
         self.request(Request::SetWorldMapSavePatch { on }, Pending::WorldMapsMore(on));
     }
 
+    /// Asks for the world maps of the ROM at `path` on the host's machine; `world_maps_imported` holds them once read.
+    pub fn import_world_maps(&mut self, path: String, files: bool) {
+        self.request(Request::ImportWorldMaps { path, files }, Pending::WorldMapsImport);
+    }
+
     pub fn write_world_maps(&mut self, maps: bigstar_formats::WorldMaps) {
         self.request(Request::WriteWorldMaps { maps: Box::new(maps) }, Pending::WorldMapsWrite);
     }
@@ -901,6 +910,7 @@ impl Session {
             (Pending::Banner, Response::Banner { bytes, target }) => self.banner = Some((bytes, target)),
             (Pending::BannerWrite, Response::Done) => self.note_saved(),
             (Pending::WorldMaps, Response::WorldMaps(maps)) => self.world_maps = Some(*maps),
+            (Pending::WorldMapsImport, Response::ImportedWorldMaps { maps, files }) => self.world_maps_imported = Some((*maps, files)),
             (Pending::WorldMapsGrow, Response::Done) => self.world_maps_grown = true,
             (Pending::WorldMapsMore(on), Response::Done) => self.world_maps_more = Some(on),
             (Pending::WorldMapsWrite, Response::Done) => {
@@ -1054,6 +1064,7 @@ impl Session {
         self.open_world = None;
         self.world_maps = None;
         self.world_maps_saved = false;
+        self.world_maps_imported = None;
         self.world_maps_grown = false;
         self.world_maps_more = None;
         self.undownloaded = false;
