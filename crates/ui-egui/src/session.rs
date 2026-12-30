@@ -211,6 +211,8 @@ pub struct Session {
     pub build: BuildState,
     /// The level the host is playing, while it plays one.
     pub simulation: Option<Simulation>,
+    /// The game's screen is drawn in the level it plays rather than in the window.
+    pub simulation_pinned: bool,
     /// The project's NCPatcher configuration, once asked for before a build.
     pub build_config: Option<BuildConfigKind>,
     /// A legacy configuration was converted; the build it was converted for can start.
@@ -278,6 +280,7 @@ impl Session {
             tileset_resources: None,
             build: BuildState::default(),
             simulation: None,
+            simulation_pinned: false,
             build_config: None,
             migrated: false,
             log: Vec::new(),
@@ -581,6 +584,11 @@ impl Session {
         simulation.state = state;
         let Some(frame) = frame else { return };
         let (area, live) = simulation.take(frame);
+        // Between areas nothing is alive and the camera is nowhere. It stays where it was, for a screen pinned there.
+        if area.is_none() {
+            self.levels.values_mut().filter_map(|view| view.live.as_mut()).for_each(|live| live.actors.clear());
+            return;
+        }
         for view in self.levels.values_mut() {
             view.live = (Some(&view.snapshot.area) == area.as_ref()).then(|| live.clone());
         }

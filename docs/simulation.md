@@ -8,6 +8,11 @@ How a level gets into the game: the ROM boots to its title screen once, and the 
 level swaps in a ROM with every open level's bytes in it, restores that state, and asks the game for the level the way
 its world map does. `stub.s` is the only code added to the game, in memory only.
 
+**Pin to level** draws the game's screen in the level itself, where the game's camera is, instead of in the window. The
+level scrolls along while the screen has the keyboard. A click elsewhere, or Esc, stops that, so the level can be edited
+anywhere; a click on the game or **Go to the game** goes on. What is dragged or placed over the game shows through it.
+When the area Mario is in is not the document showing, the screen is in the window until it is.
+
 ## Editing while it plays
 
 An edit goes into the running game about a tenth of a second later, and the game plays on: Mario, the actors, broken

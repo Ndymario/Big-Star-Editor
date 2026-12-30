@@ -23,7 +23,7 @@ use crate::controls::{self, Button, Choice as _};
 use crate::i18n::tr;
 use crate::level_view::{Backgrounds, DsScreens, Gesture, Handle, Item, Kind, LevelView, TILE, fit_zoom, handle_centres, node_rect};
 use crate::properties::Tab;
-use crate::simulation::Live;
+use crate::simulation::{self, Live, Simulation};
 
 /// The textures the host has sent, uploaded the first time something draws them.
 #[derive(Default)]
@@ -208,7 +208,8 @@ impl Art<'_> {
     }
 }
 
-/// Draws the level and reacts to the pointer and keyboard. Returns the edits a finished gesture makes, in order.
+/// Draws the level and reacts to the pointer and keyboard. Returns the edits a finished gesture makes, in order. `game` is
+/// the simulation when its screen is pinned into the level it plays.
 pub fn show(
     ui: &mut Ui,
     view: &mut LevelView,
@@ -216,6 +217,7 @@ pub fn show(
     pool: &mut TexturePool,
     busy: bool,
     keyboard: bool,
+    game: Option<&mut Simulation>,
 ) -> CanvasOutput {
     toolbar(ui, view);
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -228,6 +230,17 @@ pub fn show(
     if view.needs_fit || (resized && !view.zoom_pinned) {
         view.fit(rect.size());
     }
+    let game = game.zip(view.live.as_ref().map(Live::camera_rect));
+    if let Some((game, camera)) = &game {
+        // A whole level fitted to the canvas leaves the game too small to play.
+        if !view.zoom_pinned {
+            view.zoom_about(simulation::SCALE, rect.min);
+        }
+        // The level scrolls by under a game that stays put, except under a drag, or while the person looks elsewhere.
+        if game.playing && matches!(view.gesture, None | Some(Gesture::Pan)) {
+            view.pan = camera.center().to_vec2() - rect.size() / view.zoom / 2.0;
+        }
+    }
 
     let mut out = CanvasOutput::default();
     pointer(ui, &response, view, busy, &mut out.edits);
@@ -238,13 +251,21 @@ pub fn show(
     let colors = Colors::of(ui.visuals());
     let painter = ui.painter_at(rect);
     let tilemap = view.tilemap();
-    let mut art = Art { ctx: ui.ctx(), store, pool };
+    let ctx = ui.ctx().clone();
+    let mut art = Art { ctx: &ctx, store, pool };
     let frame = Frame { origin: rect.min, pan: view.pan, zoom: view.zoom };
     painter.rect(rect, 0.0, colors.surface, Stroke::new(1.0, colors.frame), StrokeKind::Inside);
     draw_map(&painter, view, &tilemap, frame, &mut art, &colors, true);
     overlays(&painter, view, frame, &colors);
     if let Some(live) = &view.live {
         simulated(&painter, live, frame, &colors);
+    }
+    if let Some((game, camera)) = game {
+        ui.shrink_clip_rect(rect);
+        // What is being dragged or placed shows through.
+        let opacity = if matches!(view.gesture, None | Some(Gesture::Pan)) { 1.0 } else { 0.5 };
+        game.show_screen(ui, frame.rect(camera), opacity);
+        game.in_level = true;
     }
     if view.options.show_minimap {
         minimap(&painter, view, &tilemap, frame, &mut art, &colors);
@@ -1403,9 +1424,7 @@ const PLAYER_ACTOR: u16 = 21;
 
 /// What a simulation adds to the level: the game's camera, Mario, and whatever the game made without a level sprite.
 fn simulated(painter: &Painter, live: &Live, frame: Frame, colors: &Colors) {
-    let [left, top, width, height] = live.camera;
-    let camera = frame.rect(Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height)));
-    painter.rect_stroke(camera, 0.0, Stroke::new(2.0, colors.highlight), StrokeKind::Outside);
+    painter.rect_stroke(frame.rect(live.camera_rect()), 0.0, Stroke::new(2.0, colors.highlight), StrokeKind::Outside);
     // An actor at the very origin is one of the game's managers, which are nowhere.
     for actor in live.actors.iter().filter(|actor| actor.sprite.is_none() && actor.position != [0.0, 0.0]) {
         let player = actor.id == PLAYER_ACTOR;

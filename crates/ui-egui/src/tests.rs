@@ -3197,6 +3197,34 @@ fn a_simulated_level_shows_what_is_alive_until_it_is_closed() {
     assert_ne!(simulation.started, started, "given the edit");
     assert_eq!(simulation.state, bigstar_protocol::SimulationState::Running, "and never stopped for it");
 
+    // Pinned, the screen is where the camera is in the level, which keeps it in the middle while it is played.
+    harness.get_by_label("Pin to level").click();
+    harness.run_steps(6);
+    let level = view(&harness);
+    let screen = harness.get_by_label("Game screen").rect();
+    let camera = level.live.as_ref().unwrap().camera_rect();
+    assert_eq!(level.zoom, crate::simulation::SCALE, "a fitted level comes closer");
+    assert!((screen.center() - level.canvas.center()).length() < 1.0, "{screen} in {}", level.canvas);
+    assert!((screen.size() - camera.size() * level.zoom).length() < 1.0);
+    // A click elsewhere is an edit's: the level stays where the person takes it, until the game is gone back to.
+    let aside = level.canvas.left_bottom() + Vec2::new(20.0, -20.0);
+    harness.hover_at(aside);
+    harness.drag_at(aside);
+    harness.drop_at(aside);
+    harness.run_steps(3);
+    harness.state_mut().session_mut().unwrap().level_mut().unwrap().pan.x += 500.0;
+    harness.run_steps(3);
+    let aside = harness.get_by_label("Game screen").rect();
+    assert!(aside.center().x < screen.center().x - 500.0, "{aside} was {screen}");
+    harness.get_by_label("Go to the game").click();
+    harness.run_steps(4);
+    assert!((harness.get_by_label("Game screen").rect().center() - screen.center()).length() < 1.0);
+    harness.get_by_label("Pin to level").click();
+    harness.run_steps(3);
+    assert!(!harness.state_mut().session_mut().unwrap().simulation_pinned);
+    harness.get_by_label("Game screen");
+
+    let session = harness.state_mut().session_mut().unwrap();
     let level = session.active.unwrap();
     session.close_level(level);
     assert!(session.simulation.is_none());

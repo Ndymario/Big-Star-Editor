@@ -815,6 +815,9 @@ impl BigStarApp {
         {
             ctx.request_repaint();
         }
+        if let Some(simulation) = self.session.as_mut().and_then(|session| session.simulation.as_mut()) {
+            simulation.upload(ctx);
+        }
         if self.awaiting_theme
             && let Some(picked) = self.services.take_picked_file()
         {

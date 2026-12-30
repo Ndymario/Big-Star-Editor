@@ -784,7 +784,8 @@ fn document(ui: &mut Ui, session: &mut Session, pool: &mut TexturePool, level: L
         ui.weak(tr!("workspace.this_level_is_no_longer_open"));
         return;
     };
-    let out = canvas::show(ui, view, &session.textures, pool, busy, keyboard);
+    let game = session.simulation.as_mut().filter(|_| session.simulation_pinned);
+    let out = canvas::show(ui, view, &session.textures, pool, busy, keyboard, game);
     for edit in out.edits {
         session.edit_level(level, edit);
     }
