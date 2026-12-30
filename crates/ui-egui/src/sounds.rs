@@ -17,6 +17,7 @@ use crate::icons;
 use crate::services::{Services, SoundOutput};
 use crate::session::Session;
 use crate::sound_edits::{ArchiveDoc, Import, ImportChoice, MemoryReport, bytes, encoding_name};
+use crate::sound_midi::{MidiImport, export_midi};
 use crate::theme::Tokens;
 
 /// The game's sound archives: its own, and the one of its minigames.
@@ -198,6 +199,8 @@ struct SoundDoc {
     muted: u16,
     solo: u16,
     repeat: bool,
+    /// What the MIDI file just written leaves out.
+    left_out: Option<String>,
     /// Why nothing is heard, when the device says so.
     problem: Option<String>,
 }
@@ -214,6 +217,7 @@ impl SoundDoc {
             muted: 0,
             solo: 0,
             repeat: true,
+            left_out: None,
             problem: None,
         };
         doc.load(archive);
@@ -275,14 +279,36 @@ impl SoundDoc {
     }
 }
 
+/// A file on its way into an archive.
+enum Incoming {
+    Sample(Import),
+    Midi(MidiImport),
+}
+
+impl Incoming {
+    fn archive(&mut self, edited: &ArchiveDoc) -> Option<&Arc<SoundArchive>> {
+        match self {
+            Self::Sample(import) => import.archive(edited),
+            Self::Midi(import) => import.archive(edited),
+        }
+    }
+
+    fn apply(self, edited: &mut ArchiveDoc) {
+        match self {
+            Self::Sample(import) => import.apply(edited),
+            Self::Midi(import) => import.apply(edited),
+        }
+    }
+}
+
 /// The document that plays and edits a sound, the archives it edits, and the device it plays on.
 #[derive(Default)]
 pub struct SoundPlayer {
     doc: Option<SoundDoc>,
     /// Of [`ARCHIVES`], with what is edited in them.
     archives: [Option<ArchiveDoc>; ARCHIVES.len()],
-    /// A file about to take the place of the sample `doc` shows, which is heard from it meanwhile.
-    import: Option<Import>,
+    /// A file about to take the place of the sound `doc` shows, which is heard from it meanwhile.
+    import: Option<Incoming>,
     /// Why a file could not, or an edit could not be made.
     refused: Option<String>,
     /// Waiting for a browser's file picker.
@@ -426,7 +452,7 @@ impl SoundPlayer {
             self.awaiting_file = false;
             take_file(edited, doc.sound.id, picked, &mut self.import, &mut self.refused);
         }
-        let measured = doc.sample.is_some() || edited.edited();
+        let measured = doc.sample.is_some() || edited.edited() || self.import.is_some();
         if measured {
             session.request_level_sounds();
             self.memory = Some(MemoryReport::of(self.memory.take(), index, &doc.archive, session.level_sounds.as_ref()));
@@ -445,9 +471,17 @@ impl SoundPlayer {
                 Ok((_, timeline)) => {
                     let timeline = *timeline;
                     let volume = self.volume.get_or_insert(0.5);
-                    transport(ui, doc, timeline, &mut self.output, volume, &mut play, session, services);
+                    replace = transport(ui, doc, timeline, &mut self.output, volume, &mut play, session, services);
                     if let Some(problem) = &doc.problem {
                         controls::error_text(ui, problem);
+                    }
+                    if let Some(left_out) = &doc.left_out {
+                        controls::warning_text(ui, left_out);
+                    }
+                    // By the button that asked for it: below the tracks and the facts it would open out of sight.
+                    if let Some(Incoming::Midi(import)) = &mut self.import {
+                        ui.add_space(8.0);
+                        decision = import.ui(ui, edited, timeline);
                     }
                     ui.add_space(8.0);
                     let playing = self.output.is_some();
@@ -476,7 +510,7 @@ impl SoundPlayer {
                 ui.add_space(8.0);
                 controls::error_text(ui, refused);
             }
-            if let Some(import) = &mut self.import {
+            if let Some(Incoming::Sample(import)) = &mut self.import {
                 ui.add_space(8.0);
                 decision = import.ui(ui, edited);
             }
@@ -502,9 +536,11 @@ impl SoundPlayer {
             None => {}
         }
         if replace {
-            match services.open_file(tr!("sounds.replace.pick"), &["wav"]) {
+            let (title, kinds): (_, &[&str]) =
+                if doc.sample.is_some() { (tr!("sounds.replace.pick"), &["wav"]) } else { (tr!("sounds.midi.pick"), &["mid", "midi", "rmi"]) };
+            match services.open_file(title, kinds) {
                 Some(picked) => take_file(edited, doc.sound.id, picked, &mut self.import, &mut self.refused),
-                None => self.awaiting_file = services.pick_file_later(&["wav"]),
+                None => self.awaiting_file = services.pick_file_later(kinds),
             }
         }
         if play {
@@ -516,16 +552,30 @@ impl SoundPlayer {
     }
 }
 
-/// Offers a file the person chose in the place of the sample shown.
-fn take_file(edited: &ArchiveDoc, id: SoundId, picked: Result<(String, Vec<u8>), String>, import: &mut Option<Import>, refused: &mut Option<String>) {
-    let SoundId::Sample { archive, index } = id else { return };
+/// Offers a file the person chose in the place of the sound shown.
+fn take_file(
+    edited: &ArchiveDoc,
+    id: SoundId,
+    picked: Result<(String, Vec<u8>), String>,
+    import: &mut Option<Incoming>,
+    refused: &mut Option<String>,
+) {
     let made = picked.and_then(|(name, bytes)| {
-        Import::new(edited, archive, index, name.clone(), &bytes).map_err(|problem| tr!("sounds.replace.refused", name, problem))
+        let import = match id {
+            SoundId::Sample { archive, index } => Import::new(edited, archive, index, name.clone(), &bytes).map(Incoming::Sample),
+            _ => MidiImport::new(edited, id, name.clone(), &bytes).map(Incoming::Midi),
+        };
+        import.map_err(|problem| tr!("sounds.replace.refused", name, problem))
     });
     match made {
         Ok(made) => (*import, *refused) = (Some(made), None),
         Err(problem) => *refused = Some(problem),
     }
+}
+
+/// A name for a file, of a sound's own.
+pub fn file_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect()
 }
 
 /// Minutes, seconds and tenths: a sound effect can be shorter than a second.
@@ -544,9 +594,10 @@ fn transport(
     play: &mut bool,
     session: &mut Session,
     services: &dyn Services,
-) {
+) -> bool {
+    let mut replace = false;
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if output.is_some() {
             if Button::new(tr!("sounds.pause")).with_icon(icons::PAUSE).primary().show(ui).clicked() {
                 *output = None;
@@ -578,11 +629,21 @@ fn transport(
                 _ => doc.with(|playing| playing.playback.clone()).map(|playback| playback.wav()),
             };
             if let Some(wav) = wav {
-                let name: String = symbol(&doc.archive, doc.sound.id).chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+                let name = file_name(&symbol(&doc.archive, doc.sound.id));
                 if let Err(error) = services.save_file(tr!("sounds.export"), &format!("{name}.wav"), "wav", &wav) {
                     session.report(error);
                 }
             }
+        }
+        if doc.sample.is_none() {
+            let export = Button::new(tr!("sounds.midi.export")).with_icon(icons::SAVE).show(ui).on_hover_text(tr!("sounds.midi.export_hint"));
+            if export.clicked() {
+                match export_midi(&doc.archive, doc.sound.id, &symbol(&doc.archive, doc.sound.id), services) {
+                    Ok(left_out) => doc.left_out = left_out,
+                    Err(error) => session.report(error),
+                }
+            }
+            replace = Button::new(tr!("sounds.midi.button")).with_icon(icons::FOLDER).show(ui).on_hover_text(tr!("sounds.midi.hint")).clicked();
         }
     });
     ui.add_space(4.0);
@@ -605,6 +666,7 @@ fn transport(
         }
         ui.weak(format!("{:.0}%", *volume * 100.0));
     });
+    replace
 }
 
 /// A line for each track the sound uses: how loud it is now, and whether it is heard.

@@ -81,6 +81,42 @@ impl SoundEdits {
     }
 }
 
+impl SoundEdits {
+    /// Puts what `make` writes in the place of a song's or an effect's commands. Offsets in them count from where a
+    /// file's commands start, and `make` is told how far from there its own will be. Songs that share a file with this
+    /// one change with it: see [`SoundArchive::songs_with`].
+    pub fn replace_sequence(&mut self, original: &SoundArchive, id: SoundId, make: impl FnOnce(usize) -> Vec<u8>) -> Result<()> {
+        let (file, mut bytes) = match id {
+            SoundId::Sequence(index) => {
+                let file = original.sequences.get(index).and_then(Option::as_ref).ok_or_else(|| missing("sequence", index))?.file;
+                let mut bytes = self.file(original, file)?.get(..0x1c).ok_or_else(|| missing("sequence", index))?.to_vec();
+                bytes.extend(make(0));
+                (file, bytes)
+            }
+            SoundId::Effect { set, index } => {
+                original.effect(set, index).ok_or_else(|| missing("sound effect", index))?;
+                let file = original.sets.get(set).and_then(Option::as_ref).ok_or_else(|| missing("set", set))?.file;
+                let mut bytes = self.file(original, file)?.to_vec();
+                // shortcut: the old commands stay, since others in the set may use them; an effect replaced over and
+                // over grows its set by a little each time. Worth tidying if sets ever come near the memory's end.
+                bytes.resize(bytes.len().next_multiple_of(4), 0);
+                let at = bytes.len().checked_sub(LittleEndianReader::new(&bytes).u32(0x18)? as usize).ok_or_else(|| missing("set", set))?;
+                put(&mut bytes, 0x20 + index * 12, &(at as u32).to_le_bytes())?;
+                bytes.extend(make(at));
+                (file, bytes)
+            }
+            SoundId::Sample { .. } => return Err(Error::new(ErrorCode::InvalidArgument, "a sample has no commands")),
+        };
+        if bytes.len() >= 1 << 24 {
+            return Err(Error::new(ErrorCode::OutOfBounds, "the sequence is longer than one can be"));
+        }
+        let size = bytes.len() as u32;
+        put(&mut bytes, 8, &size.to_le_bytes())?;
+        put(&mut bytes, 0x14, &(size - 16).to_le_bytes())?;
+        self.put_file(original, file, bytes)
+    }
+}
+
 /// A wave archive with one sample changed: the samples again, one after another in their order.
 pub(crate) fn replace_sample(file: &[u8], index: usize, sample: &[u8]) -> Result<Vec<u8>> {
     wave_info(sample, 0)?;
@@ -178,6 +214,13 @@ impl SoundArchive {
             bytes = replace_file(&bytes, *file as usize, data)?;
         }
         parse_sound_archive(bytes)
+    }
+
+    /// The other songs that have the same commands as this one, being the same file.
+    pub fn songs_with(&self, id: SoundId) -> Vec<usize> {
+        let file = |index: usize| Some(self.sequences.get(index)?.as_ref()?.file);
+        let SoundId::Sequence(index) = id else { return Vec::new() };
+        (0..self.sequences.len()).filter(|other| *other != index && file(*other).is_some() && file(*other) == file(index)).collect()
     }
 
     /// What plays each sample of a wave archive: the sample, the bank and the instrument's number in it.

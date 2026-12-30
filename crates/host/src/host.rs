@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bigstar_core::{Error, ErrorCode, Result, read_file, read_file_prefix, write_file_atomically};
-use bigstar_formats::{AreaSounds, decompress_blz_overlay};
+use bigstar_formats::{AreaSounds, decompress_blz_overlay, is_sound_archive};
 use bigstar_level::{
     EditableLevel, LevelEntityInsertions, LevelPackage, LevelRecoverySnapshot, ModuleDataCatalog, decode_level_recovery, encode_level_recovery,
 };
@@ -1233,6 +1233,11 @@ impl Shared {
         }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|_| Error::new(ErrorCode::IoError, "could not create module target directory"))?;
+        }
+        // Of all a module's files only sounds are backed up so far: they are edited here in place, not just swapped.
+        if is_sound_archive(bytes) && target.is_file() {
+            back_up(&open.directory, "sounds", &[(target.clone(), Vec::new())])?;
+            prune_patch_backups(&open.directory, open_backups_kept(&open.settings));
         }
         write_file_atomically(&target, bytes)?;
         Ok(Written::Wrote(module.key))

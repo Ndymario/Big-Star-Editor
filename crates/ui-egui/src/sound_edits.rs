@@ -109,7 +109,7 @@ impl ArchiveDoc {
         Ok(())
     }
 
-    fn with_change(
+    pub fn with_change(
         &self,
         change: impl FnOnce(&mut SoundEdits, &SoundArchive) -> bigstar_core::Result<()>,
     ) -> Result<(SoundEdits, Arc<SoundArchive>), String> {
@@ -125,10 +125,11 @@ impl ArchiveDoc {
         self.change(|edits, base| edits.set_settings(base, id, settings))
     }
 
-    fn take(&mut self, edits: SoundEdits, archive: Arc<SoundArchive>) {
+    /// Takes what [`Self::with_change`] made, as one step to undo.
+    pub fn take(&mut self, step: &'static str, (edits, archive): (SoundEdits, Arc<SoundArchive>)) {
         let before = std::mem::replace(&mut self.edits, edits);
         self.current = archive;
-        self.history.record(tr!("sounds.step.sample"), before, &self.edits);
+        self.history.record(step, before, &self.edits);
     }
 }
 
@@ -258,8 +259,8 @@ impl Import {
     }
 
     pub fn apply(self, doc: &mut ArchiveDoc) {
-        if let Ok((edits, archive)) = self.made {
-            doc.take(edits, archive);
+        if let Ok(made) = self.made {
+            doc.take(tr!("sounds.step.sample"), made);
         }
     }
 

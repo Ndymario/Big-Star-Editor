@@ -2310,6 +2310,33 @@ fn the_sound_tab_edits_the_archive() {
     }
     assert_eq!(volume(&edited(&harness)), 90);
 
+    // Out as MIDI and back in, played by an instrument the bank does not have until one is chosen that it does.
+    let commands = |archive: &bigstar_formats::SoundArchive| archive.file(archive.sequences[2].as_ref().unwrap().file).unwrap().to_vec();
+    press(&mut harness, "Export MIDI…");
+    let (name, midi) = shelf.lock().unwrap().saved.pop().unwrap();
+    assert_eq!(name, "BGM_FANFARE.mid");
+    shelf.lock().unwrap().to_open.push_back(("bad.mid".to_owned(), midi[..midi.len() - 9].to_vec()));
+    press(&mut harness, "Replace with MIDI…");
+    harness.get_by_label("bad.mid cannot be used: it is damaged or cut short.");
+    let program = midi.windows(2).position(|pair| pair == [0xc0, 0]).unwrap();
+    let mut other = midi.clone();
+    other[program + 1] = 77;
+    shelf.lock().unwrap().to_open.push_back(("other.mid".to_owned(), other));
+    press(&mut harness, "Replace with MIDI…");
+    harness.get_by_label("Not in this bank: silent");
+    harness.get_by_label_contains("It has no bah points");
+    press(&mut harness, "Cancel");
+    shelf.lock().unwrap().to_open.push_back(("tune.mid".to_owned(), midi));
+    press(&mut harness, "Replace with MIDI…");
+    assert!(harness.query_by_label("Not in this bank: silent").is_none());
+    assert_eq!(commands(&edited(&harness)), commands(&original), "not an edit until it is applied");
+    press(&mut harness, "Apply");
+    assert_ne!(commands(&edited(&harness)), commands(&original));
+    assert_eq!(volume(&edited(&harness)), 90);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_ok();
+    assert_eq!((commands(&edited(&harness)), volume(&edited(&harness))), (commands(&original), 90));
+
     // Closing asks; staying keeps it all.
     harness.state_mut().workspace.sounds.asking_close = true;
     harness.run_ok();

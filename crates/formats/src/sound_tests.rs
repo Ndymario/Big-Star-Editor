@@ -7,6 +7,7 @@ use bigstar_core::LittleEndianReader;
 use super::*;
 use crate::sound_archive::offsets;
 use crate::sound_edit::{replace_file, replace_sample};
+use crate::synth::{Cue, Trace, trace};
 use crate::wav::write_wav;
 
 fn words(values: &[u32]) -> Vec<u8> {
@@ -484,5 +485,229 @@ fn a_real_roms_sounds_all_play() {
             hear(&mut playback, 0.5).iter().all(|sample| *sample == 0.0)
         });
         assert!(ids.len() == sounds && silent.count() < sounds / 5, "{name}");
+    }
+}
+
+/// What a sequence does, track by track, without the commands that change nothing and in one order within a tick.
+fn deeds(trace: &Trace) -> Vec<(usize, u64, String)> {
+    let mut state = std::collections::HashMap::new();
+    let mut deeds = Vec::new();
+    for traced in &trace.cues {
+        let deed = match traced.cue {
+            Cue::Note { velocity: 0, .. } | Cue::End => continue,
+            // An instrument counts where it plays.
+            Cue::Set { command: 0x81, value } => {
+                state.insert((traced.track, 0x81), value);
+                continue;
+            }
+            Cue::Set { command, value } => {
+                let default = match command {
+                    0xc0 | 0xc6 => 64,
+                    0xc1 | 0xc2 | 0xd5 => 127,
+                    0xc5 => 2,
+                    0xcb => 16,
+                    0xcd => 1,
+                    0xd0..=0xd3 => 255,
+                    0xe1 => 120,
+                    0xc9 => -1,
+                    _ => 0,
+                };
+                // The tempo is every track's.
+                let key = (if command == 0xe1 { 0 } else { traced.track }, command);
+                let value = if command == 0xce { i32::from(value != 0) } else { value };
+                if state.insert(key, value).unwrap_or(default) == value && command != 0xc9 {
+                    continue;
+                }
+                if command == 0xc9 {
+                    state.insert((traced.track, 0xce), 1);
+                }
+                format!("set {command:x} {value}")
+            }
+            Cue::Variable { variable, value } => format!("variable {variable} {value}"),
+            Cue::Note { key, velocity, length } => {
+                format!("note {key} {velocity} {length} by {}", state.get(&(traced.track, 0x81)).copied().unwrap_or(0))
+            }
+        };
+        deeds.push((if deed.starts_with("set e1") { 0 } else { traced.track }, traced.tick, deed));
+    }
+    deeds.sort();
+    deeds
+}
+
+/// A sound out to MIDI and back in its own place, with the instruments it had.
+fn there_and_back(archive: &SoundArchive, id: SoundId) -> (MidiExport, MidiSong, SoundArchive) {
+    let export = archive.song(id).unwrap().midi("name");
+    let song = parse_midi_song(&export.bytes).unwrap();
+    let choice = MidiChoice { instruments: song.programs.iter().map(|program| program.number).collect(), looped: song.looped };
+    let mut edits = SoundEdits::default();
+    edits.replace_sequence(archive, id, |base| song.encode(&choice, base)).unwrap();
+    (export, song, archive.edited(&edits).unwrap())
+}
+
+/// Everything of a sound comes back from MIDI: its notes, tempo, instruments, signals to the game and loop.
+#[test]
+fn a_real_roms_songs_come_back_from_midi() {
+    let Some(archives) = real_archives() else { return };
+    let (mut songs, mut effects, mut tied, mut silent) = (0, 0, 0, 0);
+    for (_, archive) in &archives {
+        for id in archive.sounds() {
+            let before = trace(Arc::new(archive.song(id).unwrap()));
+            if parse_midi_song(&archive.song(id).unwrap().midi("").bytes) == Err(MidiProblem::Empty) {
+                silent += 1;
+                continue;
+            }
+            let (_, _, edited) = there_and_back(archive, id);
+            let after = trace(Arc::new(edited.song(id).unwrap()));
+            let same = deeds(&before) == deeds(&after);
+            let first = |trace: &Trace| trace.loops.iter().flatten().next().copied();
+            if matches!(id, SoundId::Sequence(_)) {
+                assert!(same && first(&before) == first(&after), "{id:?}");
+                songs += 1;
+            } else {
+                effects += usize::from(same);
+                // Notes tied across the turn of the loop overlap by a tick.
+                tied += usize::from(!same);
+            }
+        }
+    }
+    assert_eq!((songs, effects, tied, silent), (85, 1020, 5, 46));
+}
+
+/// A MIDI file of `format`, with the bytes of each track.
+fn smf(format: u16, division: u16, tracks: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = b"MThd\0\0\0\x06".to_vec();
+    [format, tracks.len() as u16, division].iter().for_each(|word| bytes.extend(word.to_be_bytes()));
+    for track in tracks {
+        bytes.extend(b"MTrk");
+        bytes.extend((track.len() as u32 + 4).to_be_bytes());
+        bytes.extend([*track, &[0, 0xff, 0x2f, 0]].concat());
+    }
+    bytes
+}
+
+/// A MIDI file in the place of the demo archive's last song, and what that then does.
+fn imported(midi: &[u8], looped: Option<(u32, u32)>) -> (MidiSong, Vec<(usize, u64, String)>, SoundArchive) {
+    let archive = parse_sound_archive(demo()).unwrap();
+    let song = parse_midi_song(midi).unwrap();
+    let choice = MidiChoice { instruments: vec![0; song.programs.len()], looped: looped.or(song.looped) };
+    let mut edits = SoundEdits::default();
+    edits.replace_sequence(&archive, SoundId::Sequence(2), |base| song.encode(&choice, base)).unwrap();
+    let edited = archive.edited(&edits).unwrap();
+    let deeds = deeds(&trace(Arc::new(edited.song(SoundId::Sequence(2)).unwrap())));
+    (song, deeds, edited)
+}
+
+fn deed(track: usize, tick: u64, deed: &str) -> (usize, u64, String) {
+    (track, tick, deed.to_owned())
+}
+
+#[test]
+fn a_midi_file_of_someone_elses_becomes_a_song() {
+    // Format 0 at 96 to a beat: 90 beats a minute, a pedal held over two notes that overlap, a note of no length, all
+    // in running status.
+    let format_0 = smf(
+        0,
+        96,
+        &[&[
+            0, 0xff, 0x51, 3, 0x0a, 0x2c, 0x2b, 0, 0xc0, 0, 0, 0xb0, 64, 127, 0, 0x90, 60, 100, 48, 60, 90, 48, 60, 0, 0, 60, 0, 96, 0xb0, 64, 0, 0,
+            0x90, 64, 80, 0, 64, 0,
+        ]],
+    );
+    let (song, deeds, _) = imported(&format_0, None);
+    assert_eq!((song.format, song.notes, song.most, song.looped, song.bahs), (0, 3, 2, None, 0));
+    let wanted = [
+        deed(0, 0, "note 60 100 96 by 0"),
+        deed(0, 0, "set c1 100"),
+        deed(0, 0, "set e1 90"),
+        deed(0, 24, "note 60 90 72 by 0"),
+        deed(0, 96, "note 64 80 1 by 0"),
+    ];
+    assert_eq!(deeds, wanted);
+
+    // Format 1 at 480 to a beat: drums on the tenth channel, a signal to the enemies, a bend with its range, and a loop
+    // of the second beat, which sets the volume anew.
+    let conductor = [&[0x83, 0x60, 0xff, 6, 9][..], b"loopStart", &[0x83, 0x60, 0xff, 6, 7], b"loopEnd"].concat();
+    let drums = [0, 0x99, 36, 127, 0x83, 0x60, 0x89, 36, 0, 0, 0xb9, 18, 1];
+    let lead = [
+        0, 0xb1, 101, 0, 0, 100, 0, 0, 6, 12, 0, 7, 90, 0, 0x91, 72, 64, 0x81, 0x70, 0xe1, 0, 0x60, 0x81, 0x70, 0x81, 72, 64, 0, 0x91, 74, 64, 10,
+        0xb1, 7, 30, 0x83, 0x56, 0x81, 74, 0,
+    ];
+    let format_1 = smf(1, 480, &[&conductor, &drums, &lead]);
+    let (song, deeds, _) = imported(&format_1, None);
+    assert_eq!((song.format, song.notes, song.looped, song.bahs), (1, 3, Some((48, 96)), 1));
+    assert!(song.programs.iter().any(|program| program.drums && program.keys.get(&36) == Some(&1)));
+    let wanted = [
+        deed(1, 0, "note 72 64 48 by 0"),
+        deed(1, 0, "set c1 90"),
+        deed(1, 0, "set c5 12"),
+        deed(1, 24, "set c4 64"),
+        deed(1, 48, "note 74 64 48 by 0"),
+        deed(1, 49, "set c1 30"),
+        deed(9, 0, "note 36 127 48 by 0"),
+        deed(9, 0, "set c1 100"),
+        deed(9, 48, "variable 2 1"),
+    ];
+    assert_eq!(deeds, wanted);
+    // Coming round, the volume is back at what it was: it is set again at the start of the loop.
+    let (_, deeds, archive) = imported(&format_1, Some((0, 96)));
+    assert_eq!(deeds.iter().filter(|(_, _, deed)| deed == "set c1 90").count(), 1);
+    let round = trace(Arc::new(archive.song(SoundId::Sequence(2)).unwrap()));
+    assert_eq!((round.loops[1], round.end), (Some((0, 96)), 96));
+
+    // Twenty square waves at once are fourteen more than the DS has channels for.
+    let chord: Vec<u8> = (40..60).flat_map(|key| [0, 0x90, key, 100]).chain([48]).chain((40..60).flat_map(|key| [0x80, key, 0, 0])).collect();
+    let (song, _, archive) = imported(&smf(0, 48, &[&chord[..chord.len() - 1]]), None);
+    assert_eq!((song.most, SoundPlayback::new(Arc::new(archive.song(SoundId::Sequence(2)).unwrap())).timeline().crowded), (20, 14));
+
+    // A second port has sixteen channels more, and there are but sixteen tracks.
+    let port = |port: u8| -> Vec<u8> {
+        let notes = (0..10).flat_map(|channel| [0, 0x90 | channel, 60, 100]);
+        [0, 0xff, 0x21, 1, port].into_iter().chain(notes).collect()
+    };
+    let (song, deeds, _) = imported(&smf(1, 48, &[&port(0), &port(1)]), None);
+    assert_eq!((song.notes, song.channels_left_out), (20, 4));
+    assert_eq!(deeds.iter().filter(|(_, _, deed)| deed.starts_with("note")).count(), 16);
+}
+
+#[test]
+fn a_song_goes_out_as_midi_and_comes_back() {
+    let archive = parse_sound_archive(demo()).unwrap();
+    for id in archive.sounds() {
+        let before = trace(Arc::new(archive.song(id).unwrap()));
+        let (_, _, edited) = there_and_back(&archive, id);
+        let after = trace(Arc::new(edited.song(id).unwrap()));
+        assert_eq!((deeds(&before), before.loops[0]), (deeds(&after), after.loops[0]), "{id:?}");
+        for other in archive.sounds().into_iter().filter(|other| *other != id) {
+            let of = |archive: &SoundArchive| deeds(&trace(Arc::new(archive.song(other).unwrap())));
+            assert_eq!(of(&archive), of(&edited), "{other:?} after {id:?}");
+        }
+    }
+}
+
+#[test]
+fn a_file_that_is_no_usable_midi_says_so() {
+    assert_eq!(parse_midi_song(b"RIFF"), Err(MidiProblem::NotMidi));
+    let good = smf(1, 480, &[&[0, 0x90, 60, 100, 0x83, 0x60, 60, 0]]);
+    let mut separate = good.clone();
+    separate[9] = 2;
+    assert_eq!(parse_midi_song(&separate), Err(MidiProblem::Separate));
+    assert_eq!(parse_midi_song(&good[..good.len() - 6]), Err(MidiProblem::Damaged));
+    assert_eq!(parse_midi_song(&smf(0, 480, &[&[0, 60, 100]])), Err(MidiProblem::Damaged));
+    assert_eq!(parse_midi_song(&smf(0, 480, &[&[]])), Err(MidiProblem::Empty));
+    let far: Vec<u8> = (0..200).flat_map(|_| [0xff, 0xff, 0xff, 0x7f, 0x90, 60, 100]).collect();
+    assert_eq!(parse_midi_song(&smf(0, 1, &[&far])), Err(MidiProblem::TooLong));
+    // Whatever is wrong with one, it is refused or played, and nothing worse.
+    let archive = parse_sound_archive(demo()).unwrap();
+    let export = archive.song(SoundId::Sequence(0)).unwrap().midi("name").bytes;
+    for at in 0..export.len() {
+        for value in [0, 0x7f, 0x80, 0xff] {
+            let mut broken = export.clone();
+            broken[at] = value;
+            if let Ok(song) = parse_midi_song(&broken) {
+                let _ = song.encode(&MidiChoice { instruments: Vec::new(), looped: Some((5, 3)) }, 0);
+                let _ = song.encode(&MidiChoice { instruments: Vec::new(), looped: song.looped }, 0);
+            }
+        }
+        let _ = parse_midi_song(&export[..at]);
     }
 }

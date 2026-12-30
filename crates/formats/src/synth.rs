@@ -177,6 +177,8 @@ struct Channel {
     base_key: u8,
     velocity: u8,
     pan: i32,
+    /// Where the note it plays is in the trace, if one is kept.
+    note: usize,
     /// Ticks left, or `None` until its sample or its track ends.
     length: Option<u32>,
     sweep: i64,
@@ -282,6 +284,65 @@ pub struct SoundTimeline {
     pub ending: SoundEnding,
     /// The tracks it uses, a bit each.
     pub tracks: u16,
+    /// Notes that were not heard, or were cut short, because no channel was left for them.
+    pub crowded: usize,
+}
+
+/// What a track of a sequence does, once its calls, loops, variables and chances are played out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cue {
+    /// The key is as heard, after any transposition. The length is in ticks.
+    Note {
+        key: u8,
+        velocity: u8,
+        length: u32,
+    },
+    /// A command with a number, which stays until the next one of its kind.
+    Set {
+        command: u8,
+        value: i32,
+    },
+    /// What a variable becomes. The game can read these: enemies step to the music by them.
+    Variable {
+        variable: u8,
+        value: i16,
+    },
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Traced {
+    pub tick: u64,
+    pub track: usize,
+    pub cue: Cue,
+}
+
+/// A sequence played out, 48 ticks to a beat.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Trace {
+    pub cues: Vec<Traced>,
+    /// Where each track that repeats goes back to, and from where.
+    pub loops: [Option<(u64, u64)>; SOUND_TRACKS],
+    pub end: u64,
+    pub ending: Option<SoundEnding>,
+    /// Tracks repeat at different places, and not all of that is here.
+    pub uneven: bool,
+    /// Something is left to chance, or depends on a variable, or on one that only the game sets.
+    pub random: bool,
+    pub conditional: bool,
+    pub from_game: bool,
+    /// Notes that last as long as their sample rather than for a length of their own.
+    pub held: usize,
+    /// Of those, the ones still sounding.
+    holding: Vec<usize>,
+}
+
+/// When a command was last reached, and the variables as they were.
+#[derive(Debug, Clone, Copy)]
+struct Visit {
+    step: u64,
+    tick: u64,
+    variables: [i16; 32],
 }
 
 #[derive(Debug, Clone)]
@@ -297,10 +358,14 @@ struct Synth {
     /// Clock cycles until the next step.
     until_step: u32,
     steps: u64,
+    ticks: u64,
     muted: u16,
-    /// When each command was first reached, by track, while a sound is followed to its end; and the latest loop's start.
-    visits: Option<HashMap<(usize, usize), u64>>,
+    crowded: usize,
+    /// When each command was reached, by track, while a sound is followed to its end; and the latest loop's start.
+    visits: Option<HashMap<(usize, usize), Visit>>,
     repeats: Option<u64>,
+    /// What the tracks do, when that is asked for.
+    trace: Option<Trace>,
 }
 
 impl Synth {
@@ -320,9 +385,12 @@ impl Synth {
             random: 0x1234_5678,
             until_step: 0,
             steps: 0,
+            ticks: 0,
             muted: 0,
+            crowded: 0,
             visits: None,
             repeats: None,
+            trace: None,
         }
     }
 
@@ -343,10 +411,32 @@ impl Synth {
             for index in 0..SOUND_TRACKS {
                 self.tick(index);
             }
+            self.ticks += 1;
         }
         self.tempo_left += u32::from(self.tempo);
         self.update_channels();
         self.steps += 1;
+    }
+
+    fn cue(&mut self, track: usize, cue: Cue) {
+        let tick = self.ticks;
+        if let Some(trace) = &mut self.trace {
+            trace.cues.push(Traced { tick, track, cue });
+        }
+    }
+
+    /// Gives the notes without a length the one they turn out to have, once they are let go of.
+    fn measure_held(&mut self) {
+        let sounding: Vec<usize> =
+            self.channels.iter().flatten().filter(|channel| channel.stage != Stage::Release).map(|channel| channel.note).collect();
+        let Some(trace) = &mut self.trace else { return };
+        let (holding, over): (Vec<_>, Vec<_>) = std::mem::take(&mut trace.holding).into_iter().partition(|note| sounding.contains(note));
+        trace.holding = holding;
+        for note in over {
+            if let Some(Traced { tick, cue: Cue::Note { length, .. }, .. }) = trace.cues.get_mut(note) {
+                *length = self.ticks.saturating_sub(*tick).max(1) as u32;
+            }
+        }
     }
 
     fn channels_of(&mut self, track: usize) -> impl Iterator<Item = &mut Channel> {
@@ -370,6 +460,7 @@ impl Synth {
             }
             if ran == COMMAND_LIMIT || self.run(index, &mut track).is_none() {
                 (track.allocated, track.running, track.covered) = (false, false, true);
+                self.cue(index, Cue::End);
                 self.channels_of(index).for_each(Channel::let_go);
                 break;
             }
@@ -406,12 +497,16 @@ impl Synth {
         Some(value)
     }
 
-    /// A loop came round to `start`.
-    fn repeat(&mut self, index: usize, track: &mut Track, start: usize) {
+    /// A loop came round to `start`. One that goes back only on a condition is a loop once it does so with nothing
+    /// changed since: before that it counts something.
+    fn repeat(&mut self, index: usize, track: &mut Track, start: usize, conditional: bool) {
         let began = self.visits.as_ref().and_then(|visits| visits.get(&(index, start)).copied());
-        if let Some(began) = began.filter(|_| !track.covered) {
+        if let Some(began) = began.filter(|began| !track.covered && (!conditional || began.variables == self.variables)) {
             track.covered = true;
-            self.repeats = Some(began);
+            self.repeats = Some(began.step);
+            if let Some(slot) = self.trace.as_mut().and_then(|trace| trace.loops.get_mut(index)) {
+                *slot = Some((began.tick, self.ticks));
+            }
         }
     }
 
@@ -430,19 +525,23 @@ impl Synth {
             Random,
             Variable,
         }
-        let steps = self.steps;
+        let visit = Visit { step: self.steps, tick: self.ticks, variables: self.variables };
         if let Some(visits) = &mut self.visits {
-            visits.entry((index, track.at)).or_insert(steps);
+            visits.insert((index, track.at), visit);
         }
-        let (mut from, mut doing) = (Origin::Command, true);
+        let (mut from, mut doing, mut conditional) = (Origin::Command, true, false);
         let command = loop {
             match self.byte(track)? {
                 0xa0 => from = Origin::Random,
                 0xa1 => from = Origin::Variable,
-                0xa2 => doing = track.flag,
+                0xa2 => (doing, conditional) = (track.flag, true),
                 command => break command,
             }
         };
+        if let Some(trace) = &mut self.trace {
+            trace.random |= matches!(from, Origin::Random) || command == 0xb6;
+            trace.conditional |= conditional;
+        }
         let last = |player: &mut Self, track: &mut Track, kind: Kind| -> Option<i32> {
             match (from, kind) {
                 (Origin::Random, _) => {
@@ -451,7 +550,11 @@ impl Synth {
                 }
                 (Origin::Variable, _) => {
                     let variable = player.byte(track)?;
-                    Some(player.variables.get(usize::from(variable)).copied().unwrap_or(-1).into())
+                    let value = player.variables.get(usize::from(variable)).copied().unwrap_or(-1);
+                    if let Some(trace) = player.trace.as_mut().filter(|_| value == -1) {
+                        trace.from_game = true;
+                    }
+                    Some(value.into())
                 }
                 (Origin::Command, Kind::Byte) => player.byte(track).map(i32::from),
                 (Origin::Command, Kind::Short) => player.short(track).map(i32::from),
@@ -465,6 +568,7 @@ impl Synth {
                 let length = last(self, track, Kind::Number)?.max(0) as u32;
                 if doing {
                     let key = key(command.into(), track);
+                    self.cue(index, Cue::Note { key, velocity, length });
                     self.play(index, track, key, velocity, length);
                     track.portamento_key = key;
                     if track.note_wait {
@@ -477,7 +581,10 @@ impl Synth {
                 let value = last(self, track, Kind::Number)?.max(0);
                 match command {
                     0x80 if doing => track.wait = value as u32,
-                    0x81 if doing => track.program = value as usize,
+                    0x81 if doing => {
+                        track.program = value as usize;
+                        self.cue(index, Cue::Set { command, value });
+                    }
                     _ => {}
                 }
             }
@@ -492,7 +599,7 @@ impl Synth {
                 let at = self.offset(track)?;
                 if doing {
                     if track.depth == 0 {
-                        self.repeat(index, track, at);
+                        self.repeat(index, track, at, conditional);
                     }
                     track.at = at;
                 }
@@ -506,10 +613,10 @@ impl Synth {
                 }
             }
             0xb0..0xc0 => {
-                let variable = self.byte(track)?;
+                let number = self.byte(track)?;
                 let value = last(self, track, Kind::Short)? as i16;
                 let random = if command == 0xb6 && doing { self.random(0, value.saturating_abs()) as i16 } else { 0 };
-                if let Some(variable) = self.variables.get_mut(usize::from(variable)).filter(|_| doing) {
+                if let Some(variable) = self.variables.get_mut(usize::from(number)).filter(|_| doing) {
                     match command {
                         0xb0 => *variable = value,
                         0xb1 => *variable = variable.wrapping_add(value),
@@ -527,6 +634,10 @@ impl Synth {
                         0xbd => track.flag = *variable != value,
                         _ => {}
                     }
+                    if command < 0xb8 {
+                        let cue = Cue::Variable { variable: number, value: *variable };
+                        self.cue(index, cue);
+                    }
                 }
             }
             0xc0..0xe0 => {
@@ -537,6 +648,9 @@ impl Synth {
             }
             0xe0..0xf0 => {
                 let value = last(self, track, Kind::Short)?;
+                if doing {
+                    self.cue(index, Cue::Set { command, value });
+                }
                 match command {
                     0xe0 if doing => track.mod_delay = value as u16,
                     0xe1 if doing => self.tempo = value.max(0) as u16,
@@ -551,7 +665,7 @@ impl Synth {
                         1 => track.depth -= 1,
                         0 => {
                             track.at = start;
-                            self.repeat(index, track, start);
+                            self.repeat(index, track, start, conditional);
                         }
                         _ => {
                             *times -= 1;
@@ -581,6 +695,13 @@ impl Synth {
     /// The commands with a byte for an argument, which set something of the track's.
     fn set(&mut self, index: usize, track: &mut Track, command: u8, value: u8) {
         let signed = i32::from(value as i8);
+        match command {
+            // How notes are written, not how they sound.
+            0xc3 | 0xc7 | 0xd4 => {}
+            0xc4 => self.cue(index, Cue::Set { command, value: signed }),
+            0xc9 => self.cue(index, Cue::Set { command, value: (i32::from(value) + track.transpose).clamp(0, 127) }),
+            _ => self.cue(index, Cue::Set { command, value: value.into() }),
+        }
         match command {
             0xc0 => track.pan = i32::from(value) - 64,
             0xc1 => track.volume = value,
@@ -620,10 +741,15 @@ impl Synth {
         }
     }
     fn play(&mut self, index: usize, track: &Track, key: u8, velocity: u8, length: u32) {
+        let note = self.trace.as_ref().map_or(0, |trace| trace.cues.len().saturating_sub(1));
+        if let Some(trace) = self.trace.as_mut().filter(|_| track.tie || length == 0) {
+            trace.held += usize::from(length == 0);
+            trace.holding.push(note);
+        }
         let tied = track.tie.then(|| self.channels.iter_mut().flatten().find(|channel| channel.track == index && channel.stage != Stage::Release));
         let channel = match tied.flatten() {
             Some(channel) => {
-                (channel.key, channel.velocity) = (key, velocity);
+                (channel.key, channel.velocity, channel.note) = (key, velocity, note);
                 channel
             }
             None => {
@@ -648,6 +774,7 @@ impl Synth {
                     base_key: if voice.kind != VoiceKind::Pcm && voice.base_key == 127 { 60 } else { voice.base_key },
                     velocity,
                     pan: i32::from(voice.pan) - 64,
+                    note,
                     length: (!endless).then_some(length),
                     sweep: 0,
                     sweep_length: 0,
@@ -692,10 +819,10 @@ impl Synth {
             channel.map_or((0, 0), |channel| (channel.priority, ((channel.left + channel.right) * 1e6) as u32))
         };
         let index = order.iter().copied().filter(|index| self.song.channels >> index & 1 != 0).min_by_key(|index| rank(*index))?;
-        if rank(index).0 > priority {
-            return None;
-        }
-        self.channels.get_mut(index)
+        let refused = rank(index).0 > priority;
+        let slot = self.channels.get_mut(index)?;
+        self.crowded += usize::from(slot.as_ref().is_some_and(|channel| channel.stage != Stage::Release));
+        (!refused).then_some(slot)
     }
 
     fn update_channels(&mut self) {
@@ -762,6 +889,7 @@ impl Synth {
     /// Goes a step on without a sound.
     fn skip(&mut self) {
         self.step();
+        self.measure_held();
         for slot in &mut self.channels {
             if slot.as_mut().is_some_and(|channel| !channel.advance(STEP_CYCLES)) {
                 *slot = None;
@@ -770,7 +898,7 @@ impl Synth {
     }
 
     /// Runs the sound to its end, or to where it has all been heard.
-    fn follow(mut self) -> SoundTimeline {
+    fn follow(&mut self) -> SoundTimeline {
         self.visits = Some(HashMap::new());
         let mut tracks = 0;
         let ending = loop {
@@ -790,8 +918,69 @@ impl Synth {
                 break SoundEnding::Endless;
             }
         };
-        SoundTimeline { length: if ending == SoundEnding::Endless { ENDLESS_LENGTH } else { self.steps }, ending, tracks }
+        let length = if ending == SoundEnding::Endless { ENDLESS_LENGTH } else { self.steps };
+        SoundTimeline { length, ending, tracks, crowded: self.crowded }
     }
+}
+
+/// Plays a sequence out: once through, and as far again as it takes for every track to have come round together.
+pub(crate) fn trace(song: Arc<Song>) -> Trace {
+    /// Beats a sound without an end is given after the last thing it does.
+    const ENDLESS_BEATS: u64 = 4;
+    /// How far tracks of different lengths are followed for a place where they all start again: ten minutes at 120 beats.
+    const TOGETHER_LIMIT: u64 = 10 * 120 * 48;
+    fn common(a: u64, b: u64) -> u64 {
+        if b == 0 { a } else { common(b, a % b) }
+    }
+    let mut synth = Synth::new(song);
+    synth.trace = Some(Trace::default());
+    let ending = synth.follow().ending;
+    let loops: Vec<(u64, u64)> =
+        synth.trace.iter().flat_map(|trace| trace.loops.iter().flatten().copied()).filter(|(start, end)| end > start).collect();
+    let mut uneven = false;
+    let end = match loops.iter().map(|(start, _)| *start).max() {
+        Some(start) if matches!(ending, SoundEnding::Repeats(_)) => {
+            let period = loops.iter().fold(1, |all: u64, (start, end)| all.saturating_mul((end - start) / common(all, end - start)));
+            uneven = start + period > TOGETHER_LIMIT.max(synth.ticks);
+            let end = if uneven { synth.ticks } else { start + period };
+            if let Some(trace) = &mut synth.trace {
+                trace.loops = trace.loops.map(|track| track.map(|_| (start, end)));
+            }
+            end
+        }
+        _ if ending == SoundEnding::Endless => {
+            synth.trace.iter().flat_map(|trace| trace.cues.last()).map(|last| last.tick).max().unwrap_or(0) + ENDLESS_BEATS * 48
+        }
+        _ => synth.ticks,
+    };
+    while synth.ticks < end && !synth.finished() {
+        synth.skip();
+    }
+    // What is still held is let go of here.
+    synth.ticks = end;
+    synth.channels = Default::default();
+    synth.measure_held();
+    let mut trace = synth.trace.unwrap_or_default();
+    (trace.end, trace.ending, trace.uneven) = (end, Some(ending), uneven);
+    trace.cues.retain(|traced| traced.tick < end || traced.cue == Cue::End);
+    // A track's end, and the command that ties notes, let go of what the track plays.
+    let mut sounding: [Vec<usize>; SOUND_TRACKS] = Default::default();
+    for at in 0..trace.cues.len() {
+        let Some(&Traced { tick, track, cue }) = trace.cues.get(at) else { continue };
+        let Some(notes) = sounding.get_mut(track) else { continue };
+        match cue {
+            Cue::Note { .. } => notes.push(at),
+            Cue::End | Cue::Set { command: 0xc8, .. } => {
+                for note in notes.drain(..) {
+                    if let Some(Traced { tick: start, cue: Cue::Note { length, .. }, .. }) = trace.cues.get_mut(note) {
+                        *length = (*length).min(tick.saturating_sub(*start).max(1) as u32);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    trace
 }
 
 fn source(song: &Song, voice: &Voice) -> Option<Source> {

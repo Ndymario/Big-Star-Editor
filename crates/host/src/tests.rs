@@ -1497,6 +1497,29 @@ fn preferences_persist_and_saves_keep_that_many_backups() {
     assert_eq!((restored.autosave_minutes, restored.backups_kept), (60, 2));
 }
 
+/// What a save of the sounds overwrites in a module is kept, as with levels.
+#[test]
+fn a_sound_archive_is_backed_up_before_a_save_overwrites_it() {
+    let (fixture, mut session) = with_module("host-sound-backups");
+    let sounds = |last: u8| [&include_bytes!("../../ui-egui/assets/demo/demo.sdat")[..], &[last]].concat();
+    let mut save = |bytes: Vec<u8>| {
+        let files = vec![bigstar_protocol::FileWrite { path: "z_new/sounds.sdat".into(), bytes }];
+        assert_eq!(session.handle(Request::WriteFiles { files }).unwrap(), Response::Done);
+    };
+    let backups = fixture.root.path().join("proj/.bigstar/backups");
+    save(sounds(1));
+    assert!(!backups.exists(), "there was nothing to overwrite");
+    save(sounds(2));
+    let kept: Vec<_> = std::fs::read_dir(&backups).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].file_name().unwrap().to_string_lossy().starts_with("sounds-"));
+    let mut inside = kept[0].clone();
+    while inside.is_dir() {
+        inside = std::fs::read_dir(&inside).unwrap().next().unwrap().unwrap().path();
+    }
+    assert_eq!(std::fs::read(inside).unwrap(), sounds(1));
+}
+
 /// Background and foreground screens name tiles and palette rows from where the game loads each layer; read from
 /// zero, every lookup missed and both layers came out blank. A level without a foreground names it 0xFFFF.
 #[test]

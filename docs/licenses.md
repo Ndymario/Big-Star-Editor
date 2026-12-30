@@ -24,11 +24,12 @@ The theme, the control set and the motion helpers (`theme.rs`, `controls.rs`, `d
 |--------|--------|---------|--------------------|
 | [Nitro Studio 2](https://github.com/Gota7/NitroStudio2), by Gota7 | `e9feb3e4f0271db802f2cdcc15308cb90d70b6c2` | none given | The layouts of SDAT, SSEQ, SSAR, SBNK, SWAR and STRM, from its `docs/specs` |
 | [GotaSequenceLib](https://github.com/Gota7/GotaSequenceLib), by Gota7 | `ddd287b7b272ff7974028aca0213408f128aac1e` | GPL-3.0 | The sequencer's commands and the channels |
+| [Nitro Studio 2](https://github.com/Gota7/NitroStudio2) and GotaSequenceLib, as above | as above | as above | Which MIDI controller stands for which command, the commands' names in text markers, and the loop markers `[` and `]`, in `crates/formats/src/sequence_midi.rs` |
 | [VGMusicStudio](https://github.com/Kermalis/VGMusicStudio), by Kermalis | `d14a38e264eeb1392289eeb2bd5b450c92877949` | LGPL-3.0 | The player, tracks, channels and mixer that GotaSequenceLib itself comes from, and the ADPCM decoder |
 
 Nitro Studio 2 has no license file. Its use here rests on Gota7's permission to use it for research and as a base for Big Star's own implementation, as reported by Nolan (Ndymario), this repository's owner. Nothing is taken from the libraries Nitro Studio 2 bundles as binaries.
 
-The hardware's own behaviour (the mixer's rate, timers, channel volume and ADPCM) is as [GBATEK](https://problemkaputt.de/gbatek.htm) describes it. The archive writer (`sound_edit.rs`), the WAV reader, resampler and ADPCM encoder (`wav.rs`) and the count of the game's sound memory (`sound_memory.rs`) are this repository's own; the sizes and the loading order in the last were found by reading a decompilation of the game, from which no code is copied. No sound, sequence, bank or sample of the game's is in this repository: `crates/ui-egui/assets/demo/demo.sdat` is made by a test in `crates/formats/src/sound_tests.rs` from tones computed there.
+The hardware's own behaviour (the mixer's rate, timers, channel volume and ADPCM) is as [GBATEK](https://problemkaputt.de/gbatek.htm) describes it. The archive writer (`sound_edit.rs`), the MIDI file reader and writer (`midi.rs`), the WAV reader, resampler and ADPCM encoder (`wav.rs`) and the count of the game's sound memory (`sound_memory.rs`) are this repository's own; the sizes and the loading order in the last were found by reading a decompilation of the game, from which no code is copied. No sound, sequence, bank or sample of the game's is in this repository: `crates/ui-egui/assets/demo/demo.sdat` is made by a test in `crates/formats/src/sound_tests.rs` from tones computed there.
 
 The desktop app reaches the speakers through [cpal](https://github.com/RustAudio/cpal), under Apache-2.0.
 

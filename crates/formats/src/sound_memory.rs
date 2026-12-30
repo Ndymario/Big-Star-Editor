@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Instrument, NsmbLevelCourse, SoundArchive, Voice, VoiceKind, parse_bank, wave_infos};
+use crate::{Instrument, NsmbLevelCourse, SoundArchive, SoundId, Voice, VoiceKind, parse_bank, wave_infos};
 
 /// The memory of `sound_data.sdat` and of `mgvs_sound_data.sdat`.
 pub const SOUND_MEMORY: [usize; 2] = [0xc0000, 0x10_0000];
@@ -206,6 +206,23 @@ impl SoundArchive {
             SoundMemory { used: loaded.used, room: SONG_MEMORY }
         });
         (SoundMemory { used: used.into_iter().max().unwrap_or(0), room: SOUND_MEMORY[0] }, song)
+    }
+
+    /// What a song or an effect takes with its instruments, their samples and, of an effect, the set it is in: all of it,
+    /// though others may have loaded some already.
+    pub fn loaded_size(&self, id: SoundId) -> usize {
+        let mut loaded = Loaded::new(self, 0);
+        match id {
+            SoundId::Sequence(index) => loaded.song(index, 7),
+            SoundId::Effect { set, .. } => {
+                loaded.bank(self.settings(id).map_or(usize::MAX, |settings| settings.bank.into()), 6);
+                if let Some(set) = self.sets.get(set).and_then(Option::as_ref) {
+                    loaded.file(set.file, <[u8]>::len);
+                }
+            }
+            SoundId::Sample { .. } => {}
+        }
+        loaded.used
     }
 
     /// The sound memory a song takes away from the levels, as on the world map. This and the minigames' were not
