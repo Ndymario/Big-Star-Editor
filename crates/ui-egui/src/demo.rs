@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 use bigstar_client::{Connection, ConnectionState, HostInfo, Incoming};
 use bigstar_core::{Error, ErrorCode};
 use bigstar_formats::{
-    NSMB_LEVEL_BLOCK_COUNT, NsmbLevelEntrance, NsmbLevelObject, NsmbLevelPath, NsmbLevelPathNode, NsmbLevelStageObject, NsmbLevelView, NsmbLevelZone,
-    OBJECT_LAYOUT_EMPTY_TILE, ObjectLayout, ObjectLayoutTile, RgbaImage, fnv1a_32,
+    AreaSounds, NSMB_LEVEL_BLOCK_COUNT, NsmbLevelEntrance, NsmbLevelObject, NsmbLevelPath, NsmbLevelPathNode, NsmbLevelStageObject, NsmbLevelView,
+    NsmbLevelZone, OBJECT_LAYOUT_EMPTY_TILE, ObjectLayout, ObjectLayoutTile, RgbaImage, fnv1a_32,
 };
 use bigstar_level::{
     BackgroundCatalog, BackgroundDefinition, BackgroundLayer, EditableLevel, LevelDataDeclaration, LevelDataEditor, LevelDataKind,
@@ -18,9 +18,9 @@ use bigstar_level::{
 use bigstar_protocol::{
     ATLAS_COLUMNS, ActorCatalog, ActorDraw, ActorInfo, ActorInput, AreaSummary, DirectoryEntry, DirectoryEntryKind, DirectoryListing, DrawCommand,
     DrawKind, EditOutcome, EntryKey, Event, FileEntry, FileIcon, FileStatus, FilesystemListing, FoundEntity, GraphicsSubject, ImageGraphics,
-    LayerListEntry, LayerListing, LevelBytes, LevelEdit, LevelGraphics, LevelGroup, LevelId, LevelListing, LevelSnapshot, LevelSummary, LogLevel,
-    ModuleChoice, ProjectData, ProjectInfo, ProjectMode, ProjectSummary, RecoverableLevel, Request, RequestId, Response, ResponseResult, TextureData,
-    TilesetGraphics,
+    LayerListEntry, LayerListing, LevelBytes, LevelEdit, LevelGraphics, LevelGroup, LevelId, LevelListing, LevelSnapshot, LevelSounds, LevelSummary,
+    LogLevel, ModuleChoice, ProjectData, ProjectInfo, ProjectMode, ProjectSummary, RecoverableLevel, Request, RequestId, Response, ResponseResult,
+    TextureData, TilesetGraphics,
 };
 
 const AREA: &str = "A01_1";
@@ -977,6 +977,15 @@ impl DemoConnection {
                     }
                 }
                 Ok(Response::Found(entities))
+            }
+            Request::LevelSounds => {
+                let sounds = |level: &EditableLevel| AreaSounds::of(level.course()).into_iter().collect();
+                Ok(Response::LevelSounds(
+                    self.levels
+                        .iter()
+                        .map(|entry| LevelSounds { area: entry.area.to_owned(), title: entry.title.to_owned(), sounds: sounds(&entry.level) })
+                        .collect(),
+                ))
             }
             Request::Recovery => {
                 let offered = self.recoverable.iter().map(|area| RecoverableLevel { area: area.clone(), title: "1-1".to_owned() }).collect();

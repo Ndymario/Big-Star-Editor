@@ -113,8 +113,15 @@ The Music & Sound tab (`sounds.rs`) reads the game's two sound archives, `sound_
 through the host like any other file, so a project's own copy is what is heard. Everything after that is the frontend's:
 `bigstar_formats::parse_sound_archive` lists what an archive holds, `SoundPlayback` renders one sound as the DS's driver
 and hardware would, and `Services::play_sound` plays what it renders. The desktop does that with cpal; the browser build
-cannot yet, and says so, though it lists sounds and exports them as WAV files. Archives are read only for now. The parser
-keeps every field and the original bytes, so that writing one back can be added.
+cannot yet, and says so, though it lists sounds and exports them as WAV files.
+
+Edits to those archives are the frontend's too (`sound_edits.rs`), kept once per archive however many of its sounds are
+opened: a `SoundEdits` holds whole changed files and changed song settings, and `SoundArchive::edited` writes them into
+the archive's own bytes, moving what follows and leaving every other byte as it was. What is played always comes from
+that result. Saving sends it through `Request::WriteFile`, so it lands in the ROM or the active module like any other
+file. `wav.rs` reads WAV files and encodes samples. `sound_memory.rs` adds up what the game loads for each level, from
+`Request::LevelSounds`, against the memory it has for sound; how the game does that was read from its decompilation, and
+matches the USA game's single-player levels as they run. Mario vs. Luigi's levels load otherwise and are left out.
 
 How it looks is decided in one place. `theme.rs` holds the palette as tokens, light and dark, and turns them into the
 egui style; `controls.rs` and `dialogs.rs` build every button, field, drop-down, tab row, list row, status line and

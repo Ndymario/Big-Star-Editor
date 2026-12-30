@@ -2140,6 +2140,10 @@ impl crate::Services for Speakers {
         self.files.save_file(title, suggested, extension, bytes)
     }
 
+    fn open_file(&self, title: &str, extensions: &[&str]) -> Option<Result<(String, Vec<u8>), String>> {
+        self.files.open_file(title, extensions)
+    }
+
     fn play_sound(&self, fill: crate::SoundFill) -> Result<Box<dyn crate::SoundOutput>, String> {
         let output = Playing(self.playing.clone());
         *self.playing.lock().unwrap() = Some(fill);
@@ -2180,7 +2184,7 @@ fn the_sound_tab_lists_and_plays_the_archive() {
     };
     harness.get_by_label("0 – MvsL Stage (BGM_DEMO)").click();
     harness.run_ok();
-    harness.get_by_label("0 – BANK_DEMO");
+    harness.get_by_value("0 – BANK_DEMO");
     harness.get_by_label("0 – WAVE_DEMO");
     assert_eq!(loudest(), None, "opening a sound does not play it");
     harness.get_by_label("Play").click();
@@ -2221,6 +2225,122 @@ fn the_sound_tab_lists_and_plays_the_archive() {
     harness.state_mut().session_mut().unwrap().close_project();
     harness.run_ok();
     assert_eq!((loudest(), harness.state().workspace.sounds.open()), (None, None));
+}
+
+/// A sample's place is taken by a WAV file, and a song's settings change: heard at once, undone and redone, marked as
+/// unsaved, asked about on closing, and written with everything else in the archive as it was.
+#[test]
+fn the_sound_tab_edits_the_archive() {
+    let services = Speakers::default();
+    let (playing, shelf) = (services.playing.clone(), services.files.shelf.clone());
+    let app = BigStarApp::with_connection(Box::new(services), Box::new(DemoConnection::new()));
+    let mut harness =
+        Harness::builder().with_size(Vec2::new(1500.0, 1300.0)).with_max_steps(16).build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
+    harness.run();
+    harness.state_mut().session_mut().unwrap().open_project("demo");
+    harness.run();
+    harness.get_by_label("Music & Sound").click();
+    harness.run();
+    let on_disk = |harness: &Harness<'_, BigStarApp>| harness.state().session().unwrap().sound_archive(0).unwrap().clone();
+    let edited = |harness: &Harness<'_, BigStarApp>| harness.state().workspace.sounds.archive(0).unwrap().clone();
+    let original = on_disk(&harness);
+    let sample = |archive: &bigstar_formats::SoundArchive| bigstar_formats::parse_sample(archive.file(4).unwrap(), 0).unwrap();
+    let press = |harness: &mut Harness<'_, BigStarApp>, label: &str| {
+        harness.get_by_label(label).click();
+        harness.run_ok();
+        harness.run_ok();
+    };
+
+    press(&mut harness, "Samples (1)");
+    press(&mut harness, "0 – WAVE_DEMO");
+    press(&mut harness, "0 – 0.00 s, loops, 16740 Hz, PCM16");
+    // A file that is no WAV says so and changes nothing.
+    shelf.lock().unwrap().to_open.push_back(("song.mp3".to_owned(), b"ID3".to_vec()));
+    press(&mut harness, "Replace with WAV…");
+    harness.get_by_label_contains("song.mp3 cannot be used: it is not a WAV file.");
+    // The sample itself exported, its first half silenced, comes back in its place.
+    press(&mut harness, "Export WAV…");
+    let (_, mut wav) = shelf.lock().unwrap().saved.pop().unwrap();
+    let data = wav.len() - 128;
+    wav[data..data + 64].fill(0);
+    shelf.lock().unwrap().to_open.push_back(("half.wav".to_owned(), wav));
+    press(&mut harness, "Replace with WAV…");
+    harness.get_by_label("half.wav");
+    harness.get_by_label("140 bytes, was 140 bytes");
+    // Heard before it is applied, and not an edit until then.
+    press(&mut harness, "Play");
+    let heard = |frames: usize| {
+        let mut sound = vec![[0.0f32; 2]; frames];
+        playing.lock().unwrap().as_mut().unwrap()(&mut sound, 48_000);
+        sound.iter().filter(|side| side[0] == 0.0).count()
+    };
+    assert!(heard(4800) > 1000, "half of it is silent");
+    assert!(!harness.state().workspace.sounds.dirty());
+    press(&mut harness, "Apply");
+    assert_eq!(
+        (sample(&edited(&harness)).samples[..32].to_vec(), sample(&original).samples[32..].to_vec()),
+        (vec![0; 32], sample(&edited(&harness)).samples[32..].to_vec())
+    );
+    harness.get_by_label_contains("Everything fits.");
+    press(&mut harness, "Pause");
+
+    // A song's volume, typed.
+    press(&mut harness, "2 – Starman (BGM_FANFARE)");
+    let volume = |archive: &bigstar_formats::SoundArchive| archive.settings(bigstar_formats::SoundId::Sequence(2)).unwrap().volume;
+    let boxes: Vec<_> = harness.query_all(egui_kittest::kittest::by().role(egui::accesskit::Role::SpinButton)).map(|node| node.rect()).collect();
+    click(&mut harness, boxes[0].center(), PointerButton::Primary, Modifiers::NONE);
+    harness.run_ok();
+    harness.event(egui::Event::Text("90".to_owned()));
+    harness.run_ok();
+    harness.key_press(Key::Enter);
+    harness.run_ok();
+    harness.run_ok();
+    assert_eq!((volume(&edited(&harness)), volume(&on_disk(&harness))), (90, 127));
+    assert!(harness.state().workspace.sounds.dirty());
+    // Each is one step to undo.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_ok();
+    assert_eq!((volume(&edited(&harness)), sample(&edited(&harness)).samples[0..2].to_vec()), (127, vec![0, 0]));
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_ok();
+    assert!(edited(&harness).bytes == original.bytes && !harness.state().workspace.sounds.dirty());
+    for _ in 0..2 {
+        harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        harness.run_ok();
+    }
+    assert_eq!(volume(&edited(&harness)), 90);
+
+    // Closing asks; staying keeps it all.
+    harness.state_mut().workspace.sounds.asking_close = true;
+    harness.run_ok();
+    harness.get_by_label_contains("The sounds have changes that were not saved.");
+    press(&mut harness, "Stay");
+    // Another tool writes the archive meanwhile: the edits are made to what it wrote.
+    let quieter = bigstar_formats::SequenceSettings { volume: 11, ..original.settings(bigstar_formats::SoundId::Sequence(0)).unwrap() };
+    let mut theirs = bigstar_formats::SoundEdits::default();
+    theirs.set_settings(&original, bigstar_formats::SoundId::Sequence(0), quieter).unwrap();
+    let theirs = original.edited(&theirs).unwrap();
+    harness.state_mut().session_mut().unwrap().write_file("sound_data.sdat", theirs.bytes.clone());
+    harness.run_ok();
+    harness.run_ok();
+    assert!(harness.state().session().unwrap().notice.as_ref().unwrap().text.contains("changed outside this tab"));
+    assert_eq!((volume(&edited(&harness)), edited(&harness).settings(bigstar_formats::SoundId::Sequence(0))), (90, Some(quieter)));
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run_ok();
+    harness.run_ok();
+    assert!(!harness.state().workspace.sounds.dirty());
+    let saved = on_disk(&harness);
+    assert!(saved.bytes == edited(&harness).bytes && volume(&saved) == 90 && sample(&saved).samples[..32] == [0; 32]);
+    assert!((0..4).all(|file| saved.file(file).unwrap() == original.file(file).unwrap()), "only the samples' file changed");
+    // What was saved can still be undone, and is then unsaved again; letting go of that brings the saved back.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_ok();
+    assert!(harness.state().workspace.sounds.dirty());
+    harness.state_mut().workspace.sounds.asking_close = true;
+    harness.run_ok();
+    press(&mut harness, "Close without saving");
+    assert_eq!((harness.state().workspace.sounds.open(), volume(&edited(&harness))), (None, 90));
 }
 
 /// The Layers tab lists every entry of the layer list, filters them, and opens each in a workspace of its own

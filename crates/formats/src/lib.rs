@@ -14,11 +14,14 @@ mod message;
 mod narc;
 mod ncrt;
 mod sound_archive;
+mod sound_edit;
+mod sound_memory;
 mod synth;
 mod tex0;
 mod tile_overlay;
 mod tileset;
 mod ui_resources;
+mod wav;
 
 pub use compression::*;
 pub use g2d::{
@@ -34,11 +37,14 @@ pub use message::*;
 pub use narc::*;
 pub use ncrt::*;
 pub use sound_archive::*;
+pub use sound_edit::*;
+pub use sound_memory::*;
 pub use synth::*;
 pub use tex0::*;
 pub use tile_overlay::*;
 pub use tileset::*;
 pub use ui_resources::*;
+pub use wav::*;
 
 #[cfg(test)]
 mod sound_tests;

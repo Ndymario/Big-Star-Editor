@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bigstar_core::{Error, ErrorCode, Result, read_file, read_file_prefix, write_file_atomically};
-use bigstar_formats::decompress_blz_overlay;
+use bigstar_formats::{AreaSounds, decompress_blz_overlay};
 use bigstar_level::{
     EditableLevel, LevelEntityInsertions, LevelPackage, LevelRecoverySnapshot, ModuleDataCatalog, decode_level_recovery, encode_level_recovery,
 };
@@ -17,8 +17,8 @@ use bigstar_project::{
 };
 use bigstar_protocol::{
     ActorInput, AreaSummary, DirectoryEntry, DirectoryEntryKind, DirectoryListing, EditOutcome, Event, FileEntry, FilesystemListing, FoundEntity,
-    GraphicsSubject, LevelBytes, LevelEdit, LevelGroup, LevelId, LevelListing, LevelSnapshot, LevelSummary, LogLevel, ModuleChoice, ProjectData,
-    ProjectInfo, ProjectSettings, ProjectSummary, RecoverableLevel, Request, Response, Service, TextureId,
+    GraphicsSubject, LevelBytes, LevelEdit, LevelGroup, LevelId, LevelListing, LevelSnapshot, LevelSounds, LevelSummary, LogLevel, ModuleChoice,
+    ProjectData, ProjectInfo, ProjectSettings, ProjectSummary, RecoverableLevel, Request, Response, Service, TextureId,
 };
 
 use crate::graphics::ProjectGraphics;
@@ -356,6 +356,7 @@ impl Shared {
             Request::ProjectData => self.project_data(),
             Request::LevelBytes { level } => self.level_bytes(level),
             Request::FindEntities { sprites, id } => self.find_entities(sprites, id),
+            Request::LevelSounds => self.level_sounds(),
             Request::Recovery => self.recovery(),
             Request::Recover { accept } => self.recover(accept),
             Request::Filesystem => self.filesystem(),
@@ -880,9 +881,34 @@ impl Shared {
         })))
     }
 
-    /// Reads every level the ROM holds -- an open session as it stands, the rest as saved -- and lists where object
-    /// (or sprite type) `id` is placed.
+    /// Lists where object (or sprite type) `id` is placed.
     fn find_entities(&self, sprites: bool, id: u16) -> Result<Response> {
+        let mut found = Vec::new();
+        self.each_level(|token, title, level| {
+            let place = |index, x: i32, y: i32, settings| FoundEntity { area: token.to_owned(), title: title.to_owned(), index, x, y, settings };
+            if sprites {
+                let matches = level.course().sprites.iter().enumerate().filter(|(_, s)| s.id == id);
+                found.extend(matches.map(|(i, s)| place(i, i32::from(s.x), i32::from(s.y), Some(s.settings))));
+            } else {
+                let matches = level.objects().iter().enumerate().filter(|(_, o)| o.object_id == id);
+                found.extend(matches.map(|(i, o)| place(i, i32::from(o.x), i32::from(o.y), None)));
+            }
+        })?;
+        Ok(Response::Found(found))
+    }
+
+    fn level_sounds(&self) -> Result<Response> {
+        let mut levels = Vec::new();
+        self.each_level(|token, title, level| {
+            let sounds = AreaSounds::of(level.course()).into_iter().collect();
+            levels.push(LevelSounds { area: token.to_owned(), title: title.to_owned(), sounds });
+        })?;
+        Ok(Response::LevelSounds(levels))
+    }
+
+    /// Reads every level the ROM holds -- an open session as it stands, the rest as saved -- and gives each area's token,
+    /// title and level to `each`.
+    fn each_level(&self, mut each: impl FnMut(&str, &str, &EditableLevel)) -> Result<()> {
         let mut state = lock(&self.state);
         let open = state.open.as_mut().ok_or_else(no_project)?;
         // Levels not open are read as a build would use them; the graphics own that view of the files.
@@ -896,7 +922,6 @@ impl Shared {
             areas.push((area.path.clone(), area_title(level, area), locate_area(open, area)));
         }
         areas.extend(custom_levels_of(open).into_iter().map(|custom| (custom.token.clone(), custom.title(), Some(custom.files))));
-        let mut found = Vec::new();
         for (token, title, files) in areas {
             let loaded;
             let level = match open.levels.values().find(|session| session.area == token) {
@@ -913,17 +938,10 @@ impl Shared {
                     &loaded
                 }
             };
-            let place = |index, x: i32, y: i32, settings| FoundEntity { area: token.clone(), title: title.clone(), index, x, y, settings };
-            if sprites {
-                let matches = level.course().sprites.iter().enumerate().filter(|(_, s)| s.id == id);
-                found.extend(matches.map(|(i, s)| place(i, i32::from(s.x), i32::from(s.y), Some(s.settings))));
-            } else {
-                let matches = level.objects().iter().enumerate().filter(|(_, o)| o.object_id == id);
-                found.extend(matches.map(|(i, o)| place(i, i32::from(o.x), i32::from(o.y), None)));
-            }
+            each(&token, &title, level);
         }
         open.graphics = graphics;
-        Ok(Response::Found(found))
+        Ok(())
     }
 
     /// Writes an autosave of every level with unsaved edits, and removes the autosaves of levels that have none. The

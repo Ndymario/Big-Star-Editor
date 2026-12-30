@@ -367,8 +367,8 @@ impl Workspace {
     }
 
     /// Shows a sound in its document, or plays it there.
-    pub fn sound(&mut self, session: &Session, services: &dyn Services, action: SoundAction) {
-        self.sounds.act(session, services, action);
+    pub fn sound(&mut self, services: &dyn Services, action: SoundAction) {
+        self.sounds.act(services, action);
         self.raise(DocTab::Sound);
     }
 
@@ -522,12 +522,12 @@ impl Workspace {
         for area in session.take_recovered() {
             session.open_level(&area);
         }
+        self.sounds.sync(session);
         // Documents whose levels are gone: the project closed, or the host refused them. An entry of the layer list
         // goes with its project.
         let levels = &session.levels;
         let project = session.project.is_some();
         self.tilesets.retain(|_, (doc, _)| doc.level().map_or(project, |level| levels.contains_key(&level)));
-        self.sounds.sync(session);
         let sound = self.sounds.open().is_some();
         let files = &self.files;
         let tilesets = &self.tilesets;
@@ -617,7 +617,22 @@ impl Workspace {
                 FileView::Resource { doc, .. } => Some(doc.as_mut()),
                 _ => None,
             },
+            DocTab::Sound => self.sounds.editor(),
             _ => None,
+        }
+    }
+
+    /// Whether the document that plays sounds is in front, so saving saves what is edited there.
+    pub fn sound_in_front(&mut self) -> bool {
+        self.mend_dock();
+        self.dock.find_active_focused().is_some_and(|(_, tab)| *tab == DocTab::Sound)
+    }
+
+    /// Closes the document that plays sounds, with what was not saved there.
+    pub fn discard_sounds(&mut self) {
+        self.sounds.discard();
+        if let Some(path) = self.dock.find_tab(&DocTab::Sound) {
+            let _ = self.dock.remove_tab(path);
         }
     }
 
@@ -857,7 +872,10 @@ impl TabViewer for Viewer<'_, '_> {
                 Some((doc, _)) => format!("{} — {}", tr!("workspace.tab.layer"), doc.title).into(),
                 None => "…".into(),
             },
-            DocTab::Sound => format!("{} — {}", tr!("workspace.tab.sound"), self.sounds.title()).into(),
+            DocTab::Sound => {
+                let dirty = if self.sounds.dirty() { " •" } else { "" };
+                format!("{} — {}{dirty}", tr!("workspace.tab.sound"), self.sounds.title()).into()
+            }
         }
     }
 
@@ -904,6 +922,10 @@ impl TabViewer for Viewer<'_, '_> {
                 OnCloseResponse::Ignore
             }
             DocTab::Preview => OnCloseResponse::Close,
+            DocTab::Sound if self.sounds.dirty() => {
+                self.sounds.asking_close = true;
+                OnCloseResponse::Ignore
+            }
             DocTab::Sound => {
                 self.sounds.close();
                 OnCloseResponse::Close

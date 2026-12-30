@@ -4,14 +4,19 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bigstar_formats::{SOUND_TRACKS, SequenceSettings, SoundArchive, SoundEnding, SoundId, SoundPlayback, SoundTimeline, sound_seconds};
+use bigstar_formats::{
+    SOUND_TRACKS, SequenceSettings, SoundArchive, SoundEnding, SoundId, SoundPlayback, SoundTimeline, WaveInfo, parse_sample, sound_seconds,
+    wave_infos, wave_rate,
+};
 use egui::{RichText, Ui, vec2};
 
 use crate::controls::{self, Button, Row, Width};
+use crate::history::Undoable;
 use crate::i18n::tr;
 use crate::icons;
 use crate::services::{Services, SoundOutput};
 use crate::session::Session;
+use crate::sound_edits::{ArchiveDoc, Import, ImportChoice, MemoryReport, bytes, encoding_name};
 use crate::theme::Tokens;
 
 /// The game's sound archives: its own, and the one of its minigames.
@@ -34,13 +39,16 @@ pub enum SoundAction {
     Play(SoundRef),
 }
 
-/// The archive's own name for a sound.
-fn symbol(archive: &SoundArchive, id: SoundId) -> &str {
+/// The archive's own name for a sound. A sample has none but its archive's.
+fn symbol(archive: &SoundArchive, id: SoundId) -> String {
     let name = match id {
-        SoundId::Sequence(index) => archive.sequences.get(index).and_then(Option::as_ref).map(|sequence| sequence.name.as_str()),
-        SoundId::Effect { set, index } => archive.effect(set, index).map(|effect| effect.name.as_str()),
+        SoundId::Sequence(index) => archive.sequences.get(index).and_then(Option::as_ref).map(|sequence| sequence.name.clone()),
+        SoundId::Effect { set, index } => archive.effect(set, index).map(|effect| effect.name.clone()),
+        SoundId::Sample { archive: waves, index } => {
+            archive.wave_archives.get(waves).and_then(Option::as_ref).map(|waves| tr!("sounds.sample_of", number = index, archive = waves.name))
+        }
     };
-    name.filter(|name| !name.is_empty()).unwrap_or(tr!("sounds.unnamed"))
+    name.filter(|name| !name.is_empty()).unwrap_or_else(|| tr!("sounds.unnamed").to_owned())
 }
 
 /// What people call a sound, where that is not the archive's name for it: the music levels name by number.
@@ -53,14 +61,21 @@ fn known_name(sound: SoundRef) -> Option<&'static str> {
 
 /// A sound as the list shows it, by its number and every name it has.
 fn label(archive: &SoundArchive, sound: SoundRef) -> String {
-    let (SoundId::Sequence(number) | SoundId::Effect { index: number, .. }) = sound.id;
+    let (SoundId::Sequence(number) | SoundId::Effect { index: number, .. } | SoundId::Sample { index: number, .. }) = sound.id;
     let symbol = symbol(archive, sound.id);
-    let name = known_name(sound).map_or_else(|| symbol.to_owned(), |name| format!("{name} ({symbol})"));
+    let name = known_name(sound).map_or_else(|| symbol.clone(), |name| format!("{name} ({symbol})"));
     controls::numbered(number as i64, &name, false)
 }
 
-fn row(ui: &mut Ui, archive: &SoundArchive, sound: SoundRef, open: Option<SoundRef>, action: &mut Option<SoundAction>) {
-    let response = Row::new(label(archive, sound)).selected(open == Some(sound)).show(ui).on_hover_text(tr!("sounds.row_hint"));
+/// A sample in a list, which has only what its header says to tell it by.
+fn sample_label(index: usize, info: &WaveInfo) -> String {
+    let rate = wave_rate(info.timer);
+    let looped = if info.loop_start.is_some() { tr!("sounds.sample_loops") } else { "" };
+    controls::numbered(index as i64, &format!("{:.2} s{looped}, {rate:.0} Hz, {}", info.samples as f64 / rate, encoding_name(info.encoding)), false)
+}
+
+fn row(ui: &mut Ui, label: String, sound: SoundRef, open: Option<SoundRef>, action: &mut Option<SoundAction>) {
+    let response = Row::new(label).selected(open == Some(sound)).show(ui).on_hover_text(tr!("sounds.row_hint"));
     if response.double_clicked() {
         *action = Some(SoundAction::Play(sound));
     } else if response.clicked() {
@@ -68,8 +83,9 @@ fn row(ui: &mut Ui, archive: &SoundArchive, sound: SoundRef, open: Option<SoundR
     }
 }
 
-/// The list, filtered by what is typed above it. `open` is the sound the document shows.
-pub fn show(ui: &mut Ui, session: &mut Session, filter: &mut String, open: Option<SoundRef>) -> Option<SoundAction> {
+/// The list, filtered by what is typed above it.
+pub fn show(ui: &mut Ui, session: &mut Session, filter: &mut String, player: &SoundPlayer) -> Option<SoundAction> {
+    let open = player.open();
     session.request_sounds();
     controls::search(ui, filter, tr!("sounds.filter"), Width::Fill);
     let wanted = filter.trim().to_lowercase();
@@ -81,16 +97,14 @@ pub fn show(ui: &mut Ui, session: &mut Session, filter: &mut String, open: Optio
         for (index, (path, slot)) in ARCHIVES.iter().zip(&session.sounds).enumerate() {
             ui.add_space(4.0);
             ui.label(RichText::new(if index == 0 { tr!("sounds.main") } else { tr!("sounds.minigames") }).weak()).on_hover_text(*path);
-            let archive = match &slot.archive {
-                None => {
+            if let Some(Err(error)) = &slot.archive {
+                controls::error_text(ui, format!("{path}: {error}"));
+            }
+            let Some(archive) = player.archive(index) else {
+                if !matches!(slot.archive, Some(Err(_))) {
                     controls::loading(ui, tr!("sounds.loading"));
-                    continue;
                 }
-                Some(Err(error)) => {
-                    controls::error_text(ui, format!("{path}: {error}"));
-                    continue;
-                }
-                Some(Ok(archive)) => archive,
+                continue;
             };
             let keep = |id: &SoundId| !filtered || label(archive, SoundRef { archive: index, id: *id }).to_lowercase().contains(&wanted);
             let (music, effects): (Vec<SoundId>, Vec<SoundId>) =
@@ -98,7 +112,10 @@ pub fn show(ui: &mut Ui, session: &mut Session, filter: &mut String, open: Optio
             // A filter opens every group it finds something in, apart from what was open before it.
             let title = |name: &str, count: usize| RichText::new(format!("{name} ({count})")).strong();
             let mut rows = |ui: &mut Ui, ids: &[SoundId]| {
-                ids.iter().for_each(|&id| row(ui, archive, SoundRef { archive: index, id }, open, &mut action));
+                for &id in ids {
+                    let sound = SoundRef { archive: index, id };
+                    row(ui, label(archive, sound), sound, open, &mut action);
+                }
             };
             if !music.is_empty() {
                 let start_open = filtered || index == 0;
@@ -119,6 +136,29 @@ pub fn show(ui: &mut Ui, session: &mut Session, filter: &mut String, open: Optio
                     controls::error_text(ui, format!("{}: {problem}", set.name));
                 }
             }
+            let samples: Vec<(usize, String)> = archive
+                .wave_archives
+                .iter()
+                .enumerate()
+                .filter_map(|(number, waves)| Some((number, controls::numbered(number as i64, &waves.as_ref()?.name, false))))
+                .filter(|(_, name)| !filtered || name.to_lowercase().contains(&wanted))
+                .collect();
+            if !samples.is_empty() {
+                controls::group(ui, ("sounds-samples", index, filtered), title(tr!("sounds.samples"), samples.len()), filtered, |ui| {
+                    for (waves, name) in &samples {
+                        controls::group(ui, ("sounds-waves", index, *waves), name.as_str(), false, |ui| {
+                            let infos = match archive.wave_archive(*waves).and_then(wave_infos) {
+                                Ok(infos) => infos,
+                                Err(error) => return drop(controls::error_text(ui, error.message)),
+                            };
+                            for (number, info) in infos.iter().enumerate() {
+                                let sound = SoundRef { archive: index, id: SoundId::Sample { archive: *waves, index: number } };
+                                row(ui, sample_label(number, info), sound, open, &mut action);
+                            }
+                        });
+                    }
+                });
+            }
             let streams: Vec<String> = archive
                 .streams
                 .iter()
@@ -133,7 +173,7 @@ pub fn show(ui: &mut Ui, session: &mut Session, filter: &mut String, open: Optio
                     streams.iter().for_each(|name| drop(controls::one_line(ui, name.as_str(), 0.0)));
                 });
             }
-            if filtered && music.is_empty() && effects.is_empty() && streams.is_empty() {
+            if filtered && music.is_empty() && effects.is_empty() && samples.is_empty() && streams.is_empty() {
                 ui.weak(tr!("sounds.nothing_found"));
             }
         }
@@ -151,6 +191,8 @@ struct SoundDoc {
     sound: SoundRef,
     archive: Arc<SoundArchive>,
     settings: Option<SequenceSettings>,
+    /// Of a sample: what its header says, and what plays it, a line each.
+    sample: Option<(WaveInfo, Vec<String>)>,
     /// The sound ready to play and how it runs, or why it cannot be read.
     playing: Result<(Arc<Mutex<Playing>>, SoundTimeline), String>,
     muted: u16,
@@ -162,16 +204,58 @@ struct SoundDoc {
 
 impl SoundDoc {
     fn new(archive: Arc<SoundArchive>, sound: SoundRef) -> Self {
-        let playing = archive.song(sound.id).map_err(|error| error.message).map(|song| {
-            let playback = SoundPlayback::new(Arc::new(song));
-            let timeline = playback.timeline();
-            (Arc::new(Mutex::new(Playing { playback, gain: 0.0 })), timeline)
-        });
-        Self { sound, settings: archive.settings(sound.id), archive, playing, muted: 0, solo: 0, repeat: true, problem: None }
+        let settings = archive.settings(sound.id);
+        let mut doc = Self {
+            sound,
+            settings,
+            archive: archive.clone(),
+            sample: None,
+            playing: Err(String::new()),
+            muted: 0,
+            solo: 0,
+            repeat: true,
+            problem: None,
+        };
+        doc.load(archive);
+        doc
     }
 
-    fn name(&self) -> &str {
-        known_name(self.sound).unwrap_or_else(|| symbol(&self.archive, self.sound.id))
+    /// Takes the sound from an archive, which may have been edited since: what is playing goes on from where it was.
+    fn load(&mut self, archive: Arc<SoundArchive>) {
+        let song = archive.song(self.sound.id).map_err(|error| error.message);
+        self.settings = archive.settings(self.sound.id);
+        self.sample = match self.sound.id {
+            SoundId::Sample { archive: waves, index } => archive.wave_archive(waves).and_then(wave_infos).ok().and_then(|infos| {
+                let users = archive.sample_users(waves).into_iter().filter(|(sample, ..)| *sample == index);
+                let bank = |number: usize| archive.banks.get(number).and_then(Option::as_ref).map_or("", |bank| bank.name.as_str());
+                let users = users.map(|(_, number, program)| tr!("sounds.instrument_of", number = program, bank = bank(number)));
+                Some((*infos.get(index)?, users.collect()))
+            }),
+            _ => None,
+        };
+        self.archive = archive;
+        self.playing = song.map(|song| {
+            let mut playback = SoundPlayback::new(Arc::new(song));
+            let timeline = playback.timeline();
+            if let Ok((shared, _)) = &self.playing {
+                let mut playing = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                playback.set_repeat(self.repeat);
+                playback.mute(self.silent());
+                playback.seek(playing.playback.position());
+                playing.playback = playback;
+                return (shared.clone(), timeline);
+            }
+            (Arc::new(Mutex::new(Playing { playback, gain: 0.0 })), timeline)
+        });
+    }
+
+    /// The tracks that are not to be heard, a bit each.
+    fn silent(&self) -> u16 {
+        if self.solo == 0 { self.muted } else { !self.solo }
+    }
+
+    fn name(&self) -> String {
+        known_name(self.sound).map_or_else(|| symbol(&self.archive, self.sound.id), str::to_owned)
     }
 
     /// Does something to the playback, if there is one.
@@ -181,7 +265,7 @@ impl SoundDoc {
     }
 
     fn apply(&self, volume: f32) {
-        let silent = if self.solo == 0 { self.muted } else { !self.solo };
+        let silent = self.silent();
         self.with(|playing| {
             playing.playback.mute(silent);
             playing.playback.set_repeat(self.repeat);
@@ -191,10 +275,21 @@ impl SoundDoc {
     }
 }
 
-/// The document that plays a sound, and the device it plays on.
+/// The document that plays and edits a sound, the archives it edits, and the device it plays on.
 #[derive(Default)]
 pub struct SoundPlayer {
     doc: Option<SoundDoc>,
+    /// Of [`ARCHIVES`], with what is edited in them.
+    archives: [Option<ArchiveDoc>; ARCHIVES.len()],
+    /// A file about to take the place of the sample `doc` shows, which is heard from it meanwhile.
+    import: Option<Import>,
+    /// Why a file could not, or an edit could not be made.
+    refused: Option<String>,
+    /// Waiting for a browser's file picker.
+    awaiting_file: bool,
+    memory: Option<MemoryReport>,
+    /// The person closed the tab with edits not saved, and is to be asked.
+    pub asking_close: bool,
     /// There while something is heard; letting go of it stops the device.
     output: Option<Box<dyn SoundOutput>>,
     /// From 0 to 1; read from the services when the first sound opens.
@@ -206,24 +301,56 @@ impl SoundPlayer {
         self.doc.as_ref().map(|doc| doc.sound)
     }
 
-    pub fn title(&self) -> &str {
-        self.doc.as_ref().map_or("…", SoundDoc::name)
+    pub fn title(&self) -> String {
+        self.doc.as_ref().map_or_else(|| "…".to_owned(), SoundDoc::name)
+    }
+
+    /// An archive with its unsaved edits.
+    pub fn archive(&self, index: usize) -> Option<&Arc<SoundArchive>> {
+        Some(&self.archives.get(index)?.as_ref()?.current)
+    }
+
+    /// Whether either archive has edits that were not saved. The two are saved, closed and asked about as one.
+    pub fn dirty(&self) -> bool {
+        self.archives.iter().flatten().any(ArchiveDoc::dirty)
+    }
+
+    /// The archive of the sound shown, which undo and redo work on.
+    pub fn editor(&mut self) -> Option<&mut dyn Undoable> {
+        let index = self.open()?.archive;
+        self.archives.get_mut(index)?.as_mut().map(|archive| archive as &mut dyn Undoable)
+    }
+
+    pub fn save(&mut self, session: &mut Session) {
+        for (index, archive) in self.archives.iter_mut().enumerate() {
+            if let Some(archive) = archive {
+                archive.end_edit();
+                archive.save(session, index);
+            }
+        }
     }
 
     pub fn close(&mut self) {
-        (self.doc, self.output) = (None, None);
+        (self.doc, self.output, self.import, self.refused, self.memory) = (None, None, None, None, None);
+        (self.asking_close, self.awaiting_file) = (false, false);
+    }
+
+    /// Closes the document and lets go of what was not saved.
+    pub fn discard(&mut self) {
+        self.archives.iter_mut().flatten().filter(|archive| archive.dirty()).for_each(ArchiveDoc::discard);
+        self.close();
     }
 
     /// Shows a sound, and plays it when asked to or when the one before it was playing.
-    pub fn act(&mut self, session: &Session, services: &dyn Services, action: SoundAction) {
+    pub fn act(&mut self, services: &dyn Services, action: SoundAction) {
         let (sound, play) = match action {
             SoundAction::Open(sound) => (sound, self.output.is_some()),
             SoundAction::Play(sound) => (sound, true),
         };
         if self.open() != Some(sound) {
-            let Some(archive) = session.sound_archive(sound.archive) else { return };
-            self.output = None;
-            self.doc = Some(SoundDoc::new(archive.clone(), sound));
+            let Some(archive) = self.archive(sound.archive).cloned() else { return };
+            (self.output, self.import, self.refused, self.awaiting_file) = (None, None, None, false);
+            self.doc = Some(SoundDoc::new(archive, sound));
         }
         self.volume.get_or_insert_with(|| {
             services.load(VOLUME_KEY).and_then(|text| text.parse::<f32>().ok()).filter(|volume| (0.0..=1.0).contains(volume)).unwrap_or(0.5)
@@ -250,17 +377,35 @@ impl SoundPlayer {
         }
     }
 
-    /// Follows the archive, which another project or a change on disk replaces, and the end of what is playing.
-    pub fn sync(&mut self, session: &Session) {
-        let Some(doc) = &mut self.doc else { return };
-        match session.sound_archive(doc.sound.archive) {
-            None => return self.close(),
-            Some(archive) if !Arc::ptr_eq(archive, &doc.archive) => {
-                self.output = None;
-                let SoundDoc { sound, muted, solo, repeat, .. } = *doc;
-                *doc = SoundDoc { muted, solo, repeat, ..SoundDoc::new(archive.clone(), sound) };
+    /// Follows the archives, which another project or a change on disk replaces, their edits, and the end of what is
+    /// playing.
+    pub fn sync(&mut self, session: &mut Session) {
+        for (index, done) in std::mem::take(&mut session.sounds_saved) {
+            if let Some(Some(archive)) = self.archives.get_mut(index) {
+                archive.save_answered(done);
             }
-            Some(_) => {}
+        }
+        let mut told = None;
+        for (index, archive) in self.archives.iter_mut().enumerate() {
+            match (session.sound_archive(index), &mut *archive) {
+                (Some(disk), Some(archive)) => told = archive.follow(disk).or(told),
+                (Some(disk), None) => *archive = Some(ArchiveDoc::new(disk.clone())),
+                // One that could not be read again keeps what was not saved of it; a project that closed takes it along.
+                (None, Some(edited)) if edited.dirty() && session.sounds.get(index).is_some_and(|slot| slot.archive.is_some()) => {}
+                (None, _) => *archive = None,
+            }
+        }
+        if let Some(told) = told {
+            session.report(told);
+        }
+        let Some(doc) = &mut self.doc else { return };
+        let Some(Some(edited)) = self.archives.get(doc.sound.archive) else { return self.close() };
+        let shown = self.import.as_mut().and_then(|import| import.archive(edited)).unwrap_or(&edited.current);
+        if !Arc::ptr_eq(shown, &doc.archive) {
+            doc.load(shown.clone());
+            if doc.playing.is_err() {
+                self.output = None;
+            }
         }
         if let Some(error) = self.output.as_ref().and_then(|output| output.error()) {
             (self.output, doc.problem) = (None, Some(error));
@@ -273,6 +418,21 @@ impl SoundPlayer {
 
     pub fn ui(&mut self, ui: &mut Ui, session: &mut Session, services: &dyn Services) {
         let Some(doc) = &mut self.doc else { return };
+        let index = doc.sound.archive;
+        let Some(Some(edited)) = self.archives.get_mut(index) else { return };
+        if self.awaiting_file
+            && let Some(picked) = services.take_picked_file()
+        {
+            self.awaiting_file = false;
+            take_file(edited, doc.sound.id, picked, &mut self.import, &mut self.refused);
+        }
+        let measured = doc.sample.is_some() || edited.edited();
+        if measured {
+            session.request_level_sounds();
+            self.memory = Some(MemoryReport::of(self.memory.take(), index, &doc.archive, session.level_sounds.as_ref()));
+        }
+        let memory = self.memory.as_ref().filter(|_| measured);
+        let (mut settings, mut replace, mut decision) = (None, false, None);
         let mut play = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -291,32 +451,80 @@ impl SoundPlayer {
                     }
                     ui.add_space(8.0);
                     let playing = self.output.is_some();
+                    if doc.sample.is_some() {
+                        replace = facts(ui, doc, &mut settings);
                     // Side by side where there is room: a song can use all sixteen tracks, and would push the rest down.
-                    if ui.available_width() > 700.0 {
+                    } else if ui.available_width() > 860.0 {
                         ui.columns_const(|[left, right]| {
                             tracks(left, doc, timeline, playing);
-                            facts(right, doc);
+                            facts(right, doc, &mut settings);
                         });
                     } else {
                         tracks(ui, doc, timeline, playing);
                         ui.add_space(8.0);
-                        facts(ui, doc);
+                        facts(ui, doc, &mut settings);
                     }
                     doc.apply(*volume);
                 }
                 Err(error) => {
                     controls::error_text(ui, error);
                     ui.add_space(8.0);
-                    facts(ui, doc);
+                    replace = facts(ui, doc, &mut settings);
                 }
             }
+            if let Some(refused) = &self.refused {
+                ui.add_space(8.0);
+                controls::error_text(ui, refused);
+            }
+            if let Some(import) = &mut self.import {
+                ui.add_space(8.0);
+                decision = import.ui(ui, edited);
+            }
+            if let Some(memory) = memory {
+                ui.add_space(8.0);
+                memory.ui(ui, index);
+            }
         });
+        if let Some(settings) = settings {
+            self.refused = edited.set_settings(doc.sound.id, settings).err();
+        }
+        // A drag, or typing in a box, is one step, however many values it goes through.
+        if ui.ctx().dragged_id().is_none() && ui.memory(|memory| memory.focused().is_none()) {
+            edited.end_edit();
+        }
+        match decision {
+            Some(ImportChoice::Apply) => {
+                if let Some(import) = self.import.take() {
+                    import.apply(edited);
+                }
+            }
+            Some(ImportChoice::Cancel) => self.import = None,
+            None => {}
+        }
+        if replace {
+            match services.open_file(tr!("sounds.replace.pick"), &["wav"]) {
+                Some(picked) => take_file(edited, doc.sound.id, picked, &mut self.import, &mut self.refused),
+                None => self.awaiting_file = services.pick_file_later(&["wav"]),
+            }
+        }
         if play {
             self.play(services);
         }
         if self.output.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
+    }
+}
+
+/// Offers a file the person chose in the place of the sample shown.
+fn take_file(edited: &ArchiveDoc, id: SoundId, picked: Result<(String, Vec<u8>), String>, import: &mut Option<Import>, refused: &mut Option<String>) {
+    let SoundId::Sample { archive, index } = id else { return };
+    let made = picked.and_then(|(name, bytes)| {
+        Import::new(edited, archive, index, name.clone(), &bytes).map_err(|problem| tr!("sounds.replace.refused", name, problem))
+    });
+    match made {
+        Ok(made) => (*import, *refused) = (Some(made), None),
+        Err(problem) => *refused = Some(problem),
     }
 }
 
@@ -355,12 +563,23 @@ fn transport(
                 .on_hover_text(tr!("sounds.loop_hint"))
                 .on_disabled_hover_text(tr!("sounds.does_not_loop"));
         });
-        if Button::new(tr!("sounds.export")).with_icon(icons::SAVE).show(ui).on_hover_text(tr!("sounds.export_hint")).clicked() {
+        if Button::new(tr!("sounds.export"))
+            .with_icon(icons::SAVE)
+            .show(ui)
+            .on_hover_text(if doc.sample.is_some() { tr!("sounds.export_sample_hint") } else { tr!("sounds.export_hint") })
+            .clicked()
+        {
             doc.apply(*volume);
-            // Rendered from a copy, so the device is not kept waiting for it.
-            if let Some(playback) = doc.with(|playing| playing.playback.clone()) {
+            let wav = match doc.sound.id {
+                SoundId::Sample { archive, index } => {
+                    doc.archive.wave_archive(archive).and_then(|file| parse_sample(file, index)).ok().map(|wave| wave.wav())
+                }
+                // Rendered from a copy, so the device is not kept waiting for it.
+                _ => doc.with(|playing| playing.playback.clone()).map(|playback| playback.wav()),
+            };
+            if let Some(wav) = wav {
                 let name: String = symbol(&doc.archive, doc.sound.id).chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
-                if let Err(error) = services.save_file(tr!("sounds.export"), &format!("{name}.wav"), "wav", &playback.wav()) {
+                if let Err(error) = services.save_file(tr!("sounds.export"), &format!("{name}.wav"), "wav", &wav) {
                     session.report(error);
                 }
             }
@@ -418,8 +637,9 @@ fn tracks(ui: &mut Ui, doc: &mut SoundDoc, timeline: SoundTimeline, playing: boo
     });
 }
 
-/// What the archive says about the sound.
-fn facts(ui: &mut Ui, doc: &SoundDoc) {
+/// What the archive says about the sound, and the settings that can be changed. A change goes in `changed`; the answer
+/// is whether a file was asked for in a sample's place.
+fn facts(ui: &mut Ui, doc: &SoundDoc, changed: &mut Option<SequenceSettings>) -> bool {
     let archive = &doc.archive;
     let named = |number: usize, name: Option<&str>| controls::numbered(number as i64, name.unwrap_or(tr!("sounds.missing")), false);
     let mut lines: Vec<(&str, String)> = Vec::new();
@@ -431,8 +651,23 @@ fn facts(ui: &mut Ui, doc: &SoundDoc) {
             lines.push((tr!("sounds.fact.set"), named(set, name)));
             lines.push((tr!("sounds.fact.number"), index.to_string()));
         }
+        SoundId::Sample { archive: waves, index } => {
+            let name = archive.wave_archives.get(waves).and_then(Option::as_ref).map(|waves| waves.name.as_str());
+            lines.push((tr!("sounds.fact.wave_archive"), named(waves, name)));
+            lines.push((tr!("sounds.fact.number"), index.to_string()));
+        }
     }
-    if let Ok((_, timeline)) = &doc.playing {
+    if let Some((info, users)) = &doc.sample {
+        let rate = wave_rate(info.timer);
+        let seconds = |samples: usize| format!("{:.2} s", samples as f64 / rate);
+        lines.push((tr!("sounds.fact.encoding"), encoding_name(info.encoding).to_owned()));
+        lines.push((tr!("sounds.fact.rate"), format!("{rate:.0} Hz")));
+        let length = seconds(info.samples);
+        let length = info.loop_start.map_or(length.clone(), |start| tr!("sounds.fact.loops", length, start = seconds(start)));
+        lines.push((tr!("sounds.fact.length"), length));
+        lines.push((tr!("sounds.fact.size"), bytes(info.bytes)));
+        lines.push((tr!("sounds.fact.used_by"), if users.is_empty() { tr!("sounds.no_instrument").to_owned() } else { users.join("\n") }));
+    } else if let Ok((_, timeline)) = &doc.playing {
         lines.push((
             tr!("sounds.fact.length"),
             match timeline.ending {
@@ -442,24 +677,7 @@ fn facts(ui: &mut Ui, doc: &SoundDoc) {
             },
         ));
     }
-    if let Some(settings) = doc.settings {
-        let bank = archive.banks.get(usize::from(settings.bank)).and_then(Option::as_ref);
-        lines.push((tr!("sounds.fact.bank"), named(usize::from(settings.bank), bank.map(|bank| bank.name.as_str()))));
-        let waves = bank.map(|bank| bank.wave_archives).unwrap_or_default().into_iter().flatten();
-        let waves: Vec<String> = waves
-            .map(|index| {
-                let index = usize::from(index);
-                named(index, archive.wave_archives.get(index).and_then(Option::as_ref).map(|waves| waves.name.as_str()))
-            })
-            .collect();
-        lines.push((tr!("sounds.fact.wave_archives"), if waves.is_empty() { tr!("sounds.none").to_owned() } else { waves.join("\n") }));
-        lines.push((tr!("sounds.fact.volume"), format!("{} / 127", settings.volume)));
-        let player = usize::from(settings.player);
-        let name = archive.players.get(player).and_then(Option::as_ref).map(|player| player.name.as_str());
-        lines.push((tr!("sounds.fact.player"), named(player, name)));
-        lines.push((tr!("sounds.fact.channel_priority"), settings.channel_priority.to_string()));
-        lines.push((tr!("sounds.fact.player_priority"), settings.player_priority.to_string()));
-    }
+    let mut replace = false;
     controls::section(ui, tr!("sounds.facts"), |ui| {
         egui::Grid::new("sound-facts").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
             for (name, value) in lines {
@@ -467,6 +685,63 @@ fn facts(ui: &mut Ui, doc: &SoundDoc) {
                 ui.label(value);
                 ui.end_row();
             }
+            if let Some(settings) = doc.settings {
+                *changed = settings_rows(ui, archive, settings);
+            }
         });
+        if let Some((_, users)) = &doc.sample {
+            if users.len() > 1 {
+                ui.weak(tr!("sounds.shared"));
+            }
+            replace = Button::new(tr!("sounds.replace.button")).with_icon(icons::FOLDER).show(ui).on_hover_text(tr!("sounds.replace.hint")).clicked();
+        }
     });
+    replace
+}
+
+/// A song's or an effect's settings, each to change; what they become, when they do.
+fn settings_rows(ui: &mut Ui, archive: &SoundArchive, was: SequenceSettings) -> Option<SequenceSettings> {
+    fn choices<T>(entries: &[Option<T>], name: impl Fn(&T) -> &str) -> Vec<(u32, &str)> {
+        entries.iter().enumerate().filter_map(|(number, entry)| Some((number as u32, name(entry.as_ref()?)))).collect()
+    }
+    /// Of the two drop-downs, whose names are long.
+    const WIDTH: f32 = 220.0;
+    let mut settings = was;
+    ui.weak(tr!("sounds.fact.bank"));
+    let banks = choices(&archive.banks, |bank| &bank.name);
+    if let Some(bank) = controls::filtered_choice("sound-bank", &banks, tr!("sounds.filter_banks")).width(WIDTH).show(ui, Some(was.bank.into())) {
+        settings.bank = bank as u16;
+    }
+    ui.end_row();
+    ui.weak(tr!("sounds.fact.wave_archives"));
+    let bank = archive.banks.get(usize::from(was.bank)).and_then(Option::as_ref);
+    let waves = bank.map(|bank| bank.wave_archives).unwrap_or_default().into_iter().flatten().map(usize::from);
+    let waves: Vec<String> = waves
+        .map(|index| {
+            let name = archive.wave_archives.get(index).and_then(Option::as_ref).map_or(tr!("sounds.missing"), |waves| waves.name.as_str());
+            controls::numbered(index as i64, name, false)
+        })
+        .collect();
+    ui.label(if waves.is_empty() { tr!("sounds.none").to_owned() } else { waves.join("\n") });
+    ui.end_row();
+    let level = |ui: &mut Ui, name: &str, hint: &str, value: &mut u8| {
+        ui.weak(name).on_hover_text(hint);
+        let mut shown = *value;
+        // A value a mod set past the range is shown, not changed by being looked at.
+        ui.add(controls::number(&mut shown).range(0..=127).clamp_existing_to_range(false)).on_hover_text(hint);
+        *value = shown;
+        ui.end_row();
+    };
+    level(ui, tr!("sounds.fact.volume"), tr!("sounds.volume_hint"), &mut settings.volume);
+    level(ui, tr!("sounds.fact.channel_priority"), tr!("sounds.channel_priority_hint"), &mut settings.channel_priority);
+    level(ui, tr!("sounds.fact.player_priority"), tr!("sounds.player_priority_hint"), &mut settings.player_priority);
+    ui.weak(tr!("sounds.fact.player"));
+    let players = choices(&archive.players, |player| &player.name);
+    if let Some(player) =
+        controls::filtered_choice("sound-player", &players, tr!("sounds.filter_players")).width(WIDTH).show(ui, Some(was.player.into()))
+    {
+        settings.player = player as u8;
+    }
+    ui.end_row();
+    (settings != was).then_some(settings)
 }

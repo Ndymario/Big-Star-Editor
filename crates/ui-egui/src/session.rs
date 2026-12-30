@@ -9,7 +9,7 @@ use bigstar_core::Error;
 use bigstar_formats::SoundArchive;
 use bigstar_protocol::{
     ActorCatalog, DirectoryListing, DrawCommand, Event, FileWrite, FilesystemListing, FoundEntity, GraphicsSubject, LayerListing, LevelBytes,
-    LevelEdit, LevelId, LevelListing, LevelSnapshot, LogLevel, ProjectData, ProjectInfo, ProjectMode, ProjectSettings, ProjectSummary,
+    LevelEdit, LevelId, LevelListing, LevelSnapshot, LevelSounds, LogLevel, ProjectData, ProjectInfo, ProjectMode, ProjectSettings, ProjectSummary,
     ROM_CHUNK_BYTES, RecoverableLevel, Request, RequestId, Response, ResponseResult, TextureData, TextureId, TilesetResources,
 };
 use bigstar_protocol::{BuildConfigKind, BuildDiagnostic, BuildEvent, BuildOutcome, DiagnosticLevel};
@@ -54,6 +54,9 @@ enum Pending {
     ReadFile(FileRead),
     /// One of `sounds::ARCHIVES`.
     SoundArchive(usize),
+    /// Writing one of them.
+    SoundSave(usize),
+    LevelSounds,
     /// A file write or removal: when it is answered the listing is fetched again.
     FileChange,
     FileTargets(String),
@@ -212,6 +215,11 @@ pub struct Session {
     pub file_reads: Vec<(String, FileRead, Vec<u8>)>,
     /// The sound archives, once the Music & Sound tab has asked for them.
     pub sounds: [SoundSlot; ARCHIVES.len()],
+    /// The sound archives whose saving was answered since this was last taken, and whether they were saved.
+    pub sounds_saved: Vec<(usize, bool)>,
+    /// What each level loads of the sounds, once asked for.
+    pub level_sounds: Option<Arc<Vec<LevelSounds>>>,
+    level_sounds_asked: bool,
     /// Which variants already hold a module copy of a path, once asked.
     pub file_targets: Option<(String, Vec<String>)>,
     /// The ROM banner, once asked for: its bytes and the configured file an edit goes to.
@@ -282,6 +290,9 @@ impl Session {
             listed_archives: HashSet::new(),
             file_reads: Vec::new(),
             sounds: Default::default(),
+            sounds_saved: Vec::new(),
+            level_sounds: None,
+            level_sounds_asked: false,
             file_targets: None,
             banner: None,
             tileset_resources: None,
@@ -594,6 +605,7 @@ impl Session {
 
     /// Fetches the sound archives again if they have been. What they held stays until the answer.
     fn refresh_sounds(&mut self) {
+        self.level_sounds_asked = false;
         if self.sounds.iter().any(|slot| slot.asked) {
             self.sounds.iter_mut().for_each(|slot| slot.asked = false);
             self.request_sounds();
@@ -603,6 +615,21 @@ impl Session {
     /// A sound archive that has been read.
     pub fn sound_archive(&self, index: usize) -> Option<&Arc<SoundArchive>> {
         self.sounds.get(index)?.archive.as_ref()?.as_ref().ok()
+    }
+
+    pub fn save_sounds(&mut self, index: usize, bytes: Vec<u8>) {
+        if let Some(path) = ARCHIVES.get(index) {
+            self.request(Request::WriteFile { path: (*path).to_owned(), bytes }, Pending::SoundSave(index));
+        }
+    }
+
+    /// Asks what each level loads of the sounds, unless that was asked since anything was last saved. What there was
+    /// stays until the answer.
+    pub fn request_level_sounds(&mut self) {
+        if !self.level_sounds_asked {
+            self.level_sounds_asked = true;
+            self.request(Request::LevelSounds, Pending::LevelSounds);
+        }
     }
 
     pub fn write_file(&mut self, path: &str, bytes: Vec<u8>) {
@@ -766,6 +793,9 @@ impl Session {
                     }
                     return;
                 }
+                if let Pending::SoundSave(index) = kind {
+                    self.sounds_saved.push((index, false));
+                }
                 self.history_steps = None;
                 if kind == Pending::Filesystem {
                     self.filesystem_requested = false;
@@ -895,7 +925,11 @@ impl Session {
                     slot.archive = Some(bigstar_formats::parse_sound_archive(bytes).map(Arc::new).map_err(|error| error.message));
                 }
             }
-            (Pending::FileChange, Response::Done) => {
+            (Pending::LevelSounds, Response::LevelSounds(levels)) => self.level_sounds = Some(Arc::new(levels)),
+            (kind @ (Pending::FileChange | Pending::SoundSave(_)), Response::Done) => {
+                if let Pending::SoundSave(index) = kind {
+                    self.sounds_saved.push((index, true));
+                }
                 self.note_saved();
                 self.refresh_sounds();
                 self.refresh_filesystem();
@@ -1023,6 +1057,7 @@ impl Session {
     /// Everything that belonged to the project that just closed.
     /// Something was saved: into the ROM's file, or for an uploaded ROM into the host's memory only, until downloaded.
     fn note_saved(&mut self) {
+        self.level_sounds_asked = false;
         if self.uploaded() {
             self.undownloaded = true;
         }
@@ -1060,6 +1095,8 @@ impl Session {
         self.listed_archives.clear();
         self.file_reads.clear();
         self.sounds = Default::default();
+        self.sounds_saved.clear();
+        (self.level_sounds, self.level_sounds_asked) = (None, false);
         self.file_targets = None;
         self.forget_project_graphics();
     }

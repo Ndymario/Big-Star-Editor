@@ -1,5 +1,5 @@
 use bigstar_core::{ErrorCode, Fx32};
-use bigstar_formats::{NSMB_LEVEL_BLOCK_COUNT, NsmbLevelObject};
+use bigstar_formats::{AreaSounds, NSMB_LEVEL_BLOCK_COUNT, NsmbLevelObject};
 use bigstar_level::{BackgroundLayer, EditableLevel, IndexedLevelValue, LevelEntityInsertions, LevelEntitySelection, LevelEntityUpdates};
 use bigstar_project::test_support::{RomFile, TempDir, make_narc, make_rom, write_bytes};
 use bigstar_protocol::{
@@ -784,6 +784,36 @@ fn finders_search_every_level_including_unsaved_edits() {
     assert!(found.iter().all(|f| f.area != "course/A01_1"));
     let Response::Found(none) = session.handle(Request::FindEntities { sprites: true, id: 9999 }).unwrap() else { panic!() };
     assert!(none.is_empty());
+    let Response::LevelSounds(sounds) = session.handle(Request::LevelSounds).unwrap() else { panic!() };
+    let open = AreaSounds::of(&opened.course).into_iter().collect::<Vec<_>>();
+    assert!(sounds.len() > 1 && !open.is_empty() && sounds.iter().any(|level| level.title == opened.title && level.sounds == open));
+}
+
+/// Against a real USA ROM, named by `BIGSTAR_NSMB_ROM`: the game's own levels all have the memory for their sounds, or the
+/// way it is counted is wrong. Skipped without one.
+#[test]
+fn a_real_roms_levels_fit_the_sound_memory() {
+    let Some(rom) = std::env::var_os("BIGSTAR_NSMB_ROM") else { return };
+    let dir = TempDir::new("host-sound-memory");
+    let path = dir.path().join("game.nds");
+    std::fs::copy(rom, &path).unwrap();
+    let mut session = Host::for_local_roms(crate::HostOptions::default()).session();
+    session.handle(Request::OpenRom { path: path.to_string_lossy().into_owned() }).unwrap();
+    let Response::FileBytes { bytes, .. } = session.handle(Request::ReadFile { path: "sound_data.sdat".into() }).unwrap() else { panic!() };
+    let archive = bigstar_formats::parse_sound_archive(bytes).unwrap();
+    let Response::LevelSounds(levels) = session.handle(Request::LevelSounds).unwrap() else { panic!() };
+    let mut fullest = (0, String::new());
+    for level in levels.iter().filter(|level| !level.area.contains("/J")) {
+        for area in &level.sounds {
+            let (all, song) = archive.area_memory(*area);
+            assert!(all.fits() && song.is_none_or(|song| song.fits()), "{} {all:?} {song:?}", level.title);
+            fullest = fullest.max((all.used, level.area.clone()));
+        }
+    }
+    // As much as the game itself has in use there, in an emulator.
+    assert_eq!(fullest, (782_744, "course/A08_2".to_owned()));
+    let songs = (0..archive.sequences.len()).filter(|song| archive.sequences[*song].is_some());
+    assert!(songs.into_iter().all(|song| archive.song_memory(song).fits()));
 }
 
 #[test]

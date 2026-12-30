@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::{Song, Voice, VoiceKind, Wave};
+use crate::{Song, Voice, VoiceKind, Wave, write_wav};
 
 /// The clock the channels' timers count, in Hz.
 pub const SOUND_CLOCK: u32 = 16_756_991;
@@ -921,19 +921,6 @@ impl SoundPlayback {
                 data.extend(((side * 32767.0).round() as i16).to_le_bytes());
             }
         }
-        let size = data.len() as u32;
-        let mut wav = Vec::with_capacity(data.len() + 44);
-        wav.extend(b"RIFF");
-        wav.extend((size + 36).to_le_bytes());
-        wav.extend(b"WAVEfmt ");
-        wav.extend(16u32.to_le_bytes());
-        wav.extend([1, 0, 2, 0]);
-        wav.extend(SOUND_RATE.to_le_bytes());
-        wav.extend((SOUND_RATE * 4).to_le_bytes());
-        wav.extend([4, 0, 16, 0]);
-        wav.extend(b"data");
-        wav.extend(size.to_le_bytes());
-        wav.extend(data);
-        wav
+        write_wav(&data, 2, SOUND_RATE, None)
     }
 }

@@ -2,7 +2,12 @@
 
 use std::sync::Arc;
 
+use bigstar_core::LittleEndianReader;
+
 use super::*;
+use crate::sound_archive::offsets;
+use crate::sound_edit::{replace_file, replace_sample};
+use crate::wav::write_wav;
 
 fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|value| value.to_le_bytes()).collect()
@@ -270,19 +275,208 @@ fn a_damaged_archive_is_an_error_or_a_noise() {
     }
 }
 
-/// Against a real ROM, named by `BIGSTAR_NSMB_ROM`: everything in both its sound archives reads and plays, and nearly
-/// all of it is heard. Skipped without one.
+/// A second of a sine at `frequency`, as a WAV file of 16 bits on each of two sides.
+fn sine_wav(frequency: f64, rate: u32) -> Vec<u8> {
+    let sample = |at: u32| ((f64::from(at) * frequency * std::f64::consts::TAU / f64::from(rate)).sin() * 20000.0) as i16;
+    let data: Vec<u8> = (0..rate).flat_map(|at| [sample(at), sample(at)]).flat_map(i16::to_le_bytes).collect();
+    write_wav(&data, 2, rate, None)
+}
+
 #[test]
-fn a_real_roms_sounds_all_play() {
-    let Some(path) = std::env::var_os("BIGSTAR_NSMB_ROM") else { return };
-    let rom = std::fs::read(path).unwrap();
+fn an_archive_is_written_as_it_was_read_and_an_edit_changes_only_itself() {
+    let original = parse_sound_archive(demo()).unwrap();
+    assert!(original.edited(&SoundEdits::default()).unwrap().bytes == demo());
+    let louder = SequenceSettings { bank: 0, volume: 90, channel_priority: 1, player_priority: 2, player: 3 };
+    let sample =
+        encode_wave(&parse_wav(&sine_wav(440.0, 22050)).unwrap(), &WaveChoice { encoding: WaveEncoding::Pcm8, timer: None, looped: None }).unwrap();
+    let mut edits = SoundEdits::default();
+    edits.set_settings(&original, SoundId::Sequence(2), louder).unwrap();
+    edits.set_settings(&original, COIN, louder).unwrap();
+    edits.replace_sample(&original, 0, 0, &sample).unwrap();
+    let edited = original.edited(&edits).unwrap();
+    assert_eq!((edited.settings(SoundId::Sequence(2)), edited.settings(COIN)), (Some(louder), Some(louder)));
+    assert_eq!(edited.settings(SoundId::Sequence(0)), original.settings(SoundId::Sequence(0)));
+    let kept = |archive: &SoundArchive| [0, 1, 3].map(|file| archive.file(file).unwrap().to_vec());
+    assert!(kept(&edited) == kept(&original), "the songs and the bank are as they were");
+    assert_eq!(edited.effect(0, 1).unwrap().name, "SE_DEMO_COIN");
+    let (before, after) = (parse_sample(original.file(4).unwrap(), 1).unwrap(), parse_sample(edited.file(4).unwrap(), 1).unwrap());
+    assert_eq!((before.samples, before.timer), (after.samples, after.timer));
+    assert_eq!(edited.bytes.len(), LittleEndianReader::new(&edited.bytes).u32(8).unwrap() as usize);
+    // Each put back as it was, nothing is left of the edits.
+    let settings = original.settings(COIN).unwrap();
+    edits.set_settings(&original, SoundId::Sequence(2), settings).unwrap();
+    edits.set_settings(&original, COIN, settings).unwrap();
+    let info = wave_infos(original.file(4).unwrap()).unwrap()[0];
+    let at = 0x3c + 8;
+    edits.replace_sample(&original, 0, 0, &original.file(4).unwrap()[at..at + info.bytes]).unwrap();
+    assert!(edits.is_empty());
+    assert!(edits.replace_sample(&original, 0, 9, &sample).is_err() && edits.replace_sample(&original, 0, 0, &[7; 20]).is_err());
+}
+
+/// Two files on the same bytes: changing one leaves the other, and what follows, alone.
+#[test]
+fn a_file_that_shares_its_bytes_is_changed_on_its_own() {
+    let mut bytes = demo();
+    let fat = LittleEndianReader::new(&bytes).u32(0x20).unwrap() as usize;
+    bytes.copy_within(fat + 12 + 32..fat + 12 + 40, fat + 12 + 48);
+    let original = parse_sound_archive(bytes).unwrap();
+    assert_eq!(original.files[2], original.files[3]);
+    let mut edits = SoundEdits::default();
+    edits.set_settings(&original, COIN, SequenceSettings { volume: 5, ..original.settings(COIN).unwrap() }).unwrap();
+    let edited = original.edited(&edits).unwrap();
+    assert_eq!(edited.settings(COIN).unwrap().volume, 5);
+    assert!([0, 1, 3, 4].iter().all(|file| edited.file(*file).unwrap() == original.file(*file).unwrap()));
+}
+
+#[test]
+fn a_wav_becomes_a_sample_of_the_same_pitch_in_every_encoding() {
+    for (frequency, rate) in [(440.0, 44_100), (261.63, 8000), (880.0, 96_000)] {
+        let sound = parse_wav(&sine_wav(frequency, rate)).unwrap();
+        assert_eq!((sound.rate, sound.channels, sound.samples.len()), (rate, 2, rate as usize));
+        for encoding in WaveEncoding::ALL {
+            for timer in [None, Some(1001), Some(700)] {
+                // Loops from its middle to nearly its end, neither of them on a word of any encoding.
+                let end = (rate as f64 * 0.9) as usize | 1;
+                for looped in [None, Some((rate as usize / 2 + 1, end))] {
+                    let made = encode_wave(&sound, &WaveChoice { encoding, timer, looped }).unwrap();
+                    assert_eq!(made.len() % 4, 0);
+                    let wave = decode_wave(&made).unwrap();
+                    assert_eq!((wave.loop_start.is_some(), wave.loop_start.unwrap_or(0) % encoding.word()), (looped.is_some(), 0));
+                    assert_eq!((wave.samples.len() - wave.loop_start.unwrap_or(0)) % encoding.word(), 0);
+                    let played: Vec<f32> = wave.samples.iter().map(|sample| f32::from(*sample)).collect();
+                    // Played at its timer's rate, which whole numbers bring within 3 cents of what was asked for.
+                    // Near either end's silence the encoder can cross nothing once more than the sound does.
+                    let heard = pitch(&played[played.len() / 20..played.len() * 19 / 20], 1) * wave_rate(wave.timer);
+                    near((heard / frequency).log2() * 1200.0, 0.0, 1.5);
+                    let peak = played.iter().fold(0f32, |peak, sample| peak.max(sample.abs()));
+                    near(peak.into(), 20000.0, 900.0);
+                }
+            }
+        }
+    }
+}
+
+/// One wave of a tone, as instruments loop them: stretched to whole words it would be out of tune, so it goes round more
+/// than once.
+#[test]
+fn a_short_loop_stays_in_tune() {
+    let data: Vec<u8> = (0..45).flat_map(|at| (((f64::from(at) * std::f64::consts::TAU / 45.0).sin() * 16000.0) as i16).to_le_bytes()).collect();
+    let sound = parse_wav(&write_wav(&data, 1, 22050, Some((0, 45)))).unwrap();
+    assert_eq!(sound.looped, Some((0, 45)));
+    for encoding in WaveEncoding::ALL {
+        let wave = decode_wave(&encode_wave(&sound, &WaveChoice { encoding, timer: None, looped: sound.looped }).unwrap()).unwrap();
+        let rate = wave_rate(wave.timer);
+        let mut playback = SoundPlayback::new(Arc::new(Song::of_sample(wave)));
+        assert_eq!(playback.timeline().ending, SoundEnding::Endless);
+        near(pitch(&hear(&mut playback, 2.0), SOUND_RATE), rate / 45.0, 0.7);
+    }
+}
+
+#[test]
+fn a_sample_exports_with_its_loop_and_comes_back_as_it_was() {
+    let archive = parse_sound_archive(demo()).unwrap();
+    let wave = parse_sample(archive.file(4).unwrap(), 0).unwrap();
+    let sound = parse_wav(&wave.wav()).unwrap();
+    assert_eq!(sound.looped, Some((0, 64)));
+    let again = encode_wave(&sound, &WaveChoice { encoding: WaveEncoding::Pcm16, timer: None, looped: sound.looped }).unwrap();
+    assert_eq!(again, archive.file(4).unwrap()[0x44..0x44 + 12 + 128]);
+}
+
+#[test]
+fn a_file_that_cannot_be_a_sample_says_why() {
+    let good = sine_wav(440.0, 8000);
+    let with = |at: usize, value: &[u8]| {
+        let mut bytes = good.clone();
+        bytes[at..at + value.len()].copy_from_slice(value);
+        parse_wav(&bytes).map(|_| ()).unwrap_err()
+    };
+    assert_eq!(parse_wav(b"ID3 not one of these").unwrap_err(), WavProblem::NotWav);
+    assert_eq!(with(20, &[2, 0]), WavProblem::Compressed(2));
+    assert_eq!(with(34, &[12, 0]), WavProblem::Bits(12));
+    assert_eq!((with(22, &[0, 0]), with(24, &[0; 4])), (WavProblem::Damaged, WavProblem::Damaged));
+    assert_eq!(parse_wav(&good[..44]).unwrap_err(), WavProblem::Empty);
+    assert_eq!(parse_wav(&good[..30]).unwrap_err(), WavProblem::Damaged);
+    // One cut off in its samples is read as far as it goes.
+    assert_eq!(parse_wav(&good[..44 + 400]).unwrap().samples.len(), 100);
+    let sound = parse_wav(&good).unwrap();
+    let choice = |looped| WaveChoice { encoding: WaveEncoding::Pcm16, timer: None, looped };
+    assert_eq!(encode_wave(&sound, &choice(Some((10, 9)))).unwrap_err(), WavProblem::Loop);
+    assert_eq!(encode_wave(&sound, &choice(Some((10, 9000)))).unwrap_err(), WavProblem::Loop);
+    let long = WavSound { samples: vec![0.1; 1 << 20], ..sound };
+    assert_eq!(encode_wave(&long, &choice(None)).unwrap_err(), WavProblem::TooLong);
+    assert_eq!(
+        encode_wave(&WavSound { samples: vec![0.1; 200_000], ..long }, &choice(Some((150_000, 160_000)))).unwrap_err(),
+        WavProblem::LoopTooFar
+    );
+}
+
+#[test]
+fn a_sample_knows_its_instruments_and_a_group_its_memory() {
+    let archive = parse_sound_archive(demo()).unwrap();
+    assert_eq!(archive.sample_users(0), [(0, 0, 2)]);
+    let area = AreaSounds { group: 9, background: 0x2f, song: Some(2) };
+    let (all, song) = archive.area_memory(area);
+    // The song's own memory holds its bank, its samples and its sequence, each with 32 bytes over and a block's head.
+    let size = |file: u32| 32 + (archive.file(file).unwrap().len() + 32).next_multiple_of(32);
+    assert_eq!(song.unwrap().used, 128 + size(1) + size(3) + size(4));
+    assert!(all.fits() && song.unwrap().fits() && archive.area_memory(AreaSounds { background: 0, ..area }).1.is_none());
+}
+
+/// The sound archives of the ROM that `BIGSTAR_NSMB_ROM` names.
+fn real_archives() -> Option<[(&'static str, SoundArchive); 2]> {
+    let rom = std::fs::read(std::env::var_os("BIGSTAR_NSMB_ROM")?).unwrap();
     let header = bigstar_nds::parse_rom_header(&rom).unwrap();
     let region = |offset: u32, size: u32| &rom[offset as usize..(offset + size) as usize];
     let fat = bigstar_nds::parse_fat(region(header.fat.rom_offset, header.fat.size)).unwrap();
     let files = bigstar_nds::parse_fnt(region(header.fnt.rom_offset, header.fnt.size)).unwrap();
-    for (name, sounds) in [("sound_data.sdat", 502), ("mgvs_sound_data.sdat", 654)] {
+    Some(["sound_data.sdat", "mgvs_sound_data.sdat"].map(|name| {
         let entry = fat[usize::from(files.iter().find(|file| file.path == name).unwrap().id)];
-        let archive = parse_sound_archive(region(entry.start_address, entry.size()).to_vec()).unwrap();
+        (name, parse_sound_archive(region(entry.start_address, entry.size()).to_vec()).unwrap())
+    }))
+}
+
+/// Against a real ROM: every file of both archives, put back where it is, gives the archive byte for byte; and any one
+/// made longer or shorter leaves every other as it was.
+#[test]
+fn a_real_roms_archives_are_written_back_byte_for_byte() {
+    let Some(archives) = real_archives() else { return };
+    for (name, archive) in &archives {
+        for file in 0..archive.files.len() {
+            assert!(replace_file(&archive.bytes, file, archive.file(file as u32).unwrap()).unwrap() == archive.bytes, "{name} {file}");
+        }
+        for file in (0..archive.files.len()).step_by(7) {
+            for size in [1, 40, 5000] {
+                let changed = parse_sound_archive(replace_file(&archive.bytes, file, &vec![7; size]).unwrap()).unwrap();
+                assert_eq!(changed.file(file as u32).unwrap(), vec![7; size]);
+                assert!(changed.files.iter().all(|range| range.start % 32 == 0));
+                assert!(
+                    (0..archive.files.len())
+                        .filter(|other| *other != file)
+                        .all(|other| changed.file(other as u32).unwrap() == archive.file(other as u32).unwrap())
+                );
+                assert_eq!(
+                    changed.sounds().len(),
+                    if archive.sets.iter().flatten().any(|set| set.file as usize == file) { changed.sounds().len() } else { archive.sounds().len() }
+                );
+            }
+        }
+        for info in archive.wave_archives.iter().flatten() {
+            let file = archive.file(info.file).unwrap();
+            for (index, at) in offsets(&LittleEndianReader::new(file), 0x38).unwrap().into_iter().enumerate() {
+                let sample = &file[at as usize..][..wave_infos(file).unwrap()[index].bytes];
+                assert!(replace_sample(file, index, sample).unwrap() == file, "{name} {} {index}", info.name);
+            }
+        }
+        assert!(archive.minigame_memory().iter().all(|(_, memory)| memory.fits()) || *name == "sound_data.sdat");
+    }
+}
+
+/// Against a real ROM, named by `BIGSTAR_NSMB_ROM`: everything in both its sound archives reads and plays, and nearly
+/// all of it is heard. Skipped without one.
+#[test]
+fn a_real_roms_sounds_all_play() {
+    let Some(archives) = real_archives() else { return };
+    for ((name, archive), sounds) in archives.iter().zip([502, 654]) {
         assert!(archive.sets.iter().flatten().all(|set| set.problem.is_none()));
         let ids = archive.sounds();
         let silent = ids.iter().filter(|id| {

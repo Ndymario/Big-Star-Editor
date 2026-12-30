@@ -34,6 +34,7 @@ mod properties_ui;
 mod resource_editor;
 mod services;
 mod session;
+mod sound_edits;
 mod sounds;
 mod theme;
 mod theme_editor;

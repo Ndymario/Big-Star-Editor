@@ -28,7 +28,7 @@ The theme, the control set and the motion helpers (`theme.rs`, `controls.rs`, `d
 
 Nitro Studio 2 has no license file. Its use here rests on Gota7's permission to use it for research and as a base for Big Star's own implementation, as reported by Nolan (Ndymario), this repository's owner. Nothing is taken from the libraries Nitro Studio 2 bundles as binaries.
 
-The hardware's own behaviour (the mixer's rate, timers, channel volume and ADPCM) is as [GBATEK](https://problemkaputt.de/gbatek.htm) describes it. No sound, sequence, bank or sample of the game's is in this repository: `crates/ui-egui/assets/demo/demo.sdat` is made by a test in `crates/formats/src/sound_tests.rs` from tones computed there.
+The hardware's own behaviour (the mixer's rate, timers, channel volume and ADPCM) is as [GBATEK](https://problemkaputt.de/gbatek.htm) describes it. The archive writer (`sound_edit.rs`), the WAV reader, resampler and ADPCM encoder (`wav.rs`) and the count of the game's sound memory (`sound_memory.rs`) are this repository's own; the sizes and the loading order in the last were found by reading a decompilation of the game, from which no code is copied. No sound, sequence, bank or sample of the game's is in this repository: `crates/ui-egui/assets/demo/demo.sdat` is made by a test in `crates/formats/src/sound_tests.rs` from tones computed there.
 
 The desktop app reaches the speakers through [cpal](https://github.com/RustAudio/cpal), under Apache-2.0.
 

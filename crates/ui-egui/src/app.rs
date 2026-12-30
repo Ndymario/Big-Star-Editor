@@ -50,6 +50,7 @@ enum Leave {
 enum Confirm {
     Leave(Leave),
     Close(LevelId),
+    CloseSounds,
     Quit,
 }
 
@@ -885,6 +886,9 @@ impl BigStarApp {
         {
             self.confirm = Some(Confirm::Close(level));
         }
+        if self.confirm.is_none() && std::mem::take(&mut self.workspace.sounds.asking_close) {
+            self.confirm = Some(Confirm::CloseSounds);
+        }
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
@@ -942,9 +946,12 @@ impl BigStarApp {
     }
 
     /// Closing the window with unsaved edits asks first.
+    fn unsaved(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::dirty) || self.workspace.sounds.dirty()
+    }
+
     fn guard_quit(&mut self, ctx: &egui::Context) {
-        let dirty = self.session.as_ref().is_some_and(Session::dirty);
-        if dirty && !self.allow_quit && ctx.input(|i| i.viewport().close_requested()) {
+        if self.unsaved() && !self.allow_quit && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.confirm = Some(Confirm::Quit);
         }
@@ -1051,7 +1058,7 @@ impl BigStarApp {
             let rom_mode = session.rom_mode();
             let has_project = session.project.is_some();
             // What undo and redo would take back, for the Edit menu and the toolbar both.
-            let (mut undo_names, mut redo_names, mut can_undo, mut can_redo, can_save) =
+            let (mut undo_names, mut redo_names, mut can_undo, mut can_redo, mut can_save) =
                 session.level().map_or((Vec::new(), Vec::new(), false, false, false), |view| {
                     let s = &view.snapshot;
                     (s.undo_names.clone(), s.redo_names.clone(), idle && s.can_undo, idle && s.can_redo, idle && s.dirty)
@@ -1059,6 +1066,9 @@ impl BigStarApp {
             // A graphics editor in front keeps its own history.
             if let Some(history) = workspace.editor_history() {
                 (undo_names, redo_names, can_undo, can_redo) = history;
+            }
+            if workspace.sound_in_front() {
+                can_save = workspace.sounds.dirty();
             }
             // A ROM opened without a workspace is the whole connection, so closing it ends the connection.
             let close_host = if session.has_workspace() {
@@ -1353,8 +1363,8 @@ impl BigStarApp {
                 Left::Filesystem => self.files.show(ui, session, &*self.services),
                 Left::Layers => crate::layer_list::show(ui, session, &mut self.layer_list),
                 Left::Sounds => {
-                    if let Some(action) = crate::sounds::show(ui, session, &mut self.sound_filter, self.workspace.sounds.open()) {
-                        self.workspace.sound(session, &*self.services, action);
+                    if let Some(action) = crate::sounds::show(ui, session, &mut self.sound_filter, &self.workspace.sounds) {
+                        self.workspace.sound(&*self.services, action);
                     }
                 }
                 Left::Levels => {
@@ -1770,6 +1780,7 @@ impl BigStarApp {
         let undownloaded = self.session.as_ref().is_some_and(|session| session.undownloaded);
         let (text, leave) = match question {
             Confirm::Close(_) => (tr!("app.confirm.close_text"), tr!("app.confirm.close_leave")),
+            Confirm::CloseSounds => (tr!("app.confirm.close_sounds_text"), tr!("app.confirm.close_leave")),
             Confirm::Quit if undownloaded => (tr!("app.confirm.quit_download_text"), tr!("app.confirm.quit_download_leave")),
             Confirm::Leave(_) if undownloaded => (tr!("app.confirm.leave_download_text"), tr!("app.confirm.leave_download_leave")),
             Confirm::Quit => (tr!("app.confirm.quit_text"), tr!("app.confirm.quit_leave")),
@@ -1800,6 +1811,7 @@ impl BigStarApp {
                             self.workspace.discard_document(session, level);
                         }
                     }
+                    Confirm::CloseSounds => self.workspace.discard_sounds(),
                     Confirm::Quit => {
                         self.allow_quit = true;
                         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1867,6 +1879,7 @@ impl BigStarApp {
             Action::Undo => session.undo(),
             Action::Redo => session.redo(),
             Action::History { undo, steps } => session.step_history(undo, steps),
+            Action::Save if self.workspace.sound_in_front() => self.workspace.sounds.save(session),
             Action::Save => session.save(),
             Action::Leave(target) => self.request_leave(target),
             Action::OpenProject(path) => session.open_project(&path),
@@ -1895,7 +1908,7 @@ impl BigStarApp {
     }
 
     fn request_leave(&mut self, target: Leave) {
-        if self.session.as_ref().is_some_and(Session::dirty) {
+        if self.unsaved() {
             self.confirm = Some(Confirm::Leave(target));
         } else {
             self.leave(target);

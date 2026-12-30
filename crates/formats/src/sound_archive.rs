@@ -1,6 +1,5 @@
 //! The game's sound archives (SDAT) and what is in them: sequences (SSEQ), sets of sound effects (SSAR), instrument
-//! banks (SBNK) and samples (SWAR). Read only. Everything an entry says is kept, reserved fields included, and the files
-//! stay as they are in `bytes`, so an archive can be written back from this.
+//! banks (SBNK) and samples (SWAR). The files stay as they are in `bytes`; `sound_edit.rs` changes them there.
 //!
 //! The layouts are those of Nitro Studio 2's `docs/specs`; see docs/licenses.md.
 
@@ -113,7 +112,15 @@ pub struct StreamInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SoundId {
     Sequence(usize),
-    Effect { set: usize, index: usize },
+    Effect {
+        set: usize,
+        index: usize,
+    },
+    /// A sample on its own, of a wave archive.
+    Sample {
+        archive: usize,
+        index: usize,
+    },
 }
 
 /// A sequence with the instruments and samples it plays, ready for [`crate::SoundPlayback`].
@@ -168,6 +175,37 @@ pub struct Voice {
     pub pan: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaveEncoding {
+    Pcm8,
+    Pcm16,
+    Adpcm,
+}
+
+impl WaveEncoding {
+    pub const ALL: [Self; 3] = [Self::Pcm8, Self::Pcm16, Self::Adpcm];
+
+    /// Samples in 32 bits, the unit the hardware counts lengths and loops in.
+    pub fn word(self) -> usize {
+        match self {
+            Self::Pcm8 => 4,
+            Self::Pcm16 => 2,
+            Self::Adpcm => 8,
+        }
+    }
+}
+
+/// What a wave archive says about a sample, without decoding it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaveInfo {
+    pub encoding: WaveEncoding,
+    pub timer: u16,
+    pub samples: usize,
+    pub loop_start: Option<usize>,
+    /// What it takes up, its header included.
+    pub bytes: usize,
+}
+
 /// A sample, decoded.
 #[derive(Debug, Clone)]
 pub struct Wave {
@@ -178,16 +216,16 @@ pub struct Wave {
     pub samples: Vec<i16>,
 }
 
-fn parse_error(message: impl Into<String>) -> Error {
+pub(crate) fn parse_error(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::ParseError, message)
 }
 
-fn missing(what: &str, index: usize) -> Error {
+pub(crate) fn missing(what: &str, index: usize) -> Error {
     Error::new(ErrorCode::NotFound, format!("{what} {index} is not in the sound archive"))
 }
 
 /// The table at `at`: a count, then that many offsets. Stops at the first one past the end of the data.
-fn offsets(r: &LittleEndianReader, at: usize) -> Result<Vec<u32>> {
+pub(crate) fn offsets(r: &LittleEndianReader, at: usize) -> Result<Vec<u32>> {
     (0..r.u32(at)? as usize).map(|i| r.u32(at + 4 + i * 4)).collect()
 }
 
@@ -358,7 +396,7 @@ pub fn parse_sound_archive(data: Vec<u8>) -> Result<SoundArchive> {
 }
 
 /// The sequence data of an SSEQ or SSAR file, which says where it starts.
-fn sequence_data<'a>(file: &'a [u8], magic: &[u8; 4]) -> Result<&'a [u8]> {
+pub(crate) fn sequence_data<'a>(file: &'a [u8], magic: &[u8; 4]) -> Result<&'a [u8]> {
     if !file.starts_with(magic) {
         return Err(parse_error(format!("not a {} file", String::from_utf8_lossy(magic))));
     }
@@ -459,47 +497,119 @@ pub fn parse_wave_archive(file: &[u8]) -> Result<Vec<Arc<Wave>>> {
     offsets(&LittleEndianReader::new(file), 0x38)?.into_iter().map(&mut read).collect()
 }
 
-fn parse_wave(file: &[u8], at: usize) -> Result<Wave> {
+/// A sample's header, and where its data is in the file.
+pub(crate) fn wave_info(file: &[u8], at: usize) -> Result<(WaveInfo, Range<usize>)> {
     let r = LittleEndianReader::new(file);
-    let (kind, looped, timer) = (r.u8(at)?, r.u8(at + 1)? != 0, r.u16(at + 4)?);
+    let encoding = match r.u8(at)? {
+        0 => WaveEncoding::Pcm8,
+        1 => WaveEncoding::Pcm16,
+        2 => WaveEncoding::Adpcm,
+        kind => return Err(Error::new(ErrorCode::Unsupported, format!("sample format {kind} is unknown"))),
+    };
+    let (looped, timer) = (r.u8(at + 1)? != 0, r.u16(at + 4)?);
     // Both in words; the length is what follows the loop's start.
     let loop_words = usize::from(r.u16(at + 6)?);
-    let bytes = loop_words.saturating_add(r.u32(at + 8)? as usize).saturating_mul(4);
-    let start = at + 12;
-    let data =
-        file.get(start..start.saturating_add(bytes)).ok_or_else(|| Error::new(ErrorCode::OutOfBounds, "a sample lies outside its wave archive"))?;
-    let (samples, loop_start) = match kind {
-        0 => (data.iter().map(|b| i16::from(*b as i8) << 8).collect::<Vec<_>>(), loop_words * 4),
-        1 => (data.chunks_exact(2).map(|pair| pair.iter().rev().fold(0u16, |value, b| value << 8 | u16::from(*b)) as i16).collect(), loop_words * 2),
-        2 => (decode_adpcm(data), loop_words.saturating_sub(1) * 8),
-        _ => return Err(Error::new(ErrorCode::Unsupported, format!("sample format {kind} is unknown"))),
+    let words = loop_words.saturating_add(r.u32(at + 8)? as usize);
+    let data = at + 12..(at + 12).saturating_add(words.saturating_mul(4));
+    if data.end > file.len() {
+        return Err(Error::new(ErrorCode::OutOfBounds, "a sample lies outside its wave archive"));
+    }
+    // ADPCM begins with a word of the decoder's state.
+    let samples = |words: usize| if encoding == WaveEncoding::Adpcm { words.saturating_sub(1) } else { words } * encoding.word();
+    let info = WaveInfo {
+        encoding,
+        timer,
+        samples: samples(words),
+        loop_start: looped.then_some(samples(loop_words)).filter(|start| *start < samples(words)),
+        bytes: data.end - at,
     };
-    Ok(Wave { timer, loop_start: looped.then_some(loop_start).filter(|start| *start < samples.len()), samples })
+    Ok((info, data))
 }
 
-/// IMA-ADPCM as the DS decodes it (GBATEK, "DS Sound"): a word of state, then two samples a byte, the low half first.
-fn decode_adpcm(data: &[u8]) -> Vec<i16> {
-    const STEPS: [i32; 89] = [
-        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173,
-        190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
-        2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
-        18500, 20350, 22385, 24623, 27086, 29794, 32767,
-    ];
-    let Some(([a, b, index, _], nibbles)) = data.split_first_chunk::<4>() else { return Vec::new() };
-    let mut value = i32::from(i16::from_le_bytes([*a, *b]));
-    let mut index = usize::from(*index & 0x7f).min(88);
-    let mut samples = Vec::with_capacity(nibbles.len() * 2);
-    for nibble in nibbles.iter().flat_map(|byte| [byte & 15, byte >> 4]) {
-        let step = STEPS.get(index).copied().unwrap_or(32767);
+fn parse_wave(file: &[u8], at: usize) -> Result<Wave> {
+    let (info, data) = wave_info(file, at)?;
+    let data = file.get(data).unwrap_or_default();
+    let samples = match info.encoding {
+        WaveEncoding::Pcm8 => data.iter().map(|b| i16::from(*b as i8) << 8).collect::<Vec<_>>(),
+        WaveEncoding::Pcm16 => data.as_chunks().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect(),
+        WaveEncoding::Adpcm => decode_adpcm(data),
+    };
+    Ok(Wave { timer: info.timer, loop_start: info.loop_start, samples })
+}
+
+/// The samples of a wave archive, by what their headers say.
+pub fn wave_infos(file: &[u8]) -> Result<Vec<WaveInfo>> {
+    offsets(&LittleEndianReader::new(file), 0x38)?.into_iter().map(|at| wave_info(file, at as usize).map(|(info, _)| info)).collect()
+}
+
+/// A single sample of a wave archive, decoded.
+pub fn parse_sample(file: &[u8], index: usize) -> Result<Wave> {
+    let at = offsets(&LittleEndianReader::new(file), 0x38)?.get(index).copied().ok_or_else(|| missing("sample", index))?;
+    parse_wave(file, at as usize)
+}
+
+/// The sample `encode_wave` made, decoded: what it will sound like.
+pub fn decode_wave(encoded: &[u8]) -> Result<Wave> {
+    parse_wave(encoded, 0)
+}
+
+const STEPS: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190,
+    209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499,
+    2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350,
+    22385, 24623, 27086, 29794, 32767,
+];
+
+/// A decoder's state, which every nibble moves on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Adpcm {
+    pub value: i32,
+    pub index: usize,
+}
+
+impl Adpcm {
+    pub fn step(self) -> i32 {
+        STEPS.get(self.index).copied().unwrap_or(32767)
+    }
+
+    pub fn next(self, nibble: u8) -> Self {
+        let step = self.step();
         let mut change = step / 8;
         change += if nibble & 1 != 0 { step / 4 } else { 0 };
         change += if nibble & 2 != 0 { step / 2 } else { 0 };
         change += if nibble & 4 != 0 { step } else { 0 };
-        value = if nibble & 8 != 0 { (value - change).max(-0x7fff) } else { (value + change).min(0x7fff) };
-        index = if nibble & 4 != 0 { index + 2 * usize::from(nibble & 3) + 2 } else { index.saturating_sub(1) }.min(88);
-        samples.push(value as i16);
+        let value = if nibble & 8 != 0 { (self.value - change).max(-0x7fff) } else { (self.value + change).min(0x7fff) };
+        let index = if nibble & 4 != 0 { self.index + 2 * usize::from(nibble & 3) + 2 } else { self.index.saturating_sub(1) }.min(88);
+        Self { value, index }
+    }
+}
+
+/// IMA-ADPCM as the DS decodes it (GBATEK, "DS Sound"): a word of state, then two samples a byte, the low half first.
+fn decode_adpcm(data: &[u8]) -> Vec<i16> {
+    let Some(([a, b, index, _], nibbles)) = data.split_first_chunk::<4>() else { return Vec::new() };
+    let mut state = Adpcm { value: i32::from(i16::from_le_bytes([*a, *b])), index: usize::from(*index & 0x7f).min(88) };
+    let mut samples = Vec::with_capacity(nibbles.len() * 2);
+    for nibble in nibbles.iter().flat_map(|byte| [byte & 15, byte >> 4]) {
+        state = state.next(nibble);
+        samples.push(state.value as i16);
     }
     samples
+}
+
+impl Song {
+    /// A song of one note, which plays a sample as it was recorded until it ends or, looping, for ever.
+    pub fn of_sample(wave: Wave) -> Self {
+        let voice = Voice { kind: VoiceKind::Pcm, wave: 0, archive: 0, base_key: 60, attack: 127, decay: 127, sustain: 127, release: 127, pan: 64 };
+        Self {
+            settings: SequenceSettings { bank: 0, volume: 127, channel_priority: 64, player_priority: 64, player: 0 },
+            // Middle C as loud as it goes, for 0 ticks, which is until the sample ends; then the end.
+            data: vec![60, 127, 0, 0xff],
+            start: 0,
+            bank: Bank { instruments: vec![Instrument::Single(voice)] },
+            waves: [vec![Arc::new(wave)], Vec::new(), Vec::new(), Vec::new()],
+            channels: u16::MAX,
+        }
+    }
 }
 
 impl SoundArchive {
@@ -515,10 +625,15 @@ impl SoundArchive {
         match id {
             SoundId::Sequence(index) => self.sequences.get(index)?.as_ref().map(|sequence| sequence.settings),
             SoundId::Effect { set, index } => self.effect(set, index).map(|effect| effect.settings),
+            SoundId::Sample { .. } => None,
         }
     }
 
-    /// Everything that can be played, in the archive's order.
+    pub fn wave_archive(&self, index: usize) -> Result<&[u8]> {
+        self.file(self.wave_archives.get(index).and_then(Option::as_ref).ok_or_else(|| missing("wave archive", index))?.file)
+    }
+
+    /// Every song and effect, in the archive's order.
     pub fn sounds(&self) -> Vec<SoundId> {
         let sequences = self.sequences.iter().enumerate().filter(|(_, entry)| entry.is_some()).map(|(index, _)| SoundId::Sequence(index));
         let effects = self.sets.iter().enumerate().filter_map(|(set, entry)| Some((set, entry.as_ref()?))).flat_map(|(set, entry)| {
@@ -539,6 +654,7 @@ impl SoundArchive {
                 let file = self.sets.get(set).and_then(Option::as_ref).map(|set| set.file).ok_or_else(|| missing("set", set))?;
                 (effect.settings, sequence_data(self.file(file)?, b"SSAR")?, effect.offset as usize)
             }
+            SoundId::Sample { archive, index } => return Ok(Song::of_sample(parse_sample(self.wave_archive(archive)?, index)?)),
         };
         let bank = usize::from(settings.bank);
         let bank = self.banks.get(bank).and_then(Option::as_ref).ok_or_else(|| missing("bank", bank))?;
