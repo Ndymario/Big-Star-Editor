@@ -1,6 +1,6 @@
 use bigstar_core::Error;
 use bigstar_formats::{
-    GlueBlock, NsmbLevelCamera, NsmbLevelCourse, NsmbLevelHeader, NsmbLevelObject, NsmbLevelScreen, NsmbLevelView, RgbaImage, WorldMaps,
+    AreaSounds, GlueBlock, NsmbLevelCamera, NsmbLevelCourse, NsmbLevelHeader, NsmbLevelObject, NsmbLevelScreen, NsmbLevelView, RgbaImage, WorldMaps,
 };
 use bigstar_level::{
     BackgroundLayer, LevelEntityInsertions, LevelEntitySelection, LevelEntityUpdates, LevelTilesetReferences, ModuleDataCatalog, ReorderKind,
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::graphics::{ActorCatalog, ActorDraw, ActorInput, LevelGraphics, ProjectSettings, TextureData, TextureId};
 
 /// Bumped whenever a message changes shape. The host refuses a frontend that disagrees.
-pub const PROTOCOL_VERSION: u32 = 35;
+pub const PROTOCOL_VERSION: u32 = 36;
 
 pub type RequestId = u64;
 
@@ -163,6 +163,8 @@ pub enum Request {
         sprites: bool,
         id: u16,
     },
+    /// What sounds each area of each level has the game load.
+    LevelSounds,
     /// The levels an interrupted session left autosaved and unsaved.
     Recovery,
     /// Applies (`accept`) or throws away the autosaved levels. Applied ones become dirty level sessions.
@@ -546,6 +548,7 @@ pub enum Response {
     ProjectData(Box<ProjectData>),
     LevelBytes(Box<LevelBytes>),
     Found(Vec<FoundEntity>),
+    LevelSounds(Vec<LevelSounds>),
     Recovery(Vec<RecoverableLevel>),
     /// The areas whose autosaves were applied; open them to see the recovered edits.
     Recovered(Vec<String>),
@@ -687,6 +690,14 @@ pub struct FoundEntity {
     pub y: i32,
     /// A sprite's settings word.
     pub settings: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LevelSounds {
+    pub area: String,
+    pub title: String,
+    /// One for each song the area can play.
+    pub sounds: Vec<AreaSounds>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

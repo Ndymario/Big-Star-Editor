@@ -56,8 +56,9 @@ and frontends ask again while keeping what is on screen until the replacement ar
 
 Level saves go to the project's edit targets, are parsed again before they are written, back up what they overwrite
 into `.bigstar/backups/levels-…`, and write both files or neither. File and tileset edits go into the module that
-supplies the file, or the active one; new NitroFS files must be under `z_new/`; a member of an archive is written
-beside it for the next build to sweep back in. An NCPatcher project never writes into the ROM. Backups are kept per kind,
+supplies the file, or the active one, and what they overwrite goes into `files-…`, or `sounds-…` for a sound archive;
+new NitroFS files must be under `z_new/`; a member of an archive is written beside it for the next build to sweep back
+in. An NCPatcher project never writes into the ROM. Backups are kept per kind,
 as many as the project's preference says, and swept when a project opens and whenever one is added.
 
 Unsaved levels are written to `.bigstar/autosave` as often as the project's preference says (every minute by
@@ -105,10 +106,29 @@ reads the new ROM and announces it, and frontends reopen their levels as they do
 
 `BigStarApp` owns a `Session` (the connection, its pending requests, and everything the host has said) and the
 widgets: the level canvas, the property and level-data panels, the picker, the Filesystem dock, the document
-workspace (egui_dock), the file editors, the tileset workspace, the Output panel. Platform services (stored values,
+workspace (egui_dock), the sound player, the file editors, the tileset workspace, the Output panel. Platform services (stored values,
 file dialogs, the embedded host) come in through the `Services` trait, so the same crate runs on the desktop, in a
 browser and under test. Everything the person does is either a local view change or a request; nothing is edited in
 the frontend that the host does not confirm.
+
+The Music & Sound tab (`sounds.rs`) reads the game's two sound archives, `sound_data.sdat` and `mgvs_sound_data.sdat`,
+through the host like any other file, so a project's own copy is what is heard. Everything after that is the frontend's:
+`bigstar_formats::parse_sound_archive` lists what an archive holds, `SoundPlayback` renders one sound as the DS's driver
+and hardware would, and `Services::play_sound` plays what it renders. The desktop does that with cpal; the browser build
+cannot yet, and says so, though it lists sounds and exports them as WAV files.
+
+Edits to those archives are the frontend's too (`sound_edits.rs`), kept once per archive however many of its sounds are
+opened: a `SoundEdits` holds whole changed files and changed song settings, and `SoundArchive::edited` writes them into
+the archive's own bytes, moving what follows and leaving every other byte as it was. What is played always comes from
+that result. Saving sends it through `Request::WriteFile`, so it lands in the ROM or the active module like any other
+file. `wav.rs` reads WAV files and encodes samples. `midi.rs` reads and writes MIDI files, and `sequence_midi.rs` turns
+songs into them and back: `synth::trace` plays a song out and records what it does, and `MidiSong::encode` writes
+commands. Variable 2, which the game reads each frame to have enemies dance, travels as controller 18.
+`sequence_edit.rs` changes notes and bah points in the commands a song has, keeping its loops, calls and jumps: an edit
+names a command, or a time that leads to one, only those are written anew, and what points past them is moved along.
+`sound_notes.rs` is the piano roll that asks for them; Write out is the one that flattens a song, through its MIDI form.
+`sound_memory.rs` adds up what the game loads for each level, from `Request::LevelSounds`, against the memory it has for
+sound; how the game does that was read from its decompilation, and matches the USA game's single-player levels as they run. Mario vs. Luigi's levels load otherwise and are left out.
 
 How it looks is decided in one place. `theme.rs` holds the palette as tokens, light and dark, and turns them into the
 egui style; `controls.rs` and `dialogs.rs` build every button, field, drop-down, tab row, list row, status line and

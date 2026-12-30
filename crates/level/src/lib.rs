@@ -20,7 +20,7 @@ pub use module_data::{
     parse_level_data_catalog, parse_stage_object_catalog,
 };
 pub use sprite_definitions::*;
-pub use state::LevelTilesetReferences;
+pub use state::{LevelTilesetReferences, STOCK_OBJECT_LIMIT, objects_over_stock_limit};
 pub use tilemap::*;
 
 #[cfg(test)]

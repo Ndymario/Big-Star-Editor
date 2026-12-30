@@ -1,5 +1,5 @@
 use bigstar_core::{ErrorCode, Fx32};
-use bigstar_formats::{NSMB_LEVEL_BLOCK_COUNT, NsmbLevelObject};
+use bigstar_formats::{AreaSounds, NSMB_LEVEL_BLOCK_COUNT, NsmbLevelObject};
 use bigstar_level::{BackgroundLayer, EditableLevel, IndexedLevelValue, LevelEntityInsertions, LevelEntitySelection, LevelEntityUpdates};
 use bigstar_project::test_support::{RomFile, TempDir, make_narc, make_rom, write_bytes};
 use bigstar_protocol::{
@@ -784,6 +784,36 @@ fn finders_search_every_level_including_unsaved_edits() {
     assert!(found.iter().all(|f| f.area != "course/A01_1"));
     let Response::Found(none) = session.handle(Request::FindEntities { sprites: true, id: 9999 }).unwrap() else { panic!() };
     assert!(none.is_empty());
+    let Response::LevelSounds(sounds) = session.handle(Request::LevelSounds).unwrap() else { panic!() };
+    let open = AreaSounds::of(&opened.course).into_iter().collect::<Vec<_>>();
+    assert!(sounds.len() > 1 && !open.is_empty() && sounds.iter().any(|level| level.title == opened.title && level.sounds == open));
+}
+
+/// Against a real USA ROM, named by `BIGSTAR_NSMB_ROM`: the game's own levels all have the memory for their sounds, or the
+/// way it is counted is wrong. Skipped without one.
+#[test]
+fn a_real_roms_levels_fit_the_sound_memory() {
+    let Some(rom) = std::env::var_os("BIGSTAR_NSMB_ROM") else { return };
+    let dir = TempDir::new("host-sound-memory");
+    let path = dir.path().join("game.nds");
+    std::fs::copy(rom, &path).unwrap();
+    let mut session = Host::for_local_roms(crate::HostOptions::default()).session();
+    session.handle(Request::OpenRom { path: path.to_string_lossy().into_owned() }).unwrap();
+    let Response::FileBytes { bytes, .. } = session.handle(Request::ReadFile { path: "sound_data.sdat".into() }).unwrap() else { panic!() };
+    let archive = bigstar_formats::parse_sound_archive(bytes).unwrap();
+    let Response::LevelSounds(levels) = session.handle(Request::LevelSounds).unwrap() else { panic!() };
+    let mut fullest = (0, String::new());
+    for level in levels.iter().filter(|level| !level.area.contains("/J")) {
+        for area in &level.sounds {
+            let (all, song) = archive.area_memory(*area);
+            assert!(all.fits() && song.is_none_or(|song| song.fits()), "{} {all:?} {song:?}", level.title);
+            fullest = fullest.max((all.used, level.area.clone()));
+        }
+    }
+    // As much as the game itself has in use there, in an emulator.
+    assert_eq!(fullest, (782_744, "course/A08_2".to_owned()));
+    let songs = (0..archive.sequences.len()).filter(|song| archive.sequences[*song].is_some());
+    assert!(songs.into_iter().all(|song| archive.song_memory(song).fits()));
 }
 
 #[test]
@@ -1465,6 +1495,48 @@ fn preferences_persist_and_saves_keep_that_many_backups() {
     again.handle(Request::OpenProject { path: "proj".into() }).unwrap();
     let Response::Settings(restored) = again.handle(Request::ProjectSettings).unwrap() else { panic!() };
     assert_eq!((restored.autosave_minutes, restored.backups_kept), (60, 2));
+}
+
+/// What a save overwrites in a module is kept, one backup a save, as many as the project says, and each kind apart.
+#[test]
+fn files_are_backed_up_before_a_save_overwrites_them() {
+    let (fixture, mut session) = with_module("host-file-backups");
+    session.handle(Request::SetPreferences { autosave_minutes: 1, backups_kept: 2 }).unwrap();
+    let sounds = |last: u8| [&include_bytes!("../../ui-egui/assets/demo/demo.sdat")[..], &[last]].concat();
+    let mut save = |files: &[(&str, Vec<u8>)]| {
+        let files = files.iter().map(|(path, bytes)| bigstar_protocol::FileWrite { path: format!("z_new/{path}"), bytes: bytes.clone() }).collect();
+        assert_eq!(session.handle(Request::WriteFiles { files }).unwrap(), Response::Done);
+    };
+    let root = fixture.root.path().join("proj/.bigstar/backups");
+    let kept = |kind: &str| {
+        let mut found: Vec<_> = std::fs::read_dir(&root).into_iter().flatten().map(|entry| entry.unwrap().path()).collect();
+        found.retain(|path| path.file_name().unwrap().to_string_lossy().starts_with(kind));
+        found.sort();
+        found
+    };
+    /// The files in a backup, by name.
+    fn inside(at: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let entries = std::fs::read_dir(at).unwrap().map(|entry| entry.unwrap().path());
+        let files = entries.flat_map(|path| match path.is_dir() {
+            true => inside(&path),
+            false => [(path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&path).unwrap())].into(),
+        });
+        files.collect()
+    }
+    let (sound, tiles, message) = ("sounds.sdat", "tiles.bin", "text.bmg");
+    save(&[(sound, sounds(1)), (tiles, vec![1]), (message, vec![1])]);
+    assert!(!root.exists(), "there was nothing to overwrite");
+    save(&[(sound, sounds(2)), (tiles, vec![2]), (message, vec![2])]);
+    let together = kept("files-");
+    assert_eq!((together.len(), kept("sounds-").len()), (1, 1));
+    assert_eq!(inside(&together[0]), [(message.to_owned(), vec![1]), (tiles.to_owned(), vec![1])].into());
+    assert_eq!(inside(&kept("sounds-")[0]), [(sound.to_owned(), sounds(1))].into());
+    save(&[(tiles, vec![2])]);
+    assert_eq!(kept("files-").len(), 1, "nothing changed");
+    // Many small saves keep the newest two of their own kind, and the sounds' stays.
+    (3..8).for_each(|byte| save(&[(tiles, vec![byte])]));
+    let newest: Vec<_> = kept("files-").iter().map(|backup| inside(backup)[tiles].clone()).collect();
+    assert_eq!((newest, kept("sounds-").len()), (vec![vec![5], vec![6]], 1));
 }
 
 /// Background and foreground screens name tiles and palette rows from where the game loads each layer; read from

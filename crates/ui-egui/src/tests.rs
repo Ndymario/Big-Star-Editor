@@ -1307,6 +1307,85 @@ fn each_level_is_a_document_and_the_focused_one_is_active() {
     assert!(session.levels[&first].snapshot.dirty && !session.levels[&second].snapshot.dirty);
 }
 
+fn objects(count: usize) -> LevelEntityInsertions {
+    LevelEntityInsertions { objects: vec![object(1, 0, 0, 1, 1); count], ..Default::default() }
+}
+
+#[test]
+fn an_area_over_the_stock_object_limit_warns_until_it_fits_again() {
+    const ONE_OVER: &str = "1 object over the stock limit";
+    let warned = |harness: &Harness<'_, BigStarApp>| harness.query_by_label_contains("over the stock limit").is_some();
+    let mut harness = level_with(objects(1638));
+    assert!(!warned(&harness), "a full buffer still fits");
+
+    // Paste one more, then take it back every way there is.
+    select(&mut harness, &[Item::new(Kind::Object, 0)]);
+    harness.event(egui::Event::Copy);
+    harness.step();
+    let copied = harness
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("copied");
+    harness.event(egui::Event::Paste(copied));
+    harness.run();
+    harness.get_by_label(ONE_OVER);
+    harness.get_by_label("Undo").click();
+    harness.run();
+    assert!(!warned(&harness), "undone");
+    harness.get_by_label("Redo").click();
+    harness.run();
+    harness.get_by_label(ONE_OVER);
+
+    // Only the area in front counts.
+    let first = harness.state().session().unwrap().active.unwrap();
+    open_document(&mut harness, "A01_2");
+    assert!(!warned(&harness), "the other area fits");
+    harness.state_mut().workspace.show_document(first);
+    harness.run();
+    harness.get_by_label(ONE_OVER);
+
+    select(&mut harness, &[Item::new(Kind::Object, 0)]);
+    harness.key_press(Key::Delete);
+    harness.run();
+    assert_eq!(view(&harness).snapshot.objects.len(), 1638);
+    assert!(!warned(&harness), "deleted");
+}
+
+#[test]
+fn areas_that_each_fit_the_stock_object_limit_do_not_add_up() {
+    let mut harness = level_with(objects(1000));
+    open_document(&mut harness, "A01_2");
+    let edit = LevelEdit::Add { items: objects(998), name: "Add objects".to_owned() };
+    harness.state_mut().session_mut().unwrap().edit(edit);
+    harness.run();
+    assert_eq!(view(&harness).snapshot.objects.len(), 1000);
+    assert!(harness.query_by_label_contains("over the stock limit").is_none());
+}
+
+#[test]
+fn the_object_warning_shares_a_narrow_toolbar_with_the_glue_error() {
+    // The smallest the desktop window goes, where only the sign fits, and one with room for some of the words.
+    for width in [640.0, 800.0] {
+        let mut harness = canvas_on(DemoConnection::with_level(objects(1810)), Vec2::new(width, 400.0));
+        view_mut(&mut harness).snapshot.glue_error = Some("the custom actor data ends too early".to_owned());
+        harness.run();
+        let summary = harness.get_by_label_contains("1810 objects").rect();
+        let warning = harness.get_by_label("172 objects over the stock limit").rect();
+        let glue = harness.get_by_label_contains("Custom actor data unreadable").rect();
+        assert!(summary.right() <= warning.left() && warning.right() <= glue.left(), "{summary:?} {warning:?} {glue:?}");
+        assert!(glue.right() <= width, "{glue:?} is past the window's edge, {width}");
+        harness.hover_at(warning.center());
+        harness.run();
+        harness.get_by_label_contains("the area has 1,810 objects; that's 172 over the vanilla game's 1,638 object limit.");
+    }
+}
+
 #[test]
 fn closing_a_document_with_unsaved_edits_asks_first() {
     let mut harness = canvas_on(DemoConnection::new(), Vec2::new(1500.0, 800.0));
@@ -2027,6 +2106,351 @@ fn search_left(harness: &mut Harness<'static, BigStarApp>, text: &str) {
     harness.run();
 }
 
+/// Services whose speakers are the test: it asks for the sound itself, and there is none once the player lets go of it.
+#[derive(Default)]
+struct Speakers {
+    files: MemoryServices,
+    playing: std::sync::Arc<std::sync::Mutex<Option<crate::SoundFill>>>,
+}
+
+struct Playing(std::sync::Arc<std::sync::Mutex<Option<crate::SoundFill>>>);
+
+impl crate::SoundOutput for Playing {
+    fn error(&self) -> Option<String> {
+        None
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+impl crate::Services for Speakers {
+    fn load(&self, key: &str) -> Option<String> {
+        self.files.load(key)
+    }
+
+    fn store(&self, key: &str, value: &str) {
+        self.files.store(key, value);
+    }
+
+    fn save_file(&self, title: &str, suggested: &str, extension: &str, bytes: &[u8]) -> Result<bool, String> {
+        self.files.save_file(title, suggested, extension, bytes)
+    }
+
+    fn open_file(&self, title: &str, extensions: &[&str]) -> Option<Result<(String, Vec<u8>), String>> {
+        self.files.open_file(title, extensions)
+    }
+
+    fn play_sound(&self, fill: crate::SoundFill) -> Result<Box<dyn crate::SoundOutput>, String> {
+        let output = Playing(self.playing.clone());
+        *self.playing.lock().unwrap() = Some(fill);
+        Ok(Box::new(output))
+    }
+}
+
+/// The Music & Sound tab lists the archive, and a sound opened from it plays, stops, loses a track and is exported.
+#[test]
+fn the_sound_tab_lists_and_plays_the_archive() {
+    let services = Speakers::default();
+    let (playing, shelf) = (services.playing.clone(), services.files.shelf.clone());
+    let app = BigStarApp::with_connection(Box::new(services), Box::new(DemoConnection::new()));
+    let mut harness =
+        Harness::builder().with_size(Vec2::new(1500.0, 1000.0)).with_max_steps(16).build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
+    harness.run();
+    harness.state_mut().session_mut().unwrap().open_project("demo");
+    harness.run();
+    harness.get_by_label("Music & Sound").click();
+    harness.run();
+    // A piece of music by both its names. The minigames' archive is not there, which is said in its place alone.
+    harness.get_by_label("2 – Starman (BGM_FANFARE)");
+    harness.get_by_label_contains("mgvs_sound_data.sdat: ");
+    assert!(harness.state().session().unwrap().notice.is_none());
+    search_left(&mut harness, "coin");
+    harness.get_by_label("1 – SE_DEMO_COIN");
+    assert!(harness.query_by_label("2 – Starman (BGM_FANFARE)").is_none());
+    harness.get_by_label(CLEAR_SEARCH).click();
+    harness.run();
+
+    // The loudest of the next tenth of a second, or nothing when nothing plays.
+    let loudest = || {
+        let mut frames = vec![[0.0f32; 2]; 4800];
+        playing.lock().unwrap().as_mut().map(|fill| {
+            fill(&mut frames, 48_000);
+            frames.iter().flatten().fold(0.0f32, |most, side| most.max(side.abs()))
+        })
+    };
+    harness.get_by_label("0 – MvsL Stage (BGM_DEMO)").click();
+    harness.run_ok();
+    harness.get_by_value("0 – BANK_DEMO");
+    harness.get_by_label("0 – WAVE_DEMO");
+    assert_eq!(loudest(), None, "opening a sound does not play it");
+    harness.get_by_label("Play").click();
+    harness.run_ok();
+    assert!(loudest().unwrap() > 0.05);
+    harness.get_by_label("Mute track 1").click();
+    harness.run_ok();
+    harness.get_by_label("Mute track 2").click();
+    harness.run_ok();
+    assert_eq!(loudest(), Some(0.0));
+    harness.get_by_label("Solo track 2").click();
+    harness.run_ok();
+    assert!(loudest().unwrap() > 0.05, "a track on its own is heard though it is muted");
+    harness.get_by_label("Pause").click();
+    harness.run_ok();
+    assert_eq!(loudest(), None);
+    harness.get_by_label("0:00.3 / 0:01.0");
+    harness.get_by_label("Export WAV…").click();
+    harness.run_ok();
+    let (name, wav) = shelf.lock().unwrap().saved.pop().unwrap();
+    assert_eq!((name.as_str(), &wav[..4]), ("BGM_DEMO.wav", &b"RIFF"[..]));
+
+    // Another sound opened while one plays takes its place, and one that ends goes back to its start.
+    harness.get_by_label("Play").click();
+    harness.run_ok();
+    harness.get_by_label("2 – Starman (BGM_FANFARE)").click();
+    harness.run_ok();
+    assert!(loudest().unwrap() > 0.05);
+    while loudest().is_some_and(|loudest| loudest > 0.0) {}
+    harness.run_ok();
+    assert_eq!(loudest(), None);
+    harness.get_by_label("0:00.0 / 0:01.0");
+
+    // Nothing plays on once its project is closed.
+    harness.get_by_label("Play").click();
+    harness.run_ok();
+    assert!(loudest().is_some());
+    harness.state_mut().session_mut().unwrap().close_project();
+    harness.run_ok();
+    assert_eq!((loudest(), harness.state().workspace.sounds.open()), (None, None));
+}
+
+/// A sample's place is taken by a WAV file, and a song's settings change: heard at once, undone and redone, marked as
+/// unsaved, asked about on closing, and written with everything else in the archive as it was.
+#[test]
+fn the_sound_tab_edits_the_archive() {
+    let services = Speakers::default();
+    let (playing, shelf) = (services.playing.clone(), services.files.shelf.clone());
+    let app = BigStarApp::with_connection(Box::new(services), Box::new(DemoConnection::new()));
+    let mut harness =
+        Harness::builder().with_size(Vec2::new(1500.0, 1300.0)).with_max_steps(16).build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
+    harness.run();
+    harness.state_mut().session_mut().unwrap().open_project("demo");
+    harness.run();
+    harness.get_by_label("Music & Sound").click();
+    harness.run();
+    let on_disk = |harness: &Harness<'_, BigStarApp>| harness.state().session().unwrap().sound_archive(0).unwrap().clone();
+    let edited = |harness: &Harness<'_, BigStarApp>| harness.state().workspace.sounds.archive(0).unwrap().clone();
+    let original = on_disk(&harness);
+    let sample = |archive: &bigstar_formats::SoundArchive| bigstar_formats::parse_sample(archive.file(4).unwrap(), 0).unwrap();
+    let press = |harness: &mut Harness<'_, BigStarApp>, label: &str| {
+        harness.get_by_label(label).click();
+        harness.run_ok();
+        harness.run_ok();
+    };
+
+    press(&mut harness, "Samples (1)");
+    press(&mut harness, "0 – WAVE_DEMO");
+    press(&mut harness, "0 – 0.00 s, loops, 16740 Hz, PCM16");
+    // A file that is no WAV says so and changes nothing.
+    shelf.lock().unwrap().to_open.push_back(("song.mp3".to_owned(), b"ID3".to_vec()));
+    press(&mut harness, "Replace with WAV…");
+    harness.get_by_label_contains("song.mp3 cannot be used: it is not a WAV file.");
+    // The sample itself exported, its first half silenced, comes back in its place.
+    press(&mut harness, "Export WAV…");
+    let (_, mut wav) = shelf.lock().unwrap().saved.pop().unwrap();
+    let data = wav.len() - 128;
+    wav[data..data + 64].fill(0);
+    shelf.lock().unwrap().to_open.push_back(("half.wav".to_owned(), wav));
+    press(&mut harness, "Replace with WAV…");
+    harness.get_by_label("half.wav");
+    harness.get_by_label("140 bytes, was 140 bytes");
+    // Heard before it is applied, and not an edit until then.
+    press(&mut harness, "Play");
+    let heard = |frames: usize| {
+        let mut sound = vec![[0.0f32; 2]; frames];
+        playing.lock().unwrap().as_mut().unwrap()(&mut sound, 48_000);
+        sound.iter().filter(|side| side[0] == 0.0).count()
+    };
+    assert!(heard(4800) > 1000, "half of it is silent");
+    assert!(!harness.state().workspace.sounds.dirty());
+    press(&mut harness, "Apply");
+    assert_eq!(
+        (sample(&edited(&harness)).samples[..32].to_vec(), sample(&original).samples[32..].to_vec()),
+        (vec![0; 32], sample(&edited(&harness)).samples[32..].to_vec())
+    );
+    harness.get_by_label_contains("Everything fits.");
+    press(&mut harness, "Pause");
+
+    // A song's volume, typed.
+    press(&mut harness, "2 – Starman (BGM_FANFARE)");
+    let volume = |archive: &bigstar_formats::SoundArchive| archive.settings(bigstar_formats::SoundId::Sequence(2)).unwrap().volume;
+    let boxes: Vec<_> = harness.query_all(egui_kittest::kittest::by().role(egui::accesskit::Role::SpinButton)).map(|node| node.rect()).collect();
+    click(&mut harness, boxes[0].center(), PointerButton::Primary, Modifiers::NONE);
+    harness.run_ok();
+    harness.event(egui::Event::Text("90".to_owned()));
+    harness.run_ok();
+    harness.key_press(Key::Enter);
+    harness.run_ok();
+    harness.run_ok();
+    assert_eq!((volume(&edited(&harness)), volume(&on_disk(&harness))), (90, 127));
+    assert!(harness.state().workspace.sounds.dirty());
+    // Each is one step to undo.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_ok();
+    assert_eq!((volume(&edited(&harness)), sample(&edited(&harness)).samples[0..2].to_vec()), (127, vec![0, 0]));
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_ok();
+    assert!(edited(&harness).bytes == original.bytes && !harness.state().workspace.sounds.dirty());
+    for _ in 0..2 {
+        harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        harness.run_ok();
+    }
+    assert_eq!(volume(&edited(&harness)), 90);
+
+    // Out as MIDI and back in, played by an instrument the bank does not have until one is chosen that it does.
+    let commands = |archive: &bigstar_formats::SoundArchive| archive.file(archive.sequences[2].as_ref().unwrap().file).unwrap().to_vec();
+    press(&mut harness, "Export MIDI…");
+    let (name, midi) = shelf.lock().unwrap().saved.pop().unwrap();
+    assert_eq!(name, "BGM_FANFARE.mid");
+    shelf.lock().unwrap().to_open.push_back(("bad.mid".to_owned(), midi[..midi.len() - 9].to_vec()));
+    press(&mut harness, "Replace with MIDI…");
+    harness.get_by_label("bad.mid cannot be used: it is damaged or cut short.");
+    let program = midi.windows(2).position(|pair| pair == [0xc0, 0]).unwrap();
+    let mut other = midi.clone();
+    other[program + 1] = 77;
+    shelf.lock().unwrap().to_open.push_back(("other.mid".to_owned(), other));
+    press(&mut harness, "Replace with MIDI…");
+    harness.get_by_label("Not in this bank: silent");
+    harness.get_by_label_contains("It has no bah points");
+    press(&mut harness, "Cancel");
+    shelf.lock().unwrap().to_open.push_back(("tune.mid".to_owned(), midi));
+    press(&mut harness, "Replace with MIDI…");
+    assert!(harness.query_by_label("Not in this bank: silent").is_none());
+    assert_eq!(commands(&edited(&harness)), commands(&original), "not an edit until it is applied");
+    press(&mut harness, "Apply");
+    assert_ne!(commands(&edited(&harness)), commands(&original));
+    assert_eq!(volume(&edited(&harness)), 90);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_ok();
+    assert_eq!((commands(&edited(&harness)), volume(&edited(&harness))), (commands(&original), 90));
+
+    // The notes in the piano roll, by the pointer and the keys.
+    let notes = |harness: &Harness<'_, BigStarApp>| edited(harness).song(bigstar_formats::SoundId::Sequence(2)).unwrap().notes();
+    let was = notes(&harness);
+    let note = was.notes.iter().find(|note| !note.fixed).copied().unwrap();
+    let place = |harness: &Harness<'_, BigStarApp>, tick: u32, key: u8| {
+        let roll = harness.get_by_label("Piano roll").rect();
+        roll.min + Vec2::new(40.0 + tick as f32 + 4.0, 36.0 + (127.0 - f32::from(key)) * 10.0 + 5.0)
+    };
+    let drag = |harness: &mut Harness<'_, BigStarApp>, from: egui::Pos2, to: egui::Pos2| {
+        harness.hover_at(from);
+        harness.drag_at(from);
+        harness.run_ok();
+        harness.hover_at(from.lerp(to, 0.5));
+        harness.run_ok();
+        harness.hover_at(to);
+        harness.run_ok();
+        harness.drop_at(to);
+        harness.run_ok();
+        // The keys are for what the pointer is over.
+        harness.hover_at(to);
+        harness.run_ok();
+    };
+    let undo = |harness: &mut Harness<'_, BigStarApp>| {
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        harness.run_ok();
+        harness.run_ok();
+    };
+    let (from, up) = (place(&harness, note.start, note.key), place(&harness, note.start, note.key + 2));
+    drag(&mut harness, from, up);
+    let mut wanted = was.clone();
+    wanted.notes.iter_mut().filter(|other| other.command == note.command).for_each(|note| note.key += 2);
+    assert_eq!(notes(&harness), wanted, "two keys higher and nothing else");
+    harness.key_press(Key::ArrowDown);
+    harness.run_ok();
+    harness.run_ok();
+    assert_eq!(notes(&harness).notes.iter().filter(|other| other.key == note.key + 1 && other.start == note.start).count(), 1, "still selected");
+    harness.key_press(Key::Delete);
+    harness.run_ok();
+    harness.run_ok();
+    assert!(notes(&harness).notes.len() < was.notes.len());
+    (0..3).for_each(|_| undo(&mut harness));
+    assert_eq!(notes(&harness), was);
+    let end = from + Vec2::new(note.length as f32 - 6.0, 0.0);
+    drag(&mut harness, end, end + Vec2::new(24.0, 0.0));
+    let longer =
+        notes(&harness).notes.iter().find(|other| (other.track, other.start, other.key) == (note.track, note.start, note.key)).unwrap().length;
+    assert_eq!(longer, note.length + 24);
+    undo(&mut harness);
+    // A bah point: made where it is playing, taken along its row, and let go of with the rest of the edits.
+    press(&mut harness, "Add bah point");
+    assert_eq!(notes(&harness).bahs.iter().map(|bah| bah.tick).collect::<Vec<_>>(), [0]);
+    let row = egui::pos2(harness.get_by_label("Piano roll").rect().left() + 40.0, harness.get_by_label("Add bah point").rect().bottom() + 34.0);
+    drag(&mut harness, row, row + Vec2::new(12.0, 0.0));
+    assert_eq!((notes(&harness).bahs[0].tick, notes(&harness).notes.len()), (12, was.notes.len()));
+    undo(&mut harness);
+    undo(&mut harness);
+    // A double click adds a note, or a bah point in its row.
+    // A frame here is a quarter of a second, too long for a double click.
+    harness.ctx.options_mut(|options| options.input_options.max_double_click_delay = 5.0);
+    let twice = |harness: &mut Harness<'_, BigStarApp>, at: egui::Pos2| {
+        harness.hover_at(at);
+        harness.run_ok();
+        for pressed in [true, false, true, false] {
+            harness.event(egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+        harness.run_ok();
+        harness.run_ok();
+    };
+    let (free, key) = (24, note.key - 5);
+    let at = place(&harness, free, key);
+    twice(&mut harness, at);
+    let added = |harness: &Harness<'_, BigStarApp>| notes(harness).notes.iter().filter(|note| (note.start, note.key) == (free, key)).count();
+    assert_eq!((added(&harness), notes(&harness).notes.len()), (1, was.notes.len() + 1));
+    // Apart from the last click, or it would be a third.
+    (0..60).for_each(|_| harness.step());
+    twice(&mut harness, row + Vec2::new(48.0, 0.0));
+    assert_eq!(notes(&harness).bahs.iter().map(|bah| bah.tick).collect::<Vec<_>>(), [48]);
+    undo(&mut harness);
+    undo(&mut harness);
+    assert_eq!((commands(&edited(&harness)), volume(&edited(&harness))), (commands(&original), 90));
+
+    // Closing asks; staying keeps it all.
+    harness.state_mut().workspace.sounds.asking_close = true;
+    harness.run_ok();
+    harness.get_by_label_contains("The sounds have changes that were not saved.");
+    press(&mut harness, "Stay");
+    // Another tool writes the archive meanwhile: the edits are made to what it wrote.
+    let quieter = bigstar_formats::SequenceSettings { volume: 11, ..original.settings(bigstar_formats::SoundId::Sequence(0)).unwrap() };
+    let mut theirs = bigstar_formats::SoundEdits::default();
+    theirs.set_settings(&original, bigstar_formats::SoundId::Sequence(0), quieter).unwrap();
+    let theirs = original.edited(&theirs).unwrap();
+    harness.state_mut().session_mut().unwrap().write_file("sound_data.sdat", theirs.bytes.clone());
+    harness.run_ok();
+    harness.run_ok();
+    assert!(harness.state().session().unwrap().notice.as_ref().unwrap().text.contains("changed outside this tab"));
+    assert_eq!((volume(&edited(&harness)), edited(&harness).settings(bigstar_formats::SoundId::Sequence(0))), (90, Some(quieter)));
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run_ok();
+    harness.run_ok();
+    assert!(!harness.state().workspace.sounds.dirty());
+    let saved = on_disk(&harness);
+    assert!(saved.bytes == edited(&harness).bytes && volume(&saved) == 90 && sample(&saved).samples[..32] == [0; 32]);
+    assert!((0..4).all(|file| saved.file(file).unwrap() == original.file(file).unwrap()), "only the samples' file changed");
+    // What was saved can still be undone, and is then unsaved again; letting go of that brings the saved back.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_ok();
+    assert!(harness.state().workspace.sounds.dirty());
+    harness.state_mut().workspace.sounds.asking_close = true;
+    harness.run_ok();
+    press(&mut harness, "Close without saving");
+    assert_eq!((harness.state().workspace.sounds.open(), volume(&edited(&harness))), (None, 90));
+}
+
 /// The Layers tab lists every entry of the layer list, filters them, and opens each in a workspace of its own
 /// that shows only what it has. Saving one writes its files and edits no level.
 #[test]
@@ -2147,7 +2571,7 @@ fn the_tileset_workspace_opens_from_tools_and_saves_only_what_changed() {
     harness.get_all_by_label("Save").last().unwrap().click();
     harness.run();
     harness.run();
-    assert!(!harness.state().workspace.tileset(&GraphicsSubject::Level(level)).is_some(), "a saved workspace closes, as the dialog did");
+    assert!(harness.state().workspace.tileset(&GraphicsSubject::Level(level)).is_none(), "a saved workspace closes, as the dialog did");
     assert_eq!(view(&harness).snapshot.tileset_references.tileset_id, 9);
     let listing = harness.state().session().unwrap().filesystem.clone().expect("a write fetches the listing again");
     assert!(listing.entries.iter().any(|e| e.path == "BG_pnl/demo_t1_pnl.bin" && e.from_module));

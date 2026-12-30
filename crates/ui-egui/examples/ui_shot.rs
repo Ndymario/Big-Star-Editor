@@ -109,6 +109,23 @@ fn remote(dir: &std::path::Path, host: &str, token: &str) -> Result<(), String> 
         view.options.ds_screens = bigstar_ui_egui::DsScreens::Off;
         view.selection.clear();
     }
+    // The Music & Sound tab, and a piece of music in its player.
+    if let Some(tab) = harness.query_by_label("Music & Sound") {
+        tab.click();
+    }
+    until(&mut harness, &|app| app.session().is_some_and(|s| s.sounds.iter().all(|slot| slot.archive.is_some())));
+    if let Some(filter) = harness.query_by_role(egui::accesskit::Role::TextInput) {
+        filter.click();
+        filter.type_text("26");
+    }
+    harness.step();
+    if let Some(song) = harness.query_all_by_label_contains("26 – Grassland").next() {
+        song.click();
+    }
+    for _ in 0..5 {
+        harness.step();
+    }
+    shot(&mut harness, dir, "remote-sounds.png")?;
     // The Filesystem dock, with an archive opened.
     if let Some(tab) = harness.query_by_label("Filesystem") {
         tab.click();

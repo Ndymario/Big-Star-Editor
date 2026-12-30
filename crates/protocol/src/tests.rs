@@ -133,9 +133,13 @@ fn graphics_messages_survive_the_wire() {
     client_round_trip(ClientFrame::Request { id: 10, request: Request::RenderActors { inputs: vec![input] } });
     client_round_trip(ClientFrame::Request { id: 11, request: Request::SetActiveVariant { variant: "en".into() } });
     client_round_trip(ClientFrame::Request { id: 12, request: Request::ProjectData });
-    for request in
-        [Request::LevelBytes { level: 2 }, Request::FindEntities { sprites: true, id: 21 }, Request::Recovery, Request::Recover { accept: false }]
-    {
+    for request in [
+        Request::LevelBytes { level: 2 },
+        Request::FindEntities { sprites: true, id: 21 },
+        Request::LevelSounds,
+        Request::Recovery,
+        Request::Recover { accept: false },
+    ] {
         client_round_trip(ClientFrame::Request { id: 14, request });
     }
     let edit = LevelEdit::ReplaceSerialized { course: vec![1, 2, 3], bgdat: vec![0xff, 0xff], name: "Hex edit level".into() };
@@ -144,6 +148,9 @@ fn graphics_messages_survive_the_wire() {
     server_round_trip(ServerFrame::Response { id: 6, result: Ok(Response::LevelBytes(Box::new(bytes))) });
     let found = crate::FoundEntity { area: "A01_1".into(), title: "1-1".into(), index: 3, x: -2, y: 7, settings: Some(5) };
     server_round_trip(ServerFrame::Response { id: 7, result: Ok(Response::Found(vec![found])) });
+    let sounds = bigstar_formats::AreaSounds { group: 7, background: 2, song: Some(65) };
+    let sounds = crate::LevelSounds { area: "A01_1".into(), title: "1-1".into(), sounds: vec![sounds] };
+    server_round_trip(ServerFrame::Response { id: 7, result: Ok(Response::LevelSounds(vec![sounds])) });
     let offered = crate::RecoverableLevel { area: "A01_1".into(), title: "1-1".into() };
     server_round_trip(ServerFrame::Response { id: 8, result: Ok(Response::Recovery(vec![offered])) });
     server_round_trip(ServerFrame::Response { id: 9, result: Ok(Response::Recovered(vec!["A01_1".into()])) });

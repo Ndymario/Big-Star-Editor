@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 use bigstar_client::{Connection, ConnectionState, HostInfo, Incoming};
 use bigstar_core::{Error, ErrorCode};
 use bigstar_formats::{
-    NSMB_LEVEL_BLOCK_COUNT, NsmbLevelEntrance, NsmbLevelObject, NsmbLevelPath, NsmbLevelPathNode, NsmbLevelStageObject, NsmbLevelView, NsmbLevelZone,
-    OBJECT_LAYOUT_EMPTY_TILE, ObjectLayout, ObjectLayoutTile, RgbaImage, fnv1a_32,
+    AreaSounds, NSMB_LEVEL_BLOCK_COUNT, NsmbLevelEntrance, NsmbLevelObject, NsmbLevelPath, NsmbLevelPathNode, NsmbLevelStageObject, NsmbLevelView,
+    NsmbLevelZone, OBJECT_LAYOUT_EMPTY_TILE, ObjectLayout, ObjectLayoutTile, RgbaImage, fnv1a_32,
 };
 use bigstar_level::{
     BackgroundCatalog, BackgroundDefinition, BackgroundLayer, EditableLevel, LevelDataDeclaration, LevelDataEditor, LevelDataKind,
@@ -18,9 +18,9 @@ use bigstar_level::{
 use bigstar_protocol::{
     ATLAS_COLUMNS, ActorCatalog, ActorDraw, ActorInfo, ActorInput, AreaSummary, DirectoryEntry, DirectoryEntryKind, DirectoryListing, DrawCommand,
     DrawKind, EditOutcome, EntryKey, Event, FileEntry, FileIcon, FileStatus, FilesystemListing, FoundEntity, GraphicsSubject, ImageGraphics,
-    LayerListEntry, LayerListing, LevelBytes, LevelEdit, LevelGraphics, LevelGroup, LevelId, LevelListing, LevelSnapshot, LevelSummary, LogLevel,
-    ModuleChoice, ProjectData, ProjectInfo, ProjectMode, ProjectSummary, RecoverableLevel, Request, RequestId, Response, ResponseResult, TextureData,
-    TilesetGraphics,
+    LayerListEntry, LayerListing, LevelBytes, LevelEdit, LevelGraphics, LevelGroup, LevelId, LevelListing, LevelSnapshot, LevelSounds, LevelSummary,
+    LogLevel, ModuleChoice, ProjectData, ProjectInfo, ProjectMode, ProjectSummary, RecoverableLevel, Request, RequestId, Response, ResponseResult,
+    TextureData, TilesetGraphics,
 };
 
 const AREA: &str = "A01_1";
@@ -93,6 +93,8 @@ fn demo_files() -> BTreeMap<String, DemoFile> {
     // Colour 1 red, colour 2 green.
     let palette = [[0, 0], 0x001fu16.to_le_bytes(), 0x03e0u16.to_le_bytes()].into_iter().flatten().chain(std::iter::repeat_n(0, 26)).collect();
     files.insert("BG_ncg/demo_ncl.bin".to_owned(), file(21, palette));
+    // Two songs and two effects made by the tests of `bigstar_formats`. There is no archive of minigame sounds.
+    files.insert("sound_data.sdat".to_owned(), file(51, include_bytes!("../assets/demo/demo.sdat").to_vec()));
     files.insert("dat/demo.narc".to_owned(), file(50, [b"NARC\xfe\xff".to_vec(), vec![0; 26]].concat()));
     // An NCPatcher runtime module with ARM and THUMB code, a hook, a constructor and destructor, and exports. New files
     // come after the game's own.
@@ -1027,6 +1029,15 @@ impl DemoConnection {
                     }
                 }
                 Ok(Response::Found(entities))
+            }
+            Request::LevelSounds => {
+                let sounds = |level: &EditableLevel| AreaSounds::of(level.course()).into_iter().collect();
+                Ok(Response::LevelSounds(
+                    self.levels
+                        .iter()
+                        .map(|entry| LevelSounds { area: entry.area.to_owned(), title: entry.title.to_owned(), sounds: sounds(&entry.level) })
+                        .collect(),
+                ))
             }
             Request::Recovery => {
                 let offered = self.recoverable.iter().map(|area| RecoverableLevel { area: area.clone(), title: "1-1".to_owned() }).collect();

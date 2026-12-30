@@ -172,6 +172,8 @@ pub const INFO: Icon = Icon::new(
     &[Part::Stroke("M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0Z"), Part::Stroke("M12 16L12 12"), Part::Stroke("M12 8L12.01 8")],
 );
 
+pub const PAUSE: Icon = Icon::new("pause", 20.0, &[Part::Fill("M5 4h3.5v12H5zM11.5 4H15v12h-3.5z")]);
+
 pub const PLAY: Icon =
     Icon::new("play", 20.0, &[Part::Fill("M6.3 2.841A1.5 1.5 0 004 4.11V15.89a1.5 1.5 0 002.3 1.269l9.344-5.89a1.5 1.5 0 000-2.538L6.3 2.84z")]);
 
@@ -189,6 +191,8 @@ pub const SAVE: Icon =
     Icon::new("save", 24.0, &[Part::Stroke("M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4")]);
 
 pub const SEARCH: Icon = Icon::new("search", 24.0, &[Part::Stroke("M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z")]);
+
+pub const STOP: Icon = Icon::new("stop", 20.0, &[Part::Fill("M5 5h10v10H5z")]);
 
 pub const UNDO: Icon = Icon::new("undo", 24.0, &[Part::Stroke("M3 10h10a8 8 0 018 8v2M3 10l6 6m-6-6l6-6")]);
 
@@ -238,12 +242,14 @@ const ALL: &[Icon] = &[
     FILE,
     FOLDER,
     INFO,
+    PAUSE,
     PLAY,
     PLUS,
     REDO,
     REFRESH,
     SAVE,
     SEARCH,
+    STOP,
     UNDO,
     WARNING,
     ZOOM_IN,

@@ -674,6 +674,19 @@ pub fn number<N: egui::emath::Numeric>(value: &mut N) -> egui::DragValue<'_> {
     egui::DragValue::new(value)
 }
 
+/// A slider over `range`, `width` wide, without its value beside it. `name` is what it sets.
+pub fn slider(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, width: f32, name: &str) -> Response {
+    let response = ui
+        .scope(|ui| {
+            ui.spacing_mut().slider_width = width;
+            ui.add(egui::Slider::new(value, range).show_value(false))
+        })
+        .inner;
+    let (enabled, value) = (ui.is_enabled(), *value);
+    response.widget_info(|| egui::WidgetInfo::slider(enabled, value, name));
+    response
+}
+
 /// A value of `bytes` bytes from its high byte down: `12 34 56 78`.
 pub fn format_hex_bytes(value: u64, bytes: usize) -> String {
     value.to_be_bytes().iter().skip(8 - bytes.min(8)).map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")

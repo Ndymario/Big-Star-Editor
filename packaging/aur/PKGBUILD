@@ -12,11 +12,11 @@ arch=('x86_64' 'aarch64')
 _repo_url="https://github.com/Ndymario/Big-Star-Editor"
 url="$_repo_url"
 license=('GPL-3.0-only')
-# Nothing links these: the window system, the keyboard and the graphics
+# Only ALSA is linked, to play sound. Nothing links the rest: the window system, the keyboard and the graphics
 # drivers are opened at run time, so a package that lacks one starts and then
 # fails without a window. Vulkan draws the interface; the driver is the
 # machine's own.
-depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'libx11' 'libxcursor'
+depends=('glibc' 'gcc-libs' 'alsa-lib' 'wayland' 'libxkbcommon' 'libx11' 'libxcursor'
          'libxi' 'libxrandr' 'vulkan-icd-loader' 'vulkan-driver')
 # Lua is built into the editor from the sources its crate carries, which
 # needs only the C compiler of base-devel.
