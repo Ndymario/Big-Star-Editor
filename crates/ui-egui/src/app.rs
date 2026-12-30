@@ -136,6 +136,8 @@ pub struct BigStarApp {
     side: Side,
     /// The canvas toolbar's switches, the same on every canvas.
     canvas_options: CanvasOptions,
+    /// How the simulation is played, as last stored.
+    simulation: crate::simulation::Options,
     /// The graphics canvases' grid switches, as last stored.
     grids: Grids,
     /// The connection is the desktop's own host for a ROM on this machine, which holds nothing but that ROM.
@@ -163,6 +165,8 @@ pub const THEME_KEY: &str = "theme";
 pub const CUSTOM_THEMES_KEY: &str = "custom_themes";
 /// Where the canvas toolbar's switches are kept.
 pub const CANVAS_OPTIONS_KEY: &str = "canvas_options";
+/// Where how the simulation is played is kept.
+pub const SIMULATION_KEY: &str = "simulation";
 /// Where the graphics canvases' grid switches are kept.
 pub const GRIDS_KEY: &str = "graphics_grids";
 
@@ -410,6 +414,7 @@ impl BigStarApp {
         let theme = services.load(THEME_KEY).map_or_else(Theme::default, |stored| Theme::parse(&stored));
         let custom_themes = services.load(CUSTOM_THEMES_KEY).map_or_else(Vec::new, |stored| theme::parse_stored_themes(&stored));
         let canvas_options = services.load(CANVAS_OPTIONS_KEY).and_then(|stored| serde_json::from_str(&stored).ok()).unwrap_or_default();
+        let simulation = services.load(SIMULATION_KEY).and_then(|stored| serde_json::from_str(&stored).ok()).unwrap_or_default();
         let grids = services.load(GRIDS_KEY).and_then(|stored| serde_json::from_str(&stored).ok()).unwrap_or_default();
         Self {
             services,
@@ -440,6 +445,7 @@ impl BigStarApp {
             layer_list: Default::default(),
             side: Side::default(),
             canvas_options,
+            simulation,
             grids,
             data_drafts: level_data::Drafts::new(),
             local_rom: false,
@@ -469,6 +475,19 @@ impl BigStarApp {
         session.canvas_options = self.canvas_options;
         for view in session.levels.values_mut() {
             view.options = self.canvas_options;
+        }
+    }
+
+    /// How the simulation is played: handed to a new session, and remembered when it is changed.
+    fn share_simulation_options(&mut self) {
+        let Some(session) = &mut self.session else { return };
+        if session.simulation.is_none() {
+            session.simulation_options = self.simulation.clone();
+        } else if session.simulation_options != self.simulation {
+            self.simulation = session.simulation_options.clone();
+            if let Ok(stored) = serde_json::to_string(&self.simulation) {
+                self.services.store(SIMULATION_KEY, &stored);
+            }
         }
     }
 
@@ -815,8 +834,11 @@ impl BigStarApp {
         {
             ctx.request_repaint();
         }
-        if let Some(simulation) = self.session.as_mut().and_then(|session| session.simulation.as_mut()) {
+        if let Some(session) = &mut self.session
+            && let Some(simulation) = &mut session.simulation
+        {
             simulation.upload(ctx);
+            simulation.speak(&*self.services, session.simulation_options.sound);
         }
         if self.awaiting_theme
             && let Some(picked) = self.services.take_picked_file()
@@ -896,6 +918,7 @@ impl BigStarApp {
         let ctx = ui.ctx().clone();
         self.style(&ctx);
         self.share_canvas_options();
+        self.share_simulation_options();
         self.share_grids(&ctx);
         self.logic(&ctx);
         if self.session.is_none() {

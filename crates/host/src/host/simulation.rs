@@ -16,12 +16,16 @@ use super::*;
 /// The only game whose addresses `bigstar-sim` knows.
 const GAME_CODE: &str = "A2DE";
 const SCREEN_BYTES: usize = 256 * 192 * 4;
+/// A quarter of a second. A listener further behind than that skips ahead.
+const SOUND_BYTES: usize = 48000 / 4 * 4;
 
 /// The newest thing the program said. A frame is taken by the first to ask for it.
 #[derive(Default)]
 struct Latest {
     state: SimulationState,
     frame: Option<Box<SimulationFrame>>,
+    /// What was heard since it was last asked for.
+    sound: Vec<u8>,
     /// The load the frames wanted belong to; those of the one before may still be on their way.
     load: u32,
     /// The level being played, such as `course/A01`: what an area is named by before its number.
@@ -55,12 +59,14 @@ struct Course {
 }
 
 impl Course {
-    /// `course/A01_2.bin` is World 1's first level, area 2; world `I` is the mushroom houses.
+    /// `course/A01_2.bin` is World 1's first level, area 2; world `I` is the mushroom houses and `J` the Mario vs. Luigi
+    /// stages, of which the game only starts the first five.
     fn of(address: &str) -> Option<Self> {
         let (name, area) = address.strip_prefix("course/")?.strip_suffix(".bin")?.split_once('_')?;
-        let world = name.chars().next().filter(|letter| ('A'..='I').contains(letter))?;
+        let world = name.chars().next().filter(|letter| ('A'..='J').contains(letter))?;
         let number = |text: &str| text.parse::<u32>().ok()?.checked_sub(1);
-        Some(Self { name: format!("course/{name}"), world: world as u32 - 'A' as u32, stage: number(name.get(1..)?)?, area: number(area)? })
+        let stage = number(name.get(1..)?).filter(|stage| world != 'J' || *stage < 5)?;
+        Some(Self { name: format!("course/{name}"), world: world as u32 - 'A' as u32, stage, area: number(area)? })
     }
 }
 
@@ -129,6 +135,10 @@ fn listen(mut output: impl Read, latest: &Mutex<Latest>) {
         }
         if tag == b'E' {
             latest.state = SimulationState::Failed(String::from_utf8_lossy(payload.get(4..).unwrap_or_default()).into_owned());
+        } else if tag == b'S' {
+            latest.sound.extend_from_slice(payload.get(4..).unwrap_or_default());
+            let late = latest.sound.len().saturating_sub(SOUND_BYTES);
+            latest.sound.drain(..late);
         } else if let Ok(frame) = read_frame(&payload, &latest.course) {
             latest.state = SimulationState::Running;
             latest.frame = Some(Box::new(frame));
@@ -206,8 +216,9 @@ impl Shared {
         let open = state.open.as_mut().ok_or_else(no_project)?;
         self.ensure_patcher(open);
         let session = open.levels.get(&id).ok_or_else(unknown_level)?;
-        let course = Course::of(&address(&session.files.course)?)
-            .ok_or_else(|| invalid("Only the levels and mushroom houses of worlds 1 to 8 can be simulated so far."))?;
+        let course = Course::of(&address(&session.files.course)?).ok_or_else(|| {
+            invalid("Only the levels of worlds 1 to 8, the mushroom houses and the first five Mario vs. Luigi stages can be simulated so far.")
+        })?;
         let (rom, mut edits) = game_rom(open)?;
         let code = RomReader::from_bytes("simulated.nds", Arc::clone(&rom))?.header().game_code.clone();
         if code != GAME_CODE {
@@ -251,7 +262,7 @@ impl Shared {
         // A program that is gone says so through its state.
         let _ = write_message(&mut simulation.input, b'K', &[&u32::from(keys).to_le_bytes()]);
         let mut latest = lock(&simulation.latest);
-        Ok(Response::Simulation { state: latest.state.clone(), frame: latest.frame.take() })
+        Ok(Response::Simulation { state: latest.state.clone(), frame: latest.frame.take(), sound: std::mem::take(&mut latest.sound) })
     }
 }
 
@@ -265,7 +276,8 @@ mod tests {
         assert_eq!(place("course/A01_1.bin"), Some((0, 0, 0)));
         assert_eq!(place("course/H12_3.bin"), Some((7, 11, 2)));
         assert_eq!(place("course/I04_1.bin"), Some((8, 3, 0)));
-        for other in ["course/J01_1.bin", "course/A00_1.bin", "course/A01_1_bgdat.bin", "course/custom.bin", "z_new/A01_1.bin"] {
+        assert_eq!(place("course/J05_1.bin"), Some((9, 4, 0)));
+        for other in ["course/J06_1.bin", "course/K01_1.bin", "course/A00_1.bin", "course/A01_1_bgdat.bin", "course/custom.bin", "z_new/A01_1.bin"] {
             assert_eq!(place(other), None, "{other}");
         }
     }

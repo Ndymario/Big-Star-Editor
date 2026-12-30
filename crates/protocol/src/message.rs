@@ -567,12 +567,18 @@ pub enum Response {
     Simulation {
         state: SimulationState,
         frame: Option<Box<SimulationFrame>>,
+        /// What was heard since it was last asked, at most a quarter of a second: 48000 times a second, left and
+        /// right as little-endian `i16`s.
+        #[serde(with = "serde_bytes")]
+        sound: Vec<u8>,
     },
     Done,
 }
 
 /// The DS buttons `Request::SimulationFrame` holds down.
 pub mod sim_keys {
+    pub const A: u16 = 1 << 0;
+    pub const SELECT: u16 = 1 << 2;
     pub const START: u16 = 1 << 3;
     pub const RIGHT: u16 = 1 << 4;
     pub const LEFT: u16 = 1 << 5;
@@ -581,6 +587,7 @@ pub mod sim_keys {
     pub const R: u16 = 1 << 8;
     pub const L: u16 = 1 << 9;
     pub const B: u16 = 1 << 1;
+    pub const X: u16 = 1 << 10;
     pub const Y: u16 = 1 << 11;
 }
 

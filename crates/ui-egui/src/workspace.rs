@@ -504,6 +504,12 @@ impl Workspace {
                 _ => {}
             }
         }
+        if let Some(area) = session.warped_to.take() {
+            match self.documents().into_iter().find(|level| session.levels.get(level).is_some_and(|view| view.snapshot.area == area)) {
+                Some(level) => self.show_document(level),
+                None => session.open_level(&area),
+            }
+        }
         for area in session.take_recovered() {
             session.open_level(&area);
         }
@@ -784,7 +790,7 @@ fn document(ui: &mut Ui, session: &mut Session, pool: &mut TexturePool, level: L
         ui.weak(tr!("workspace.this_level_is_no_longer_open"));
         return;
     };
-    let game = session.simulation.as_mut().filter(|_| session.simulation_pinned);
+    let game = session.simulation.as_mut().filter(|_| session.simulation_options.pinned).map(|game| (game, &session.simulation_options));
     let out = canvas::show(ui, view, &session.textures, pool, busy, keyboard, game);
     for edit in out.edits {
         session.edit_level(level, edit);

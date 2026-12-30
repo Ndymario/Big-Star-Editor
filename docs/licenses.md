@@ -16,6 +16,8 @@ Copying those stills reverses an earlier decision to exclude them. Most NSMB act
 
 The theme, the control set and the motion helpers (`theme.rs`, `controls.rs`, `dialogs.rs`, `motion.rs`, `icons.rs`) are adapted from the Rust frontend of Benkie, by the same author, who licenses that code here under this repository's GPL-3.0.
 
+The desktop app reaches the speakers through [cpal](https://github.com/RustAudio/cpal), under Apache-2.0.
+
 ## NCPatcher
 
 NCPatcher is an external C++ tool. M0 does not vendor it. The integration is a narrow external-process boundary that expects a user-installed `ncpatcher` executable and a project-local `ncpatcher.json`.

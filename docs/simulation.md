@@ -13,6 +13,9 @@ level scrolls along while the screen has the keyboard. A click elsewhere, or Esc
 anywhere; a click on the game or **Go to the game** goes on. What is dragged or placed over the game shows through it.
 When the area Mario is in is not the document showing, the screen is in the window until it is.
 
+**Follow warps** brings the tab of the area Mario warps to forward, and opens it if it is closed. **Controls** sets the
+key of each DS button, and **Sound** turns the game's sound on and off. These are remembered on this machine.
+
 ## Editing while it plays
 
 An edit goes into the running game about a tenth of a second later, and the game plays on: Mario, the actors, broken
@@ -32,10 +35,13 @@ any change that the copy did not survive. Actors, coins and the clock start over
 ## Limits
 
 - USA ROMs (`A2DE`) only: every address in `simulator/main.cpp` is that version's.
-- Worlds 1 to 8 and the mushroom houses; not Mario vs. Luigi levels, nor levels a module adds under a name of its own.
+- Worlds 1 to 8, the mushroom houses and the first five Mario vs. Luigi stages; not levels a module adds under a name of
+  its own.
+- A Mario vs. Luigi stage is played by Mario alone under the rules of a normal level: no Luigi, no Big Stars, no
+  music and none of that mode's own counters. The game's own rules for it expect a second console to answer every frame.
 - The desktop app only, and only for a host in the same process.
 - An NCPatcher project plays its last build with the open levels laid over it, or the clean ROM if it was never built.
-- No sound or touch screen yet, and only the screen the level is on is shown.
+- No touch screen yet, and only the screen the level is on is shown.
 - The packages in `packaging/` do not carry `bigstar-sim` yet, and it has only been built on macOS.
 
 ## Messages
@@ -47,4 +53,5 @@ Each is a tag byte, a little-endian `u32` length and that many bytes. Coordinate
 | `L` | host | load number, world, level, area (from 0) and whether to go on with the running game (1) or start the level (0) as `u32`s, then the ROM |
 | `K` | host | the held DS keys, `u32`. Without one for two seconds the game waits |
 | `F` | program | load number, area (`0xffffffff` between areas), camera left, top, width and height, actor count; for each actor its number in the game, x, y, first x and y, then `u16`s: actor id, level sprite number (`0xffff` for none) and tile x and y; then the screen the level is on, 256×192 RGBA |
+| `S` | program | load number, then what was heard in one frame: 48000 samples a second, left and right as `i16`s |
 | `E` | program | load number, then why the level is not running, as text |

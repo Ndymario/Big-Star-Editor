@@ -3221,7 +3221,28 @@ fn a_simulated_level_shows_what_is_alive_until_it_is_closed() {
     assert!((harness.get_by_label("Game screen").rect().center() - screen.center()).length() < 1.0);
     harness.get_by_label("Pin to level").click();
     harness.run_steps(3);
-    assert!(!harness.state_mut().session_mut().unwrap().simulation_pinned);
+    assert!(!harness.state_mut().session_mut().unwrap().simulation_options.pinned);
+    // A key is chosen by pressing it, arrows included, and does nothing else.
+    let count = view(&harness).snapshot.course.sprites.len();
+    harness.get_by_label("Controls").click();
+    harness.run_steps(3);
+    harness.get_by_label("Z").click();
+    harness.run_steps(3);
+    harness.get_by_label("Press a key");
+    harness.key_press(egui::Key::Delete);
+    harness.run_steps(3);
+    assert_eq!(harness.state().session().unwrap().simulation_options.keys[4], "Delete");
+    assert_eq!(view(&harness).snapshot.course.sprites.len(), count);
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    // The next area the game is in comes forward once, however it was left.
+    let session = harness.state_mut().session_mut().unwrap();
+    session.simulation_options.follow = true;
+    session.simulation.as_mut().unwrap().shown = Some("elsewhere".into());
+    harness.run_steps(4);
+    let session = harness.state_mut().session_mut().unwrap();
+    assert_eq!(session.simulation.as_ref().unwrap().shown, Some(session.level().unwrap().snapshot.area.clone()));
+    assert_eq!(session.warped_to, None, "the workspace took it");
     harness.get_by_label("Game screen");
 
     let session = harness.state_mut().session_mut().unwrap();

@@ -23,6 +23,15 @@ pub fn rom_extension(name: &str) -> &'static str {
     own_rom_extension(name).unwrap_or("nds")
 }
 
+/// Fills a device's buffer with the next frames, left and right, at the given samples a second.
+pub type SoundFill = Box<dyn FnMut(&mut [[f32; 2]], u32) + Send>;
+
+/// Sound being played. Dropping it stops it.
+pub trait SoundOutput {
+    /// Why the device stopped, once it has.
+    fn error(&self) -> Option<String>;
+}
+
 pub trait Services {
     /// A value stored under `key` by an earlier run, if any.
     fn load(&self, key: &str) -> Option<String>;
@@ -105,6 +114,11 @@ pub trait Services {
     /// A file `pick_file_later` asked for, once it has been read: its name and its bytes.
     fn take_picked_file(&self) -> Option<Result<(String, Vec<u8>), String>> {
         None
+    }
+
+    /// Plays what `fill` gives on the machine's speakers, asking for it from another thread, until the answer is dropped.
+    fn play_sound(&self, _fill: SoundFill) -> Result<Box<dyn SoundOutput>, String> {
+        Err(tr!("services.this_build_cannot_play_sound").to_owned())
     }
 
     /// Shows a folder on this machine in the system's file manager.

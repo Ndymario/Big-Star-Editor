@@ -519,9 +519,12 @@ public:
     }
 
     // One frame, unless a level is still loading: then as many as that takes, or until another load arrives.
+    // What sounded while the game was changed or loaded, faster than it plays, is not heard.
     void step(u32 pressed) {
         if (working.valid() && working.wait_for(std::chrono::seconds(0)) == std::future_status::ready) finish(working.get());
+        game->ds->SPU.DrainOutput();
         game->run(pressed);
+        sound();
         u32 now = game->scene();
         // Dying or finishing leaves for the world map; back to the start instead.
         away = now == SCENE_STAGE || now == SCENE_INTRO || now == SCENE_NONE ? 0 : away + 1;
@@ -650,6 +653,17 @@ private:
             game->call(REFRESH_CAMERA, {map});
         }
         game->go();
+    }
+
+    void sound() {
+        int count = game->ds->SPU.GetOutputSize();
+        std::vector<s16> samples(2 * count);
+        count = game->ds->SPU.ReadOutput(samples.data(), count);
+        std::vector<u8> out;
+        put<u32>(out, number);
+        const u8 *bytes = reinterpret_cast<const u8 *>(samples.data());
+        out.insert(out.end(), bytes, bytes + 4 * count);
+        send('S', out);
     }
 
     void report() {

@@ -5,6 +5,7 @@
 
 mod accent;
 mod services;
+mod sound;
 #[cfg(test)]
 mod tests;
 #[cfg(target_os = "linux")]

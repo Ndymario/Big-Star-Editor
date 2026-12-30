@@ -1140,7 +1140,7 @@ impl DemoConnection {
                     actors: vec![walked, mario],
                     screen: [92, 148, 252, 255].repeat(256 * 192),
                 };
-                Ok(Response::Simulation { state: SimulationState::Running, frame: Some(Box::new(frame)) })
+                Ok(Response::Simulation { state: SimulationState::Running, frame: Some(Box::new(frame)), sound: [100, 0].repeat(1600) })
             }
             Request::BuildConfig => Ok(Response::BuildConfig(bigstar_protocol::BuildConfigKind::Yaml)),
             Request::MigrateConfig | Request::CancelBuild | Request::ExtractRom { .. } => Ok(Response::Done),

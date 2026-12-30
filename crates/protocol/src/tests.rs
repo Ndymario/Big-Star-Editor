@@ -148,7 +148,7 @@ fn graphics_messages_survive_the_wire() {
     let frame = crate::SimulationFrame { area: Some("A01_1".into()), camera: [0.0, 1.0, 256.0, 192.0], actors: vec![actor], screen: vec![7; 16] };
     server_round_trip(ServerFrame::Response {
         id: 7,
-        result: Ok(Response::Simulation { state: crate::SimulationState::Running, frame: Some(Box::new(frame)) }),
+        result: Ok(Response::Simulation { state: crate::SimulationState::Running, frame: Some(Box::new(frame)), sound: vec![1; 8] }),
     });
     let offered = crate::RecoverableLevel { area: "A01_1".into(), title: "1-1".into() };
     server_round_trip(ServerFrame::Response { id: 8, result: Ok(Response::Recovery(vec![offered])) });

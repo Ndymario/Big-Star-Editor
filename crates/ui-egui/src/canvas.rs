@@ -23,7 +23,7 @@ use crate::controls::{self, Button, Choice as _};
 use crate::i18n::tr;
 use crate::level_view::{Backgrounds, DsScreens, Gesture, Handle, Item, Kind, LevelView, TILE, fit_zoom, handle_centres, node_rect};
 use crate::properties::Tab;
-use crate::simulation::{self, Live, Simulation};
+use crate::simulation::{self, Live, Options, Simulation};
 
 /// The textures the host has sent, uploaded the first time something draws them.
 #[derive(Default)]
@@ -217,7 +217,7 @@ pub fn show(
     pool: &mut TexturePool,
     busy: bool,
     keyboard: bool,
-    game: Option<&mut Simulation>,
+    game: Option<(&mut Simulation, &Options)>,
 ) -> CanvasOutput {
     toolbar(ui, view);
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -231,7 +231,7 @@ pub fn show(
         view.fit(rect.size());
     }
     let game = game.zip(view.live.as_ref().map(Live::camera_rect));
-    if let Some((game, camera)) = &game {
+    if let Some(((game, _), camera)) = &game {
         // A whole level fitted to the canvas leaves the game too small to play.
         if !view.zoom_pinned {
             view.zoom_about(simulation::SCALE, rect.min);
@@ -260,11 +260,11 @@ pub fn show(
     if let Some(live) = &view.live {
         simulated(&painter, live, frame, &colors);
     }
-    if let Some((game, camera)) = game {
+    if let Some(((game, options), camera)) = game {
         ui.shrink_clip_rect(rect);
         // What is being dragged or placed shows through.
         let opacity = if matches!(view.gesture, None | Some(Gesture::Pan)) { 1.0 } else { 0.5 };
-        game.show_screen(ui, frame.rect(camera), opacity);
+        game.show_screen(ui, frame.rect(camera), opacity, options);
         game.in_level = true;
     }
     if view.options.show_minimap {
