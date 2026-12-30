@@ -571,7 +571,11 @@ pub const WORLD_MAP_FILE_COLUMNS: usize = 16;
 /// castle, and the Toad houses (the Mega Mushroom's, the 1-Up's, their stand, and the item one).
 pub const WORLD_MAP_FILE_GROUND: usize = 0;
 pub const WORLD_MAP_FILE_MOVES: usize = 1;
+/// What slides the ground's textures and what changes them, and what sways the scenery.
+pub const WORLD_MAP_FILE_SLIDES: usize = 3;
+pub const WORLD_MAP_FILE_PICTURES: usize = 4;
 pub const WORLD_MAP_FILE_SCENERY: usize = 5;
+pub const WORLD_MAP_FILE_SWAY: usize = 6;
 pub const WORLD_MAP_FILE_TOWER: usize = 8;
 pub const WORLD_MAP_FILE_CASTLE: usize = 10;
 pub const WORLD_MAP_FILE_HOUSES: [usize; 3] = [15, 13, 12];
@@ -583,7 +587,7 @@ pub const WORLD_MAP_FILE_HOUSE_STAND: usize = 14;
 /// texture animation. A world that has no file of a kind names a placeholder there.
 pub fn world_map_files(overlay: &[u8], path_of: impl Fn(u32) -> Option<String>) -> Option<Vec<Vec<String>>> {
     let words: Vec<u32> = overlay.chunks_exact(4).filter_map(|word| Some(u32::from_le_bytes(word.try_into().ok()?))).collect();
-    let kinds = [(WORLD_MAP_FILE_GROUND, ".nsbmd"), (WORLD_MAP_FILE_MOVES, ".nsbca"), (3, ".nsbta")];
+    let kinds = [(WORLD_MAP_FILE_GROUND, ".nsbmd"), (WORLD_MAP_FILE_MOVES, ".nsbca"), (WORLD_MAP_FILE_SLIDES, ".nsbta")];
     words.windows(WORLD_MAP_COUNT * WORLD_MAP_FILE_COLUMNS).find_map(|table| {
         let mut worlds = Vec::new();
         for row in table.chunks(WORLD_MAP_FILE_COLUMNS) {

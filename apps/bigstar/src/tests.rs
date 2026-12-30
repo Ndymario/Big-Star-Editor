@@ -151,7 +151,9 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
         harness.render().unwrap().save(dir.join("world-map.png")).unwrap();
     }
     let mut before = None;
-    // Every world's own model and path curves are read from the ROM without complaint.
+    // Every world's own model and path curves are read from the ROM without complaint, and so is what moves them,
+    // which is played meanwhile.
+    harness.get_by_label("Play").click();
     for world in 2..=8 {
         harness.get_all_by_label(&format!("World {world}")).last().unwrap().click();
         for _ in 0..40 {

@@ -1349,6 +1349,8 @@
   "world_map.paths.one": "{n} path",
   "world_map.paths.other": "{n} paths",
   "world_map.pipe_path": "{path} (pipe)",
+  "world_map.play": "Play",
+  "world_map.play_tip": "Show what the game moves on the map by itself: water and clouds, the scenery, blinking blocks, and the flying block and Hammer Bro. The game times the scenery to its music; here it is counted off at the music's pace. Nothing that moves is part of the map, and none of it is saved.",
   "world_map.position": "Position",
   "world_map.preview": "Preview",
   "world_map.preview_tip": "Draw only the models, as the game shows the map: no numbers, names, rings or lines. While it is on nothing on the map can be picked or moved; dragging pans. Turn it off to edit.",

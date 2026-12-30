@@ -939,6 +939,10 @@ impl TabViewer for Viewer<'_, '_> {
                 // Files kept for this ROM or project are under its name, as far as that is plain letters.
                 let name = self.session.project.as_ref().map_or("", |project| project.name.as_str());
                 let key: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                view.playing = crate::world_map::view_switch(ui.ctx(), self.services, crate::world_map::PLAY_KEY, false);
+                for error in doc.maps.worlds.get(view.world).map(|world| view.read_motions(world)).unwrap_or_default() {
+                    self.session.report(error);
+                }
                 view.gizmo = crate::world_map::view_switch(ui.ctx(), self.services, crate::world_map::GIZMO_KEY, true);
                 view.limited = crate::world_map::view_switch(ui.ctx(), self.services, crate::world_map::LIMIT_KEY, false);
                 let shown = crate::world_map::show(ui, doc, view, levels, self.services, &key);

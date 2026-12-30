@@ -1254,6 +1254,47 @@ fn world_maps_grow_into_new_tables_after_the_overlay() {
     assert!(grow_world_maps(&overlay, base, &astray).is_err());
 }
 
+/// A texture animation written out by hand: one material whose texture, twice as wide as the model has it, slides
+/// a quarter of itself along s by the last frame, and stays put along t.
+#[test]
+fn a_texture_animation_slides_a_material_frame_by_frame() {
+    let mut file = b"BTA0".to_vec();
+    file.extend([0xFF, 0xFE, 1, 0, 0, 0, 0, 0, 16, 0, 1, 0, 20, 0, 0, 0]);
+    // A list of one record of `size` bytes, named `name`.
+    let list = |size: u16, name: &[u8; 16]| {
+        let mut list = vec![0, 1, 0, 0, 8, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        list.extend(size.to_le_bytes());
+        list.extend([0, 0]);
+        list.into_iter().chain(vec![0; usize::from(size)]).chain(*name).collect::<Vec<u8>>()
+    };
+    let mut block = b"SRT0\0\0\0\0".to_vec();
+    let mut animations = list(4, b"slide\0\0\0\0\0\0\0\0\0\0\0");
+    let animation = 8 + animations.len();
+    animations[20..24].copy_from_slice(&(animation as u32).to_le_bytes());
+    block.extend(animations);
+    let mut body = b"M\0AT".to_vec();
+    body.extend([3, 0, 0, 0]);
+    let mut materials = list(40, b"water\0\0\0\0\0\0\0\0\0\0\0");
+    let values = 8 + materials.len();
+    let words = [0x3000_0003u32, 0x2000, 0x3000_0003, 0x1000, 0x2000_0003, 0x1000_0000, 0x1000_0003, values as u32, 0x3000_0003, 0];
+    for (word, at) in words.iter().zip((20..).step_by(4)) {
+        materials[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    body.extend(materials);
+    for slide in [0i16, 256, 512] {
+        body.extend(slide.to_le_bytes());
+    }
+    block.extend(body);
+    file.extend(block);
+    let read = crate::parse_nsbta_slides(&file, 0).unwrap();
+    assert_eq!((read.frames, read.tracks.len()), (3, 1));
+    assert_eq!(read.tracks[0], ("water".to_owned(), vec![[0.0, 0.0], [-0.125, 0.0], [-0.25, 0.0]]));
+    assert!(crate::parse_nsbta_slides(&file, 1).is_err());
+    for cut in 0..file.len() {
+        assert!(crate::parse_nsbta_slides(&file[..cut], 0).is_err(), "cut at {cut}");
+    }
+}
+
 /// What apicula makes of the game's own world maps; runs when `BIGSTAR_NSMB_ROM` names a ROM.
 #[test]
 fn a_real_world_map_model_and_its_paths_are_read() {

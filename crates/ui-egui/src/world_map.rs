@@ -201,8 +201,20 @@ pub struct WorldMapView {
     posing: std::collections::HashMap<String, Vec<u8>>,
     /// Each `move` file as it is in the ROM, or as Blender's changes left it: what moved paths are written into.
     move_files: std::collections::HashMap<String, Vec<u8>>,
-    /// The models as last drawn, and what they were drawn for.
-    drawn: Option<(Drawn, egui::TextureHandle)>,
+    /// Every file as it came.
+    files: std::collections::HashMap<String, Vec<u8>>,
+    /// The files paths are walked by, of those asked for.
+    walked: std::collections::HashSet<String>,
+    /// Whether what the game moves on the map by itself is shown moving, as the toolbar has it.
+    pub playing: bool,
+    /// By model, what moves it, and the animation files that was read from. `built` counts the times one was read.
+    motions: std::collections::HashMap<String, (Vec<String>, Motion)>,
+    built: u64,
+    /// The models as last drawn, what they were drawn for, and how near they are.
+    drawn: Option<(Drawn, egui::TextureHandle, world_map_model::Depths)>,
+    /// What moves, as last drawn over them: the tick it shows, the picture it lies over, where its top left is on
+    /// the plane, and its size.
+    moving: Option<Moving>,
     /// When the view was last zoomed or slid, in the frame clock's seconds.
     stirred: f64,
 }
@@ -211,8 +223,10 @@ pub struct WorldMapView {
 type Placed = (String, world_map_model::Turn, [f32; 3]);
 
 /// What a drawing of the models depends on: where each stands, the tilt and the turn, the plane point at its top left, the pixels
-/// to a unit, and its size.
-type Drawn = (Vec<Placed>, [f32; 2], Vec2, f32, [usize; 2]);
+/// to a unit, its size, and, when what moves is left out of it, which reading of the animations that was.
+type Drawn = (Vec<Placed>, [f32; 2], Vec2, f32, [usize; 2], Option<u64>);
+
+type Moving = ((u64, Picture), Vec2, [usize; 2], egui::TextureHandle);
 
 /// A picture of the models: the plane point at its top left, its pixels to a unit, and its size in pixels.
 type Picture = (Vec2, f32, [usize; 2]);
@@ -272,8 +286,12 @@ struct WorldFiles {
     ground: String,
     /// The animations its paths are walked by.
     moves: String,
-    /// What stands on the ground and sways: trees, cacti, and the like.
+    /// What slides the ground's textures, and what changes them for others.
+    slides: Option<String>,
+    pictures: Option<String>,
+    /// What stands on the ground and sways: trees, cacti, and the like. Then what sways it.
     scenery: Option<String>,
+    sway: Option<String>,
     tower: String,
     castles: [String; 2],
     /// A Toad house's stand, then the houses of node kinds 17, 18 and 19.
@@ -309,24 +327,172 @@ const POSED: [(&str, &str, Pose); 3] = [
     (FLYING_BLOCK, "enemy/pata_block.nsbtp", Pose::Pattern(1)),
 ];
 
+/// How far to the side of its place the Hammer Bro is at `tick`, and how it is turned, in degrees from facing the
+/// viewer: 40 ticks across at three quarters of a unit a tick, then 32 turning round, and back.
+fn hammer_bro_walk(tick: u64) -> (f32, f32) {
+    let at = (tick % 144) as f32;
+    match at {
+        _ if at < 40.0 => (-15.0 + 0.75 * at, 90.0),
+        _ if at < 72.0 => (15.0, 90.0 - (at - 40.0) * 5.625),
+        _ if at < 112.0 => (15.0 - 0.75 * (at - 72.0), -90.0),
+        _ => (-15.0, -90.0 + (at - 112.0) * 5.625),
+    }
+}
+
+/// How the game plays an animation that runs by itself: round and round a frame a tick, a frame every other tick,
+/// or once from the start at each of the music's beats, which come these numbers of ticks apart, holding its last
+/// frame until the next.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum Pace {
+    #[default]
+    Loop,
+    Half,
+    Beats(&'static [u64]),
+}
+
+/// The ticks between the beats of each world's music that start its scenery swaying again, as its song has them.
+/// The game takes them from the music as it plays; here they are counted off. No beat in the sixth world's song
+/// does so, and it has no scenery.
+const SWAY_BEATS: [&[u64]; 8] = [&[40], &[144], &[80], &[60], &[72], &[], &[36, 108], &[63]];
+
+/// The frame an animation of `frames` shows at `tick`. Here and nowhere else, so that the music could drive the
+/// beats one day.
+fn frame_at(pace: Pace, frames: usize, tick: u64) -> usize {
+    let frames = frames.max(1) as u64;
+    let frame = match pace {
+        Pace::Loop => tick % frames,
+        Pace::Half => tick / 2 % frames,
+        Pace::Beats([]) => tick % frames,
+        Pace::Beats(beats) => {
+            let mut since = tick % beats.iter().sum::<u64>().max(1);
+            for beat in beats {
+                if since < *beat {
+                    break;
+                }
+                since -= beat;
+            }
+            since.min(frames - 1)
+        }
+    };
+    frame as usize
+}
+
+/// The models of a world that the game moves by itself, each with the files that move it (its joints, what slides
+/// its textures, and what changes them) and how those are played.
+fn moved_by(files: &WorldFiles, index: usize) -> Vec<(String, [Option<String>; 3], Pace)> {
+    let joints = |path: &str| [Some(path.to_owned()), None, None];
+    let mut moved = vec![
+        (files.ground.clone(), [None, files.slides.clone(), files.pictures.clone()], Pace::Loop),
+        (FLYING_BLOCK.to_owned(), joints("map/map_swing.nsbca"), Pace::Half),
+        (SHADOW.to_owned(), joints("map/map_shadow.nsbca"), Pace::Half),
+        (HAMMER_BRO.to_owned(), joints("enemy/hammer_bros.nsbca"), Pace::Half),
+    ];
+    if let (Some(scenery), Some(sway)) = (&files.scenery, &files.sway) {
+        moved.push((scenery.clone(), joints(sway), Pace::Beats(SWAY_BEATS.get(index).copied().unwrap_or_default())));
+    }
+    moved
+}
+
+/// A model the game moves by itself: the part of it nothing moves, the part something does, as its last frame
+/// left it, and what moves that.
+#[derive(Default)]
+struct Motion {
+    still: ModelMesh,
+    moving: ModelMesh,
+    pace: Pace,
+    /// Each frame's corners, for every corner of `moving`.
+    poses: Vec<Vec<[f32; 3]>>,
+    /// By material, how far its texture is slid on each frame, and which of `images` it shows.
+    slides: Vec<(usize, Vec<[f32; 2]>)>,
+    pictures: Vec<(usize, Vec<usize>)>,
+    images: Vec<bigstar_formats::RgbaImage>,
+}
+
+impl Motion {
+    /// `mesh` is the model as it is drawn still and `model` its file; `files` are those of [`moved_by`] that are
+    /// here, with their paths. One that cannot be read moves nothing, and is named in the errors returned.
+    fn read(mesh: &ModelMesh, model: &[u8], files: [Option<(&str, &[u8])>; 3], pace: Pace) -> (Self, Vec<String>) {
+        let mut errors = Vec::new();
+        let mut read =
+            |file: Option<(&str, &[u8])>, error: Option<String>| errors.extend(file.zip(error).map(|((path, _), error)| format!("{path}: {error}")));
+        let [joints, slides, pictures] = files;
+        let mut motion = Self { pace, ..Self::default() };
+        let material = |name: &str| mesh.materials.iter().position(|material| material.name == name);
+        if let Some((_, bytes)) = joints {
+            match bigstar_formats::parse_nsbmd_poses(model, bytes, 0) {
+                Ok(poses) if poses.iter().all(|pose| pose.len() == mesh.triangles.len() * 3) => motion.poses = poses,
+                Ok(_) => read(joints, Some("it is not this model's".to_owned())),
+                Err(error) => read(joints, Some(error.message)),
+            }
+        }
+        if let Some((_, bytes)) = slides {
+            match bigstar_formats::parse_nsbta_slides(bytes, 0) {
+                Ok(slides) => motion.slides = slides.tracks.into_iter().filter_map(|(name, slides)| Some((material(&name)?, slides))).collect(),
+                Err(error) => read(slides, Some(error.message)),
+            }
+        }
+        if let Some((_, bytes)) = pictures {
+            match bigstar_formats::parse_nsbtp_pictures(model, bytes, 0) {
+                Ok((pictures, images)) => {
+                    motion.pictures = pictures.tracks.into_iter().filter_map(|(name, shown)| Some((material(&name)?, shown))).collect();
+                    motion.images = images;
+                }
+                Err(error) => read(pictures, Some(error.message)),
+            }
+        }
+        let textured: Vec<usize> =
+            motion.slides.iter().map(|(material, _)| *material).chain(motion.pictures.iter().map(|(material, _)| *material)).collect();
+        let (moving, still) = mesh.triangles.iter().partition(|triangle| !motion.poses.is_empty() || textured.contains(&triangle.material));
+        motion.still = ModelMesh { materials: mesh.materials.clone(), triangles: still };
+        motion.moving = ModelMesh { materials: mesh.materials.clone(), triangles: moving };
+        (motion, errors)
+    }
+
+    /// Leaves the moving part as it is at `tick`.
+    fn show(&mut self, tick: u64) {
+        if let Some(pose) = self.poses.get(frame_at(self.pace, self.poses.len(), tick)) {
+            for (vertex, at) in self.moving.triangles.iter_mut().flat_map(|triangle| triangle.vertices.iter_mut()).zip(pose) {
+                vertex.position = *at;
+            }
+        }
+        for (material, slides) in &self.slides {
+            if let (Some(material), Some(slide)) = (self.moving.materials.get_mut(*material), slides.get(frame_at(self.pace, slides.len(), tick))) {
+                material.slide = *slide;
+            }
+        }
+        for (material, shown) in &self.pictures {
+            let image = shown.get(frame_at(self.pace, shown.len(), tick)).and_then(|image| self.images.get(*image));
+            if let (Some(material), Some(image)) = (self.moving.materials.get_mut(*material), image) {
+                material.texture = Some(image.clone());
+            }
+        }
+    }
+}
+
 /// The files of world `index`, from 0: those the game's own table names, when the host found it, so that a hack is
 /// drawn with its own choices; else the original game's, where some worlds borrow another's tower, castle and houses.
 fn world_files(world: &WorldMap, index: usize) -> WorldFiles {
     use bigstar_formats::{
         WORLD_MAP_FILE_CASTLE, WORLD_MAP_FILE_GROUND, WORLD_MAP_FILE_HOUSE_STAND, WORLD_MAP_FILE_HOUSES, WORLD_MAP_FILE_MOVES,
-        WORLD_MAP_FILE_SCENERY, WORLD_MAP_FILE_TOWER,
+        WORLD_MAP_FILE_PICTURES, WORLD_MAP_FILE_SCENERY, WORLD_MAP_FILE_SLIDES, WORLD_MAP_FILE_SWAY, WORLD_MAP_FILE_TOWER,
     };
     let number = index + 1;
     let lent = if matches!(number, 4 | 6) { 2 } else { number };
     let named = |column: usize| world.files.get(column).cloned();
     let file = |column: usize, original: String| named(column).unwrap_or(original);
     let castle = file(WORLD_MAP_FILE_CASTLE, format!("map/w{}_castle.nsbmd", if number == 3 { 1 } else { lent }));
-    let original_scenery = (number != 6).then(|| format!("map/w{number}_tree.nsbmd"));
+    // A world without a file of a kind names a placeholder there; the original game's sixth has no scenery, and
+    // its fifth and eighth nothing that changes the ground's textures.
+    let optional = |column: usize, ending: &str, original: Option<String>| {
+        if world.files.is_empty() { original } else { named(column).filter(|path| path.ends_with(ending)) }
+    };
     WorldFiles {
         ground: file(WORLD_MAP_FILE_GROUND, format!("map/w{number}.nsbmd")),
         moves: file(WORLD_MAP_FILE_MOVES, format!("map/w{number}_move.nsbca")),
-        // A world without scenery names a placeholder that is no model.
-        scenery: if world.files.is_empty() { original_scenery } else { named(WORLD_MAP_FILE_SCENERY).filter(|path| path.ends_with(".nsbmd")) },
+        slides: optional(WORLD_MAP_FILE_SLIDES, ".nsbta", Some(format!("map/w{number}.nsbta"))),
+        pictures: optional(WORLD_MAP_FILE_PICTURES, ".nsbtp", (!matches!(number, 5 | 8)).then(|| format!("map/w{number}.nsbtp"))),
+        scenery: optional(WORLD_MAP_FILE_SCENERY, ".nsbmd", (number != 6).then(|| format!("map/w{number}_tree.nsbmd"))),
+        sway: optional(WORLD_MAP_FILE_SWAY, ".nsbca", (number != 6).then(|| format!("map/w{number}_tree.nsbca"))),
         tower: file(WORLD_MAP_FILE_TOWER, format!("map/w{lent}_tower.nsbmd")),
         castles: [castle.clone(), if index == LAST_WORLD { BOWSERS_CASTLE.to_owned() } else { castle }],
         house_stand: file(WORLD_MAP_FILE_HOUSE_STAND, format!("map/w{lent}_kinoko_p.nsbmd")),
@@ -340,8 +506,12 @@ fn world_files(world: &WorldMap, index: usize) -> WorldFiles {
 /// Every model a world is drawn with and where it stands, as the game places them: the ground and its scenery, a map
 /// point under each node that has one, the towers and castles, the Toad houses on their stands, the signs, and the
 /// two that roam, on the nodes they start from. What the game shows or hides by the save is all shown.
-fn placements(world: &WorldMap, index: usize, files: &WorldFiles) -> Vec<Placed> {
-    use world_map_model::{UPRIGHT, quarter_turn, tipped_back};
+///
+/// At `tick`, sixtieths of a second into the animations, the two that roam are where the game has them then: the
+/// flying block circles its node, once in 128 ticks, and the Hammer Bro walks 15 units to each side of its own and
+/// turns round at each end.
+fn placements(world: &WorldMap, index: usize, files: &WorldFiles, tick: Option<u64>) -> Vec<Placed> {
+    use world_map_model::{UPRIGHT, facing, tipped_back};
     let mut placed = vec![(files.ground.clone(), UPRIGHT, [0.0; 3])];
     placed.extend(files.scenery.clone().map(|scenery| (scenery, UPRIGHT, [0.0; 3])));
     if index == LAST_WORLD {
@@ -377,8 +547,13 @@ fn placements(world: &WorldMap, index: usize, files: &WorldFiles) -> Vec<Placed>
         let Some([x, y, z]) = world.nodes.get(usize::from(start)).map(|node| node.position.map(|part| part as f32)) else { continue };
         match kind {
             // The Hammer Bro stands in front of its node, turned to the right.
-            0 => placed.push((HAMMER_BRO.to_owned(), quarter_turn(), [x, y, z + 20.0])),
+            0 => {
+                let (aside, turned) = tick.map_or((0.0, 90.0), hammer_bro_walk);
+                placed.push((HAMMER_BRO.to_owned(), facing(turned), [x + aside, y, z + 20.0]));
+            }
             1 => {
+                let (sin, cos) = tick.map_or((0.0, 0.0), |tick| ((tick % 128) as f32 / 128.0 * std::f32::consts::TAU).sin_cos());
+                let (x, z) = (x + 20.0 * cos, z + 10.0 * sin);
                 placed.push((SHADOW.to_owned(), UPRIGHT, [x, y, z]));
                 placed.push((FLYING_BLOCK.to_owned(), UPRIGHT, [x, y + 18.625, z]));
             }
@@ -417,7 +592,13 @@ impl Default for WorldMapView {
             curves: Default::default(),
             posing: Default::default(),
             move_files: Default::default(),
+            files: Default::default(),
+            walked: Default::default(),
+            playing: false,
+            motions: Default::default(),
+            built: 0,
             drawn: None,
+            moving: None,
             stirred: f64::NEG_INFINITY,
         }
     }
@@ -467,6 +648,9 @@ impl WorldMapView {
     pub fn files_wanted(&mut self, world: &WorldMap) -> Vec<String> {
         let files = world_files(world, self.world);
         let mut wanted: Vec<String> = [MAP_POINT, SIGN, HAMMER_BRO, FLYING_BLOCK, SHADOW].map(str::to_owned).into();
+        self.walked.insert(files.moves.clone());
+        // What moves them is asked for with them, so that playing starts at once.
+        wanted.extend(moved_by(&files, self.world).into_iter().flat_map(|(_, files, _)| files).flatten());
         wanted.extend([files.ground, files.moves, files.tower, files.house_stand]);
         wanted.extend(files.scenery);
         wanted.extend(files.castles);
@@ -481,6 +665,7 @@ impl WorldMapView {
 
     /// Takes a file [`Self::files_wanted`] named. A file that cannot be read is left out of the picture.
     pub fn take_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        self.files.insert(path.to_owned(), bytes.to_vec());
         if let Some(&(model, animation, pose)) = POSED.iter().find(|(model, animation, _)| path == *model || path == *animation) {
             // Drawn once both its files are here.
             self.posing.insert(path.to_owned(), bytes.to_vec());
@@ -494,11 +679,30 @@ impl WorldMapView {
             }
         } else if path.ends_with(".nsbmd") {
             self.models.insert(path.to_owned(), bigstar_formats::parse_nsbmd_mesh(bytes).map_err(|error| error.message)?);
-        } else {
+        } else if self.walked.contains(path) {
             self.curves.insert(path.to_owned(), bigstar_formats::parse_nsbca_paths(bytes).map_err(|error| error.message)?);
             self.move_files.insert(path.to_owned(), bytes.to_vec());
         }
         Ok(())
+    }
+
+    /// While playing, reads what moves the models of `world`, the one shown, from the files that have come, and
+    /// again when more have. Returns what could not be read, by file.
+    pub fn read_motions(&mut self, world: &WorldMap) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (model, files, pace) in moved_by(&world_files(world, self.world), self.world).into_iter().filter(|_| self.playing) {
+            let here: Vec<String> = files.iter().flatten().filter(|path| self.files.contains_key(*path)).cloned().collect();
+            let (Some(mesh), Some(bytes)) = (self.models.get(&model), self.files.get(&model)) else { continue };
+            if here.is_empty() || self.motions.get(&model).is_some_and(|(from, _)| *from == here) {
+                continue;
+            }
+            let files = files.each_ref().map(|path| path.as_ref().and_then(|path| Some((path.as_str(), self.files.get(path)?.as_slice()))));
+            let (motion, failed) = Motion::read(mesh, bytes, files, pace);
+            errors.extend(failed);
+            self.motions.insert(model, (here, motion));
+            self.built += 1;
+        }
+        errors
     }
 
     pub fn show_world(&mut self, world: usize) {
@@ -854,6 +1058,8 @@ pub const GIZMO_KEY: &str = "world_map_gizmo";
 pub const LIMIT_KEY: &str = "world_map_limit_view";
 
 /// A switch of the View menu that is kept between runs, by the name it is kept under; `default` until it is flipped.
+pub const PLAY_KEY: &str = "world_map_play";
+
 pub fn view_switch(ctx: &egui::Context, services: &dyn crate::Services, key: &'static str, default: bool) -> bool {
     let stored = || services.load(key).map_or(default, |stored| stored == "on");
     ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(egui::Id::new(key), stored))
@@ -1127,24 +1333,67 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         let need = seen(center, zoom).union(seen(view.center, view.zoom));
         let zooming = ui.input(|input| input.time) - view.stirred < SETTLE;
         let moving = zooming || view.dragging.is_some() || response.dragged() || view.orbiting;
-        let mut placed = placements(world, view.world, &files);
+        let mut placed = placements(world, view.world, &files, None);
         placed.retain(|(path, ..)| view.models.contains_key(path));
-        let have = view.drawn.as_ref().filter(|((models, tipped, ..), _)| *models == placed && *tipped == [view.tilt, view.turn]);
-        let have = have.map(|((_, _, origin, scale, size), _)| (*origin, *scale, *size));
+        // Playing, what moves is left out of this picture and drawn over it, tick by tick.
+        let now = ui.input(|input| input.time);
+        let playing = view.playing.then_some(view.built);
+        let have = view
+            .drawn
+            .as_ref()
+            .filter(|((models, tipped, .., played), ..)| *models == placed && *tipped == [view.tilt, view.turn] && *played == playing);
+        let have = have.map(|((_, _, origin, scale, size, _), ..)| (*origin, *scale, *size));
         let every_frame = view.zoom != zoom || view.dragging.is_some() || view.orbiting;
         if let Some((origin, scale, size)) = picture_for(need, view.zoom * density, moving, every_frame, have) {
-            let parts: Vec<world_map_model::Part<'_>> =
-                placed.iter().filter_map(|(path, turn, at)| Some((view.models.get(path)?, *turn, *at))).collect();
-            let image = world_map_model::render(&parts, tilt, origin, scale, size);
-            let texture = put_picture(ui.ctx(), view.drawn.take().map(|(_, texture)| texture), image);
-            view.drawn = Some(((placed, [view.tilt, view.turn], origin, scale, size), texture));
+            let still = |path: &String| match view.motions.get(path).filter(|_| view.playing) {
+                Some((_, motion)) => Some(&motion.still),
+                None => view.models.get(path),
+            };
+            let parts: Vec<world_map_model::Part<'_>> = placed.iter().filter_map(|(path, turn, at)| Some((still(path)?, *turn, *at))).collect();
+            let (image, depths) = world_map_model::render(&parts, tilt, origin, scale, size, None);
+            let texture = put_picture(ui.ctx(), view.drawn.take().map(|(_, texture, _)| texture), image);
+            view.drawn = Some(((placed, [view.tilt, view.turn], origin, scale, size, playing), texture, depths));
+            view.moving = view.moving.take().filter(|_| view.playing);
         }
-        if let Some(((_, _, origin, scale, [width, height]), texture)) = &view.drawn {
+        if let Some(((_, _, origin, scale, [width, height], _), texture, depths)) = &view.drawn {
             let shown = Rect::from_min_size(to_screen(*origin), vec2(*width as f32, *height as f32) / *scale * zoom);
             painter.image(texture.id(), shown, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), tint);
             // A picture at half detail is drawn again, sharp, once the view has been still a moment.
             if *scale != view.zoom * density {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(SETTLE));
+            }
+            if view.playing {
+                // The game moves sixty times a second; thirty pictures of it are enough to watch.
+                let tick = (now * 30.0) as u64 * 2;
+                let under = (tick, (*origin, *scale, [*width, *height]));
+                if view.moving.as_ref().is_none_or(|(over, ..)| *over != under) {
+                    let mut placed = placements(world, view.world, &files, Some(tick));
+                    placed.retain(|(path, ..)| view.motions.contains_key(path));
+                    for (_, motion) in view.motions.values_mut() {
+                        motion.show(tick);
+                    }
+                    let parts: Vec<world_map_model::Part<'_>> =
+                        placed.iter().filter_map(|(path, turn, at)| Some((&view.motions.get(path)?.1.moving, *turn, *at))).collect();
+                    // Only as much of the picture as they are seen in, in the picture's whole steps.
+                    let step = |pixels: f32, up: bool, most: usize| {
+                        let steps = pixels / PICTURE_STEP;
+                        ((if up { steps.ceil() } else { steps.floor() }).max(0.0) * PICTURE_STEP).min(most as f32) as usize
+                    };
+                    let seen = world_map_model::seen(&parts, tilt).map(|seen| Rect::from_min_max(seen.min - *origin, seen.max - *origin) * *scale);
+                    let (left, top) = seen.map_or((0, 0), |seen| (step(seen.min.x, false, *width), step(seen.min.y, false, *height)));
+                    let (right, bottom) = seen.map_or((0, 0), |seen| (step(seen.max.x, true, *width), step(seen.max.y, true, *height)));
+                    let before = view.moving.take().map(|(.., texture)| texture);
+                    if right > left && bottom > top {
+                        let (from, size) = (*origin + vec2(left as f32, top as f32) / *scale, [right - left, bottom - top]);
+                        let (image, _) = world_map_model::render(&parts, tilt, from, *scale, size, Some((depths, [left, top])));
+                        view.moving = Some((under, from, size, put_picture(ui.ctx(), before, image)));
+                    }
+                }
+                if let Some((_, from, [width, height], texture)) = &view.moving {
+                    let shown = Rect::from_min_size(to_screen(*from), vec2(*width as f32, *height as f32) / *scale * zoom);
+                    painter.image(texture.id(), shown, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), tint);
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(1.0 / 30.0));
             }
         }
     }
@@ -1743,7 +1992,7 @@ fn blender_files(doc: &WorldMapDoc, view: &WorldMapView) -> Option<(Vec<u8>, Str
     let files = world_files(world, view.world);
     let moves = view.curves.get(&files.moves)?;
     view.models.get(&files.ground)?;
-    let placed = placements(world, view.world, &files);
+    let placed = placements(world, view.world, &files, None);
     let mut models: Vec<(&str, &ModelMesh)> = Vec::new();
     let mut stood = Vec::new();
     for (path, turn, at) in &placed {
@@ -1892,6 +2141,9 @@ pub fn show(
                 }
                 if Button::new(tr!("world_map.fit")).show(ui).clicked() {
                     view.fitted = None;
+                }
+                if Button::new(tr!("world_map.play")).selected(view.playing).show(ui).on_hover_text(tr!("world_map.play_tip")).clicked() {
+                    set_view_switch(ui.ctx(), services, PLAY_KEY, !view.playing);
                 }
                 // What is drawn, and how, is one menu: the bar has no room for each.
                 controls::menu_button(ui, tr!("world_map.view"), |ui| {
@@ -2141,6 +2393,52 @@ mod tests {
         let third = put_picture(&ctx, Some(second), picture([192, 64]));
         assert_eq!((third.id(), third.size()), (id, [192, 64]));
         assert_eq!(asked(&ctx, id), (0, vec![None]));
+    }
+
+    #[test]
+    fn what_the_game_moves_is_shown_frame_by_frame_and_the_rest_left_still() {
+        // Round and round; every other tick; and from the start at each beat, held at the end until the next.
+        assert_eq!([0, 5, 9, 10, 23].map(|tick| frame_at(Pace::Loop, 10, tick)), [0, 5, 9, 0, 3]);
+        assert_eq!([0, 1, 2, 19, 20].map(|tick| frame_at(Pace::Half, 10, tick)), [0, 0, 1, 9, 0]);
+        let beats = Pace::Beats(&[36, 108]);
+        assert_eq!([0, 35, 36, 75, 76, 143, 144, 180].map(|tick| frame_at(beats, 40, tick)), [0, 35, 0, 39, 39, 39, 0, 0]);
+        assert_eq!(frame_at(Pace::Beats(&[]), 40, 45), 5, "without beats it goes round");
+        assert_eq!(frame_at(Pace::Loop, 0, 7), 0);
+        // The Hammer Bro walks to one side, turns round by the front, and walks back.
+        assert_eq!(
+            [0, 40, 56, 72, 112, 143].map(hammer_bro_walk),
+            [(-15.0, 90.0), (15.0, 90.0), (15.0, 0.0), (15.0, -90.0), (-15.0, -90.0), (-15.0, 84.375)]
+        );
+
+        // A ground of two materials, of which a texture animation that cannot be read would slide one: nothing
+        // moves, and the file is named.
+        let triangle = |material| bigstar_formats::ModelTriangle { material, ..Default::default() };
+        let material = |name: &str| bigstar_formats::ModelMaterial { name: name.to_owned(), ..Default::default() };
+        let mesh = ModelMesh { materials: vec![material("grass"), material("water")], triangles: vec![triangle(0), triangle(1), triangle(1)] };
+        let (motion, errors) = Motion::read(&mesh, &[], [None, Some(("map/a.nsbta", b"not one")), None], Pace::Loop);
+        assert_eq!((motion.still.triangles.len(), motion.moving.triangles.len()), (3, 0));
+        assert!(errors.len() == 1 && errors[0].starts_with("map/a.nsbta: "), "{errors:?}");
+        // With the slides read, the water alone is the moving part, and is slid as the tick has it.
+        let mut motion = Motion { still: mesh.clone(), moving: mesh.clone(), slides: vec![(1, vec![[0.0, 0.0], [0.25, 0.0]])], ..Motion::default() };
+        motion.show(3);
+        assert_eq!((motion.moving.materials[0].slide, motion.moving.materials[1].slide), ([0.0; 2], [0.25, 0.0]));
+        motion.poses = vec![vec![[0.0; 3]; 9], vec![[1.0, 2.0, 3.0]; 9]];
+        motion.show(1);
+        assert_eq!(motion.moving.triangles[2].vertices[2].position, [1.0, 2.0, 3.0]);
+        let image = bigstar_formats::RgbaImage { width: 1, height: 1, pixels: vec![9, 9, 9, 255] };
+        (motion.pictures, motion.images) = (vec![(0, vec![0, 0])], vec![image.clone()]);
+        motion.show(1);
+        assert_eq!(motion.moving.materials[0].texture, Some(image));
+
+        // Paused, a view reads nothing; playing, a world's files are asked for with its models.
+        let world = WorldMap::default();
+        let mut view = WorldMapView::default();
+        let wanted = view.files_wanted(&world);
+        for path in ["map/w1.nsbta", "map/w1.nsbtp", "map/w1_tree.nsbca", "map/map_swing.nsbca", "map/map_shadow.nsbca"] {
+            assert!(wanted.iter().any(|wanted| wanted == path), "{path}");
+        }
+        view.playing = true;
+        assert!(view.read_motions(&world).is_empty() && view.motions.is_empty(), "nothing has come yet");
     }
 
     #[test]

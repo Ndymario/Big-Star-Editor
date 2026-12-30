@@ -26,7 +26,7 @@ These repositories are references for symbols and workflows. They can involve SD
 
 ## NSMB DS decompilation
 
-The world map editor's understanding of the game's world map tables (`crates/formats/src/worldmap.rs`: which fields a node, an exit, a path and a marker have, and what their bits do) was worked out by reading the `tylzars/nsmbds` decompilation. That repository has no license, so nothing is copied from it: no source, no names, no data. The tables themselves are read from the user's own ROM.
+The world map editor's understanding of the game's world map tables (`crates/formats/src/worldmap.rs`: which fields a node, an exit, a path and a marker have, and what their bits do) was worked out by reading the `tylzars/nsmbds` decompilation. That repository has no license, so nothing is copied from it: no source, no names, no data. The tables themselves are read from the user's own ROM. The same holds for how the editor plays what the game moves on a map by itself (which files move which model, at what pace, and where the two roaming enemies go): facts read there, in the editor's own code.
 
 ## apicula
 

@@ -16,6 +16,9 @@ pub struct ModelMaterial {
     pub mirror: [bool; 2],
     /// 0 to 1; under 1 the material is see-through.
     pub alpha: f32,
+    /// How far the texture is slid from where the model has it, in its widths and heights: what a texture
+    /// animation changes.
+    pub slide: [f32; 2],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -126,6 +129,7 @@ fn mesh(data: &[u8], pose: Option<Vec<apicula::cgmath::Matrix4<f64>>>, images: &
                     repeat: [material.params.repeat_s(), material.params.repeat_t()],
                     mirror: [material.params.mirror_s(), material.params.mirror_t()],
                     alpha: material.alpha,
+                    slide: [0.0; 2],
                 }
             })
             .collect();
@@ -144,6 +148,139 @@ fn mesh(data: &[u8], pose: Option<Vec<apicula::cgmath::Matrix4<f64>>>, images: &
         }
         Ok(ModelMesh { materials, triangles })
     })
+}
+
+/// Where animation `index` of an NSBCA file has every triangle corner of the model on each of its frames, in the
+/// order of [`ModelMesh::triangles`].
+pub fn parse_nsbmd_poses(data: &[u8], animation: &[u8], index: usize) -> Result<Vec<Vec<[f32; 3]>>> {
+    use apicula::primitives::{DynamicState, PolyType, Primitives};
+    let what = "the animation cannot be read";
+    let poses: Vec<Vec<_>> = read(what, animation, |file| {
+        let animation = file.animations.get(index).ok_or_else(|| bad(what, "the file has no such animation"))?;
+        Ok((0..animation.num_frames).map(|frame| animation.objects_curves.iter().map(|curves| curves.sample_at(frame)).collect()).collect())
+    })?;
+    let what = "the model cannot be read";
+    read(what, data, |file| {
+        let model = file.models.first().ok_or_else(|| bad(what, "the file holds no model"))?;
+        let uv_mats: Vec<_> = model.materials.iter().map(|material| material.texture_mat).collect();
+        let frame = |pose: &Vec<apicula::cgmath::Matrix4<f64>>| {
+            let objects: Vec<_> = model.objects.iter().enumerate().map(|(joint, object)| pose.get(joint).copied().unwrap_or(object.matrix)).collect();
+            let built = Primitives::build(model, PolyType::Tris, DynamicState { objects: &objects, uv_mats: &uv_mats });
+            let corner = |index: &u16| built.vertices.get(usize::from(*index)).map(|vertex| vertex.position).unwrap_or_default();
+            let calls = built.draw_calls.iter().map(|call| built.indices.get(call.index_range.clone()).unwrap_or_default());
+            calls.flat_map(|indices| indices.chunks_exact(3).flatten().map(corner)).collect()
+        };
+        Ok(poses.iter().map(frame).collect())
+    })
+}
+
+/// A texture animation: for each material it changes, by name, what it shows on each frame.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TextureAnimation<T> {
+    pub frames: usize,
+    pub tracks: Vec<(String, Vec<T>)>,
+}
+
+/// Pattern animation `index` of an NSBTP file, with the model its textures are in: each material's picture on each
+/// frame, as a place in the list of pictures that comes with it.
+pub fn parse_nsbtp_pictures(data: &[u8], pattern: &[u8], index: usize) -> Result<(TextureAnimation<usize>, Vec<RgbaImage>)> {
+    let what = "the pattern animation cannot be read";
+    let (frames, tracks) = read(what, pattern, |file| {
+        let pattern = file.patterns.get(index).ok_or_else(|| bad(what, "the file has no such animation"))?;
+        let name = |names: &[Name], index: u8| names.get(usize::from(index)).copied();
+        let track = |track: &apicula::nitro::pattern::PatternTrack| {
+            let keys = track
+                .keyframes
+                .iter()
+                .filter_map(|key| Some((key.frame, name(&pattern.texture_names, key.texture_idx)?, name(&pattern.palette_names, key.palette_idx)?)));
+            (track.name.print_safe().to_string(), keys.collect::<Vec<_>>())
+        };
+        Ok((pattern.num_frames, pattern.material_tracks.iter().map(track).collect::<Vec<_>>()))
+    })?;
+    let what = "the model cannot be read";
+    read(what, data, |file| {
+        let mut named: Vec<(Name, Name)> = Vec::new();
+        let mut pictures = Vec::new();
+        let mut animation = TextureAnimation { frames: usize::from(frames), tracks: Vec::new() };
+        // A track for a material of another model names textures this one lacks, and is left out: the first
+        // world's ground comes with tracks for its sign and its map points.
+        let known = |keys: &[(u16, Name, Name)]| keys.iter().all(|key| file.textures.iter().any(|texture| texture.name == key.1));
+        for (material, keys) in tracks.iter().filter(|(_, keys)| known(keys)) {
+            let mut shown = Vec::new();
+            for frame in 0..frames {
+                // A material shows the image of the last key at or before the frame.
+                let Some(&(_, texture, palette)) = keys.iter().rfind(|key| key.0 <= frame).or(keys.first()) else { break };
+                let at = named.iter().position(|pair| *pair == (texture, palette)).unwrap_or(named.len());
+                if let (true, Some(texture_of)) = (at == named.len(), file.textures.iter().find(|candidate| candidate.name == texture)) {
+                    let palette_of = file.palettes.iter().find(|candidate| candidate.name == palette);
+                    let (width, height) = texture_of.params.dim();
+                    let pixels = apicula::nds::decode_texture(texture_of, palette_of).map_err(|error| bad(what, error))?.0;
+                    named.push((texture, palette));
+                    pictures.push(RgbaImage { width: width as usize, height: height as usize, pixels });
+                }
+                shown.push(at);
+            }
+            animation.tracks.push((material.clone(), shown));
+        }
+        Ok((animation, pictures))
+    })
+}
+
+/// Texture animation `index` of an NSBTA file: how far each material's texture is slid on each frame, as
+/// [`ModelMaterial::slide`] has it. Read here, not by apicula, which knows only a part of these files. What the
+/// animation turns a texture by is left out: no map of the game's turns one.
+pub fn parse_nsbta_slides(data: &[u8], index: usize) -> Result<TextureAnimation<[f32; 2]>> {
+    let what = "the texture animation cannot be read";
+    let short = || bad(what, "the file is cut short");
+    let word = |at: usize| {
+        data.get(at..).and_then(|rest| rest.get(..4)).and_then(|bytes| Some(u32::from_le_bytes(bytes.try_into().ok()?) as usize)).ok_or_else(short)
+    };
+    let half = |at: usize| {
+        data.get(at..).and_then(|rest| rest.get(..2)).and_then(|bytes| Some(u16::from_le_bytes(bytes.try_into().ok()?))).ok_or_else(short)
+    };
+    // A list of named records: a count, a table this has no use for, each record, then each name.
+    let list = |at: usize| -> Result<Vec<(String, usize)>> {
+        let count = usize::from(half(at)? >> 8);
+        let sizes = at + 12 + count * 4;
+        let (size, records) = (usize::from(half(sizes)?), sizes + 4);
+        let name = |record: usize| {
+            let name = data.get(records + size * count + record * 16..).and_then(|rest| rest.get(..16)).ok_or_else(short)?;
+            Ok((String::from_utf8_lossy(name).trim_end_matches('\0').to_owned(), records + size * record))
+        };
+        (0..count).map(name).collect()
+    };
+    let block = word(16)?;
+    if data.get(block..).and_then(|rest| rest.get(..4)) != Some(b"SRT0") {
+        return Err(bad(what, "the file holds no texture animation"));
+    }
+    let (_, record) = list(block + 8)?.into_iter().nth(index).ok_or_else(|| bad(what, "the file has no such animation"))?;
+    let animation = block + word(record)?;
+    let frames = usize::from(half(animation + 4)?);
+    let mut tracks = Vec::new();
+    for (material, record) in list(animation + 8)? {
+        // Five values a frame: the scale along s and t, the turn, and the slide along s and t. Each is one number
+        // for every frame, or a list of them, of 16 bits or 32, with twelve bits of fraction.
+        let value = |which: usize| -> Result<Vec<f32>> {
+            let (kind, held) = (word(record + which * 8)?, word(record + which * 8 + 4)?);
+            if kind & 0xC000_0000 != 0 {
+                return Err(bad(what, "it keeps only every other frame, which is not understood here"));
+            }
+            let fixed = |raw: i32| raw as f32 / 4096.0;
+            if kind & 0x2000_0000 != 0 {
+                return Ok(vec![fixed(held as u32 as i32); frames]);
+            }
+            let at = |frame: usize| match kind & 0x1000_0000 != 0 {
+                true => half(animation + held + frame * 2).map(|raw| fixed(i32::from(raw as i16))),
+                false => word(animation + held + frame * 4).map(|raw| fixed(raw as u32 as i32)),
+            };
+            (0..frames).map(at).collect()
+        };
+        let (scale_s, scale_t, slide_s, slide_t) = (value(0)?, value(1)?, value(3)?, value(4)?);
+        // The slide is counted in the texture before it is scaled, and moves the picture the way it counts.
+        let slides = (0..frames).filter_map(|frame| Some([-scale_s.get(frame)? * slide_s.get(frame)?, scale_t.get(frame)? * slide_t.get(frame)?]));
+        tracks.push((material, slides.collect()));
+    }
+    Ok(TextureAnimation { frames, tracks })
 }
 
 /// For each animation of an NSBCA file, where it carries its first object, frame by frame.

@@ -60,9 +60,10 @@ impl Tilt {
 pub type Turn = [[f32; 3]; 3];
 pub const UPRIGHT: Turn = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-/// Facing right instead of the viewer.
-pub fn quarter_turn() -> Turn {
-    [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]
+/// Turned around the upright by `degrees` from facing the viewer: at 90 it faces right.
+pub fn facing(degrees: f32) -> Turn {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    [[cos, 0.0, -sin], [0.0, 1.0, 0.0], [sin, 0.0, cos]]
 }
 
 /// Leaning away from the viewer by `degrees`.
@@ -91,6 +92,7 @@ fn wrap(coordinate: f32, size: usize, repeat: bool, mirror: bool) -> usize {
 /// A material's colour at `uv`, straight alpha, each part 0 to 1.
 fn sample(material: &ModelMaterial, uv: [f32; 2]) -> [f32; 4] {
     let Some(texture) = &material.texture else { return [1.0, 1.0, 1.0, material.alpha] };
+    let uv = [uv[0] + material.slide[0], uv[1] + material.slide[1]];
     let x = wrap(uv[0] * texture.width as f32, texture.width, material.repeat[0], material.mirror[0]);
     let y = wrap(uv[1] * texture.height as f32, texture.height, material.repeat[1], material.mirror[1]);
     let at = (y * texture.width + x) * 4;
@@ -98,13 +100,58 @@ fn sample(material: &ModelMaterial, uv: [f32; 2]) -> [f32; 4] {
     [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, f32::from(a) / 255.0 * material.alpha]
 }
 
+/// Where a point of a model is in the world, the model turned and standing so.
+fn placed(turn: &Turn, stands: &[f32; 3], [x, y, z]: [f32; 3]) -> [f32; 3] {
+    let [right, up, near] = turn;
+    [0, 1, 2].map(|axis: usize| {
+        let part = |row: &[f32; 3]| row.get(axis).copied().unwrap_or(0.0);
+        x * part(right) + y * part(up) + z * part(near) + part(stands)
+    })
+}
+
+/// The part of the picture's plane that `parts` are seen in; `None` when they have no triangle.
+pub fn seen(parts: &[Part<'_>], tilt: Tilt) -> Option<egui::Rect> {
+    let corners = parts.iter().flat_map(|(mesh, turn, stands)| {
+        mesh.triangles.iter().flat_map(|triangle| triangle.vertices).map(move |vertex| tilt.plane(placed(turn, stands, vertex.position)).to_pos2())
+    });
+    corners.fold(None, |seen: Option<egui::Rect>, corner| {
+        Some(seen.map_or(egui::Rect::from_min_max(corner, corner), |seen| seen.union(egui::Rect::from_min_max(corner, corner))))
+    })
+}
+
+/// How near the viewer the solid part of a picture is at each pixel, row by row; where nothing solid is, as far as
+/// can be.
+pub struct Depths {
+    width: usize,
+    depths: Vec<f32>,
+}
+
 /// Models, each standing at a place in the world, as a picture of `size` pixels: the plane point `origin` at its top
-/// left, `scale` pixels to a unit. Where nothing is drawn the picture is clear.
-pub fn render(parts: &[Part<'_>], tilt: Tilt, origin: Vec2, scale: f32, size: [usize; 2]) -> egui::ColorImage {
+/// left, `scale` pixels to a unit. Where nothing is drawn the picture is clear. With it, how near what is solid in
+/// it is.
+///
+/// `behind` is another picture's, drawn at the same scale, and where in that picture this one's top left is: what
+/// that one hides is left out of this, which is then laid over it.
+pub fn render(
+    parts: &[Part<'_>],
+    tilt: Tilt,
+    origin: Vec2,
+    scale: f32,
+    size: [usize; 2],
+    behind: Option<(&Depths, [usize; 2])>,
+) -> (egui::ColorImage, Depths) {
     let [width, height] = size;
     // Premultiplied colour, and the depth of what is solid there.
     let mut pixels = vec![[0.0f32; 4]; width * height];
     let mut depths = vec![f32::NEG_INFINITY; width * height];
+    if let Some((behind, [left, top])) = behind {
+        for (y, row) in depths.chunks_mut(width.max(1)).enumerate() {
+            let from = (top + y) * behind.width + left;
+            if let Some(theirs) = behind.depths.get(from..from + width) {
+                row.copy_from_slice(theirs);
+            }
+        }
+    }
     // What is solid first, so that what is see-through is laid over all of it.
     for see_through in [false, true] {
         for (mesh, triangle, turn, stands) in
@@ -112,12 +159,7 @@ pub fn render(parts: &[Part<'_>], tilt: Tilt, origin: Vec2, scale: f32, size: [u
         {
             let Some(material) = mesh.materials.get(triangle.material) else { continue };
             let corner = |vertex: &ModelVertex| {
-                let [x, y, z] = vertex.position;
-                let [right, up, near] = turn;
-                let at = [0, 1, 2].map(|axis: usize| {
-                    let part = |row: &[f32; 3]| row.get(axis).copied().unwrap_or(0.0);
-                    x * part(right) + y * part(up) + z * part(near) + part(stands)
-                });
+                let at = placed(turn, stands, vertex.position);
                 ((tilt.plane(at) - origin) * scale, tilt.depth(at))
             };
             let [(a, depth_a), (b, depth_b), (c, depth_c)] = triangle.vertices.each_ref().map(corner);
@@ -127,32 +169,55 @@ pub fn render(parts: &[Part<'_>], tilt: Tilt, origin: Vec2, scale: f32, size: [u
             }
             let low = a.min(b).min(c).floor().max(Vec2::ZERO);
             let high = a.max(b).max(c).ceil().min(vec2(width as f32, height as f32));
-            let (left, right) = (low.x as usize, high.x as usize);
+            // How much of each corner a point is: so much for each pixel across, for each down, and at the top
+            // left. Whatever the corners carry is mixed by these, and so changes evenly across the triangle too.
+            let share = |from: Vec2, to: Vec2| {
+                let along = to - from;
+                [-along.y / area, along.x / area, (along.y * from.x - along.x * from.y) / area]
+            };
+            let shares = [share(b, c), share(c, a), share(a, b)];
+            let mixed = |values: [f32; 3]| {
+                [0, 1, 2]
+                    .map(|part: usize| values.iter().zip(&shares).map(|(value, share)| value * share.get(part).copied().unwrap_or(0.0)).sum::<f32>())
+            };
+            let of = |pick: fn(&ModelVertex) -> f32| mixed(triangle.vertices.each_ref().map(pick));
+            let nearness = mixed([depth_a, depth_b, depth_c]);
+            let (u, v) = (of(|vertex| vertex.uv[0]), of(|vertex| vertex.uv[1]));
+            let light = [of(|vertex| vertex.color[0]), of(|vertex| vertex.color[1]), of(|vertex| vertex.color[2])];
             for y in low.y as usize..high.y as usize {
+                let down = y as f32 + 0.5;
+                let at = |[across, down_by, first]: [f32; 3], x: f32| across * x + down_by * down + first;
+                // The pixels of the row whose middles are in the triangle: where no corner's share is less than none.
+                let (mut left, mut right) = (low.x, high.x);
+                for share in shares {
+                    let [across, ..] = share;
+                    let edge = -at(share, 0.0) / across - 0.5;
+                    if across > 0.0 {
+                        left = left.max(edge.ceil());
+                    } else if across < 0.0 {
+                        right = right.min(edge.floor() + 1.0);
+                    } else if at(share, 0.0) < 0.0 {
+                        right = left;
+                    }
+                }
+                let (left, right) = (left as usize, right as usize);
                 let row = y * width;
                 let (Some(colors), Some(depths)) = (pixels.get_mut(row + left..row + right), depths.get_mut(row + left..row + right)) else {
                     continue;
                 };
                 for (x, (color, depth)) in colors.iter_mut().zip(depths).enumerate() {
-                    // How much of each corner the pixel's middle is.
-                    let point = vec2((left + x) as f32 + 0.5, y as f32 + 0.5);
-                    let weigh = |from: Vec2, to: Vec2| ((to - from).x * (point - from).y - (to - from).y * (point - from).x) / area;
-                    let weights = [weigh(b, c), weigh(c, a), weigh(a, b)];
-                    if weights.iter().any(|&weight| weight < 0.0) {
-                        continue;
-                    }
-                    let mix = |values: [f32; 3]| values.iter().zip(weights).map(|(value, weight)| value * weight).sum::<f32>();
-                    let nearness = mix([depth_a, depth_b, depth_c]);
+                    let x = (left + x) as f32 + 0.5;
+                    let nearness = at(nearness, x);
                     if nearness < *depth {
                         continue;
                     }
-                    let of = |pick: fn(&ModelVertex) -> f32| mix(triangle.vertices.each_ref().map(pick));
-                    let [r, g, b, alpha] = sample(material, [of(|vertex| vertex.uv[0]), of(|vertex| vertex.uv[1])]);
+                    let [r, g, b, alpha] = sample(material, [at(u, x), at(v, x)]);
                     let solid = alpha > 0.98;
                     if alpha <= 0.0 || solid == see_through {
                         continue;
                     }
-                    let lit = [r * of(|vertex| vertex.color[0]), g * of(|vertex| vertex.color[1]), b * of(|vertex| vertex.color[2]), 1.0];
+                    let [red, green, blue] = light.map(|light| at(light, x));
+                    let lit = [r * red, g * green, b * blue, 1.0];
                     *color = [0, 1, 2, 3].map(|part: usize| {
                         let (new, old) = (lit.get(part).copied().unwrap_or(0.0), color.get(part).copied().unwrap_or(0.0));
                         new * alpha + old * (1.0 - alpha)
@@ -165,7 +230,11 @@ pub fn render(parts: &[Part<'_>], tilt: Tilt, origin: Vec2, scale: f32, size: [u
         }
     }
     let byte = |part: f32| (part.clamp(0.0, 1.0) * 255.0).round() as u8;
-    egui::ColorImage::new(size, pixels.into_iter().map(|[r, g, b, a]| Color32::from_rgba_premultiplied(byte(r), byte(g), byte(b), byte(a))).collect())
+    let image = egui::ColorImage::new(
+        size,
+        pixels.into_iter().map(|[r, g, b, a]| Color32::from_rgba_premultiplied(byte(r), byte(g), byte(b), byte(a))).collect(),
+    );
+    (image, Depths { width, depths })
 }
 
 #[cfg(test)]
@@ -194,11 +263,12 @@ mod tests {
         for vertex in mesh.triangles.iter().flat_map(|triangle| triangle.vertices).filter(|vertex| vertex.position[1] > 0.0) {
             assert_eq!(vertex.color, [1.0; 3]);
         }
-        let image = render(&[(&mesh, UPRIGHT, [0.0; 3])], Tilt::degrees(90.0), Vec2::ZERO, 1.0, [16, 16]);
+        let (image, depths) = render(&[(&mesh, UPRIGHT, [0.0; 3])], Tilt::degrees(90.0), Vec2::ZERO, 1.0, [16, 16], None);
         // Moved four units right, the plain triangle is where the ground showed blue.
         let moved = ModelMesh { materials: mesh.materials.clone(), triangles: mesh.triangles[..1].to_vec() };
         assert_eq!(
-            render(&[(&mesh, UPRIGHT, [0.0; 3]), (&moved, UPRIGHT, [4.0, 0.0, 0.0])], Tilt::degrees(90.0), Vec2::ZERO, 1.0, [16, 16]).pixels[16 + 5],
+            render(&[(&mesh, UPRIGHT, [0.0; 3]), (&moved, UPRIGHT, [4.0, 0.0, 0.0])], Tilt::degrees(90.0), Vec2::ZERO, 1.0, [16, 16], None).0.pixels
+                [16 + 5],
             Color32::WHITE
         );
         let at = |x: usize, y: usize| image.pixels[y * 16 + x];
@@ -208,6 +278,17 @@ mod tests {
         assert_eq!(at(5, 1), Color32::BLUE);
         assert_eq!(at(9, 1), Color32::RED);
         assert_eq!(at(15, 15), Color32::TRANSPARENT, "nothing is drawn past the ground");
+
+        // Drawn over that picture, a triangle under the ground shows only past the ground's edge, and one whose
+        // texture is slid a texel shows the other colour. The picture starts four pixels in and is as wide as its parts.
+        let mut low =
+            ModelMesh { materials: mesh.materials.clone(), triangles: vec![triangle(0, [[4.0, -1.0, 4.0], [16.0, -1.0, 4.0], [4.0, -1.0, 16.0]])] };
+        low.materials[0].slide = [0.5, 0.0];
+        let parts = [(&low, UPRIGHT, [0.0; 3])];
+        assert_eq!(seen(&parts, Tilt::degrees(90.0)), Some(egui::Rect::from_min_max(egui::pos2(4.0, 4.0), egui::pos2(16.0, 16.0))));
+        let (over, _) = render(&parts, Tilt::degrees(90.0), vec2(4.0, 4.0), 1.0, [12, 12], Some((&depths, [4, 4])));
+        assert_eq!(over.pixels[1], Color32::TRANSPARENT, "the ground hides it");
+        assert_eq!(over.pixels[10], Color32::RED, "where the ground would be blue: {:?}", image.pixels[4 * 16 + 14]);
 
         // Tipped, a point of the ground is found again from where it is seen.
         let tilt = Tilt::degrees(50.0);

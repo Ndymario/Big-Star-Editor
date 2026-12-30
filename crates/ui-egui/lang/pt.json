@@ -1349,6 +1349,8 @@
   "world_map.paths.one": "{n} caminho",
   "world_map.paths.other": "{n} caminhos",
   "world_map.pipe_path": "{path} (cano)",
+  "world_map.play": "Animar",
+  "world_map.play_tip": "Mostra o que o jogo move sozinho no mapa: água e nuvens, o cenário, blocos a piscar, e o bloco voador e o Irmão Martelo. O jogo acerta o cenário pela música; aqui é contado ao ritmo da música. Nada do que se move faz parte do mapa, e nada disso é guardado.",
   "world_map.position": "Posição",
   "world_map.preview": "Pré-visualização",
   "world_map.preview_tip": "Desenhar só os modelos, como o jogo mostra o mapa: sem números, nomes, anéis ou linhas. Enquanto está ligada, nada no mapa pode ser escolhido ou movido; arrastar desloca. Desligue para editar.",

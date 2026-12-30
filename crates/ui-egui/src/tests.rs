@@ -3266,6 +3266,24 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     assert_eq!(node(&harness), [-288, 0, 0]);
     harness.state_mut().workspace.world_maps.as_mut().unwrap().1.look(55.0, 0.0);
     harness.run();
+    // Playing what the game moves changes nothing of the maps, and a node is picked and dragged as before; the
+    // button is remembered.
+    let dirty = harness.state().workspace.world_maps.as_ref().unwrap().0.dirty();
+    harness.get_by_label("Play").click();
+    harness.step();
+    harness.step();
+    let (doc, view) = harness.state().workspace.world_maps.as_ref().unwrap();
+    assert!(view.playing && doc.dirty() == dirty);
+    let from = view.screen_of(-288, 0);
+    let to = view.screen_of(-257, 17);
+    click(&mut harness, from, PointerButton::Primary, Modifiers::NONE);
+    drag(&mut harness, from, to, Modifiers::NONE);
+    assert_eq!(node(&harness), [-256, 0, 16]);
+    harness.state_mut().workspace.world_maps.as_mut().unwrap().0.undo();
+    harness.get_by_label("Play").click();
+    harness.step();
+    harness.step();
+    assert!(!harness.state().workspace.world_maps.as_ref().unwrap().1.playing);
     harness.get_all_by_label("Save").last().unwrap().click();
     harness.run();
     harness.run();
