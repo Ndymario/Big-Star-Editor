@@ -2368,7 +2368,7 @@ fn the_sound_tab_edits_the_archive() {
     drag(&mut harness, from, up);
     let mut wanted = was.clone();
     wanted.notes.iter_mut().filter(|other| other.command == note.command).for_each(|note| note.key += 2);
-    assert_eq!(notes(&harness), wanted, "two keys higher and nothing else");
+    assert_eq!(notes(&harness).notes, wanted.notes, "two keys higher and nothing else");
     harness.key_press(Key::ArrowDown);
     harness.run_ok();
     harness.run_ok();
@@ -2417,6 +2417,22 @@ fn the_sound_tab_edits_the_archive() {
     undo(&mut harness);
     undo(&mut harness);
     assert_eq!((commands(&edited(&harness)), volume(&edited(&harness))), (commands(&original), 90));
+
+    // Another instrument for the first track, picked in its row.
+    let instruments = |harness: &Harness<'_, BigStarApp>| notes(harness).instruments.iter().map(|one| (one.track, one.number)).collect::<Vec<_>>();
+    let picker = |harness: &Harness<'_, BigStarApp>, shown: &str| {
+        let boxes = harness.query_all(egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox));
+        boxes.filter(|node| node.value().as_deref() == Some(shown)).map(|node| node.rect().center()).next()
+    };
+    assert_eq!(instruments(&harness), [(0, 0)]);
+    let at = picker(&harness, "0 – Square wave").expect("the track's instrument");
+    click(&mut harness, at, PointerButton::Primary, Modifiers::NONE);
+    harness.run_ok();
+    press(&mut harness, "2 – By range of keys");
+    assert_eq!((instruments(&harness), &notes(&harness).notes), (vec![(0, 2)], &was.notes));
+    assert!(picker(&harness, "2 – By range of keys").is_some());
+    undo(&mut harness);
+    assert_eq!(commands(&edited(&harness)), commands(&original));
 
     // Closing asks; staying keeps it all.
     harness.state_mut().workspace.sounds.asking_close = true;

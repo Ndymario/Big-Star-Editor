@@ -30,7 +30,7 @@ const PORTAMENTO_KEY: u8 = 0xc9;
 const MODULATION: u8 = 0xca;
 const PORTAMENTO: u8 = 0xce;
 const EXPRESSION: u8 = 0xd5;
-const PROGRAM: u8 = 0x81;
+pub(crate) const PROGRAM: u8 = 0x81;
 const TEMPO: u8 = 0xe1;
 
 /// A command, its controller and what is added to its number there, its name in Nitro Studio 2, and what it is before

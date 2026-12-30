@@ -12,9 +12,9 @@ use bigstar_core::{Error, ErrorCode, Result};
 
 use crate::MidiChoice;
 use crate::midi::number;
-use crate::sequence_midi::BAH;
-use crate::synth::{Cue, Passing, Trace, trace};
-use crate::{Song, SoundArchive, SoundEdits, SoundId, parse_bank, parse_midi_song};
+use crate::sequence_midi::{BAH, PROGRAM};
+use crate::synth::{Cue, Passing, Trace, Traced, trace};
+use crate::{SOUND_TRACKS, Song, SoundArchive, SoundEdits, SoundId, parse_bank, parse_midi_song};
 
 /// A note as it is heard, its times in ticks of [`crate::SEQUENCE_BEAT`] to a beat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,11 +39,27 @@ pub struct BahPoint {
     pub tick: u32,
 }
 
+/// An instrument that a track plays, by its number in the song's bank. One that changes over has several of these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackInstrument {
+    pub track: usize,
+    pub number: u32,
+    /// How many notes it plays of each key.
+    pub keys: BTreeMap<u8, usize>,
+    /// It is left to chance or to the game, and stays as it is.
+    pub fixed: bool,
+    /// The other tracks that are told to play it by the same commands, and change with it.
+    pub shared: BTreeSet<usize>,
+    chosen: BTreeSet<usize>,
+}
+
 /// What a song plays, once through.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SequenceNotes {
     pub notes: Vec<SequenceNote>,
     pub bahs: Vec<BahPoint>,
+    /// By track, each in the order it is first heard.
+    pub instruments: Vec<TrackInstrument>,
     pub looped: Option<(u32, u32)>,
     pub end: u32,
     /// The tracks there are, a bit each. A note goes only on one of these.
@@ -73,6 +89,12 @@ pub enum SequenceEdit {
     AddBah {
         track: usize,
         tick: u32,
+    },
+    /// Has a track play one instrument wherever it plays another, and the tracks it shares the commands for that with.
+    Instrument {
+        track: usize,
+        from: u32,
+        to: u32,
     },
 }
 
@@ -200,6 +222,29 @@ fn rest(bytes: &mut Vec<u8>, ticks: u32) {
     }
 }
 
+/// A note's command and track, the instrument that plays it, and the command that chose that, if one did.
+struct Played {
+    at: usize,
+    track: usize,
+    key: u8,
+    number: u32,
+    chosen: Option<usize>,
+}
+
+fn played(trace: &Trace) -> Vec<Played> {
+    let mut now = [(0, None); SOUND_TRACKS];
+    let mut played = Vec::new();
+    for &Traced { track, cue, at, .. } in &trace.cues {
+        let Some(now) = now.get_mut(track) else { continue };
+        match cue {
+            Cue::Set { command: PROGRAM, value } => *now = (value.max(0) as u32, Some(at)),
+            Cue::Note { key, .. } => played.push(Played { at, track, key, number: now.0, chosen: now.1 }),
+            _ => {}
+        }
+    }
+    played
+}
+
 impl Song {
     fn commands(&self) -> Result<BTreeMap<usize, Command>> {
         commands(&self.data, &[self.start])
@@ -224,6 +269,30 @@ impl Song {
                 _ => {}
             }
         }
+        for Played { track, key, number, chosen, .. } in played(&trace) {
+            let at = view.instruments.iter().position(|other| (other.track, other.number) == (track, number)).unwrap_or_else(|| {
+                view.instruments.push(TrackInstrument {
+                    track,
+                    number,
+                    keys: BTreeMap::new(),
+                    fixed: false,
+                    shared: BTreeSet::new(),
+                    chosen: BTreeSet::new(),
+                });
+                view.instruments.len() - 1
+            });
+            if let Some(instrument) = view.instruments.get_mut(at) {
+                *instrument.keys.entry(key).or_default() += 1;
+                instrument.chosen.extend(chosen);
+                instrument.fixed |= chosen.is_some_and(|chosen| commands.get(&chosen).is_none_or(|command| command.prefixed));
+            }
+        }
+        view.instruments.sort_by_key(|instrument| instrument.track);
+        let all: Vec<(usize, BTreeSet<usize>)> = view.instruments.iter().map(|one| (one.track, one.chosen.clone())).collect();
+        for one in &mut view.instruments {
+            let shares = all.iter().filter(|(track, chosen)| *track != one.track && !chosen.is_disjoint(&one.chosen));
+            one.shared = shares.map(|(track, _)| *track).collect();
+        }
         view.tracks = trace.passing.iter().fold(0, |tracks, passing| tracks | 1 << passing.track);
         view
     }
@@ -240,6 +309,8 @@ impl Song {
             Some(Command { prefixed: false, .. }) => Ok(()),
             _ => Err(refuse("what this command does is left to chance or to the game, so it cannot be edited")),
         };
+        let mut new = HashMap::new();
+        let mut wanted = None;
         for edit in edits {
             match *edit {
                 SequenceEdit::Remove { command } => {
@@ -267,14 +338,42 @@ impl Song {
                     own(passing.at)?;
                     changes.entry(passing.at).or_default().added.push((tick - passing.tick as u32, 0, vec![0xb0, BAH, 1, 0]));
                 }
+                SequenceEdit::Instrument { track, from, to } => {
+                    let choose = [&[PROGRAM][..], &number(to)].concat();
+                    let mut notes = played(&trace);
+                    let theirs = |note: &Played| (note.track, note.number) == (track, from);
+                    let chosen: BTreeSet<Option<usize>> = notes.iter().filter(|note| theirs(note)).map(|note| note.chosen).collect();
+                    for command in chosen.iter().flatten() {
+                        own(*command)?;
+                        new.insert(*command, choose.clone());
+                    }
+                    // One that nothing chose is chosen before its first note.
+                    if let Some(first) = notes.iter().find(|note| theirs(note) && note.chosen.is_none()) {
+                        let bytes = commands.get(&first.at).and_then(|command| song.data.get(command.bytes.clone()));
+                        new.insert(first.at, [&choose[..], bytes.unwrap_or_default()].concat());
+                    }
+                    // Another track that comes by the same commands goes along.
+                    let along = |note: &Played| theirs(note) || (note.chosen.is_some() && chosen.contains(&note.chosen));
+                    notes.iter_mut().filter(|note| along(note)).for_each(|note| note.number = to);
+                    wanted = Some(notes);
+                }
             }
         }
-        let mut new = HashMap::new();
         for (command, change) in changes {
             let bytes = commands.get(&command).and_then(|command| song.data.get(command.bytes.clone())).unwrap_or_default();
             new.insert(command, rewrite(&trace, command, bytes, change)?);
         }
-        Ok(assemble(&song.data, &commands, &new))
+        let made = assemble(&song.data, &commands, &new);
+        if let Some(wanted) = wanted {
+            let start = made.1.get(&song.start).copied().unwrap_or(song.start);
+            let got = played(&crate::synth::trace(Arc::new(Song { data: made.0.clone(), start, ..Song::clone(&song) })));
+            // By track, as notes that last as long as their sample can come at other times now.
+            let of = |notes: &[Played], track| notes.iter().filter(|note| note.track == track).map(|note| note.number).collect::<Vec<_>>();
+            if (0..SOUND_TRACKS).any(|track| of(&wanted, track).iter().zip(of(&got, track)).any(|(wanted, got)| *wanted != got)) {
+                return Err(refuse("the same passage is played with another instrument too; write the song out first"));
+            }
+        }
+        Ok(made)
     }
 }
 

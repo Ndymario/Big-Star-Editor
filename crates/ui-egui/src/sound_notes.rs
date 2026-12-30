@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use bigstar_formats::{SEQUENCE_BEAT, SOUND_TRACKS, SequenceEdit, SequenceNote, SequenceNotes, Song, SoundId};
+use bigstar_formats::{SEQUENCE_BEAT, SOUND_TRACKS, SequenceEdit, SequenceNote, SequenceNotes, Song, SoundId, TrackInstrument};
 use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 use crate::controls::{self, Button, Choice as _};
@@ -126,7 +126,8 @@ impl NoteEditor {
         self.view = song.notes();
         self.shared = shared;
         let mut commands = BTreeSet::new();
-        self.plain = self.view.notes.iter().all(|note| !note.fixed && commands.insert(note.command));
+        self.plain = self.view.notes.iter().all(|note| !note.fixed && commands.insert(note.command))
+            && self.view.instruments.iter().all(|instrument| !instrument.fixed && instrument.shared.is_empty());
         self.drag = None;
         let selecting = self.selecting.take().unwrap_or_default();
         let notes = self.view.notes.iter().map(|note| (note.command, (note.track, note.start, Some(note.key))));
@@ -135,6 +136,18 @@ impl NoteEditor {
         if self.view.notes.iter().all(|note| note.track != self.track) && self.view.tracks.checked_shr(self.track as u32).unwrap_or(0) & 1 == 0 {
             self.show_track(self.view.notes.iter().map(|note| note.track).min().unwrap_or(0));
         }
+    }
+
+    pub fn instruments(&self) -> &[TrackInstrument] {
+        &self.view.instruments
+    }
+
+    /// Has a track play another instrument, with the notes that are selected staying so.
+    pub fn choosing(&self, track: usize, from: u32, to: u32) -> NoteAction {
+        let notes = self.chosen().map(|note| (note.track, note.start, Some(note.key)));
+        let selected = notes.chain(self.chosen_bahs().map(|bah| (bah.track, bah.tick, None))).collect();
+        let edits = vec![SequenceEdit::Instrument { track, from, to }];
+        NoteAction::Edit { edits, step: tr!("sounds.notes.step.instrument"), selected, moves: false }
     }
 
     pub fn looped(&self) -> Option<(u32, u32)> {
