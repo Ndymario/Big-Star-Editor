@@ -25,7 +25,7 @@ use crate::theme::Tokens;
 pub const ARCHIVES: [&str; 2] = ["sound_data.sdat", "mgvs_sound_data.sdat"];
 
 /// Where the volume is kept between runs.
-const VOLUME_KEY: &str = "sound-volume";
+pub(crate) const VOLUME_KEY: &str = "sound-volume";
 
 /// A sound of one of [`ARCHIVES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,6 +360,16 @@ impl SoundPlayer {
                 archive.save(session, index);
             }
         }
+    }
+
+    /// Whether something of it is heard now.
+    pub fn playing(&self) -> bool {
+        self.output.is_some()
+    }
+
+    /// Stops what is heard, as its own button does: the world map is about to play its music.
+    pub fn stop(&mut self) {
+        self.output = None;
     }
 
     pub fn close(&mut self) {
