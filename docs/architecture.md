@@ -55,8 +55,9 @@ and frontends ask again while keeping what is on screen until the replacement ar
 
 Level saves go to the project's edit targets, are parsed again before they are written, back up what they overwrite
 into `.bigstar/backups/levels-…`, and write both files or neither. File and tileset edits go into the module that
-supplies the file, or the active one; new NitroFS files must be under `z_new/`; a member of an archive is written
-beside it for the next build to sweep back in. An NCPatcher project never writes into the ROM. Backups are kept per kind,
+supplies the file, or the active one, and what they overwrite goes into `files-…`, or `sounds-…` for a sound archive;
+new NitroFS files must be under `z_new/`; a member of an archive is written beside it for the next build to sweep back
+in. An NCPatcher project never writes into the ROM. Backups are kept per kind,
 as many as the project's preference says, and swept when a project opens and whenever one is added.
 
 Unsaved levels are written to `.bigstar/autosave` as often as the project's preference says (every minute by

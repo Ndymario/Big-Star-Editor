@@ -1176,6 +1176,7 @@ impl Shared {
             return Ok(Response::Done);
         }
         self.ensure_filesystem(open)?;
+        self.back_up_files(open, files)?;
         let mut written = Vec::new();
         let mut failure = None;
         for file in files {
@@ -1217,6 +1218,23 @@ impl Shared {
         }
     }
 
+    /// Keeps what a save is about to overwrite in the modules: one backup for the save, however many files it writes.
+    /// Sounds are a kind of their own, as levels are, so that a run of small saves of other files leaves theirs alone.
+    fn back_up_files(&self, open: &mut OpenProject, files: &[bigstar_protocol::FileWrite]) -> Result<()> {
+        let (mut sounds, mut others) = (Vec::new(), Vec::new());
+        for file in files {
+            let module = Self::target_module(open, &file.path)?;
+            let target = module_file_target(&module, &open.settings.active_variant, &file.path, &[])?;
+            if target.is_file() && read_file(&target)? != file.bytes {
+                if is_sound_archive(&file.bytes) { &mut sounds } else { &mut others }.push((target, Vec::new()));
+            }
+        }
+        back_up(&open.directory, "sounds", &sounds)?;
+        back_up(&open.directory, "files", &others)?;
+        prune_patch_backups(&open.directory, open_backups_kept(&open.settings));
+        Ok(())
+    }
+
     /// Writes a file into the module that supplies it, or the active one, unless the layers below that module already
     /// give the same bytes: then the module's copy, if it has one, goes, and otherwise nothing is written.
     fn write_one(&self, known: bool, open: &mut OpenProject, path: &str, bytes: &[u8]) -> Result<Written> {
@@ -1233,11 +1251,6 @@ impl Shared {
         }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|_| Error::new(ErrorCode::IoError, "could not create module target directory"))?;
-        }
-        // Of all a module's files only sounds are backed up so far: they are edited here in place, not just swapped.
-        if is_sound_archive(bytes) && target.is_file() {
-            back_up(&open.directory, "sounds", &[(target.clone(), Vec::new())])?;
-            prune_patch_backups(&open.directory, open_backups_kept(&open.settings));
         }
         write_file_atomically(&target, bytes)?;
         Ok(Written::Wrote(module.key))
