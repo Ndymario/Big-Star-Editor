@@ -1349,4 +1349,13 @@ fn the_world_maps_file_table_is_found_by_its_shape() {
     assert_eq!(files.len(), 8);
     assert_eq!(files[7][..4], ["map/a.nsbmd", "map/a_move.nsbca", "00DUMMY", "map/a.nsbta"]);
     assert_eq!(world_map_files(&overlay[..overlay.len() - 4], path_of), None);
+    // The worlds' songs lie a fixed way before the files; a table too near the overlay's start has none.
+    assert_eq!(crate::world_map_songs(&overlay, path_of), None);
+    let mut far: Vec<u8> = vec![0xFF; 0x2288];
+    far[0..32].copy_from_slice(&[7u32, 6, 5, 4, 3, 2, 1, 0].map(u32::to_le_bytes).concat());
+    far.extend(&overlay[20..]);
+    assert_eq!(crate::world_map_songs(&far, path_of), Some(vec![7, 6, 5, 4, 3, 2, 1, 0]));
+    far[5] = 0xFF;
+    far[6] = 0xFF;
+    assert_eq!(crate::world_map_songs(&far, path_of), None, "a number that could be no song's");
 }

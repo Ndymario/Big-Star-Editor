@@ -982,6 +982,21 @@ impl TabViewer for Viewer<'_, '_> {
                 let name = self.session.project.as_ref().map_or("", |project| project.name.as_str());
                 let key: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
                 view.playing = crate::world_map::view_switch(ui.ctx(), self.services, crate::world_map::PLAY_KEY, false);
+                view.muted = crate::world_map::view_switch(ui.ctx(), self.services, crate::world_map::MUTE_KEY, false);
+                // The map's song and the Music & Sound tab are never heard at once: the one started last is.
+                if view.take_started() {
+                    self.sounds.stop();
+                    self.session.request_sounds();
+                }
+                let archive = match (self.sounds.archive(0), self.session.sounds.first().and_then(|slot| slot.archive.as_ref())) {
+                    (Some(edited), _) => Some(Ok(&**edited)),
+                    (None, Some(Err(error))) => Some(Err(error.as_str())),
+                    _ => None,
+                };
+                let song = doc.maps.worlds.get(view.world).and_then(|world| world.song);
+                if let Some(error) = view.play_music(song, archive, self.sounds.playing(), self.services) {
+                    self.session.report(error);
+                }
                 for error in doc.maps.worlds.get(view.world).map(|world| view.read_motions(world)).unwrap_or_default() {
                     self.session.report(error);
                 }

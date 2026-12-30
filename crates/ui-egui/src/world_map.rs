@@ -207,6 +207,20 @@ pub struct WorldMapView {
     walked: std::collections::HashSet<String>,
     /// Whether what the game moves on the map by itself is shown moving, as the toolbar has it.
     pub playing: bool,
+    /// Whether the world's song is played with them: only once Play has been pressed in this run, so that the app
+    /// never starts making sound by itself. `started` is that press, until the workspace has seen it.
+    armed: bool,
+    started: bool,
+    /// Whether the song is not heard; it still times the scenery.
+    pub muted: bool,
+    music: Option<Music>,
+    /// The world whose song could not be played, so that it is not tried again, and whether that has been said since
+    /// Play was pressed: it is said once.
+    silent: Option<usize>,
+    told: bool,
+    /// How the scenery is timed: counted off, without the song; else by the song, from the tick of its last beat,
+    /// once it has had one.
+    sway: Option<Option<u64>>,
     /// By model, what moves it, and the animation files that was read from. `built` counts the times one was read.
     motions: std::collections::HashMap<String, (Vec<String>, Motion)>,
     built: u64,
@@ -357,11 +371,16 @@ const SWAY_BEATS: [&[u64]; 8] = [&[40], &[144], &[80], &[60], &[72], &[], &[36, 
 
 /// The frame an animation of `frames` shows at `tick`. Here and nowhere else, so that the music could drive the
 /// beats one day.
-fn frame_at(pace: Pace, frames: usize, tick: u64) -> usize {
+///
+/// `sway` is how the song being played times what goes by its beats: see [`WorldMapView::sway`]. Until its first
+/// beat such an animation goes round, as the game leaves it.
+fn frame_at(pace: Pace, frames: usize, tick: u64, sway: Option<Option<u64>>) -> usize {
     let frames = frames.max(1) as u64;
     let frame = match pace {
         Pace::Loop => tick % frames,
         Pace::Half => tick / 2 % frames,
+        Pace::Beats(_) if sway == Some(None) => tick % frames,
+        Pace::Beats(_) if sway.is_some() => tick.saturating_sub(sway.flatten().unwrap_or(tick)).min(frames - 1),
         Pace::Beats([]) => tick % frames,
         Pace::Beats(beats) => {
             let mut since = tick % beats.iter().sum::<u64>().max(1);
@@ -375,6 +394,77 @@ fn frame_at(pace: Pace, frames: usize, tick: u64) -> usize {
         }
     };
     frame as usize
+}
+
+/// A world's song as it plays with its map. Its own, apart from the Music & Sound tab's player: the two are never
+/// heard at once.
+struct Music {
+    world: usize,
+    state: std::sync::Arc<std::sync::Mutex<MusicState>>,
+    /// Heard for as long as this is kept.
+    _output: Box<dyn crate::SoundOutput>,
+    /// The ticks of the song at which it sets the scenery swaying again, and the ticks it goes round between.
+    beats: Vec<u32>,
+    looped: Option<(u32, u32)>,
+    /// The tick the song was at when last looked at.
+    at: u32,
+}
+
+struct MusicState {
+    playback: bigstar_formats::SoundPlayback,
+    muted: bool,
+    volume: f32,
+    /// The map was drawn since the sound device last asked, and the frames of sound still to give before the song
+    /// waits for it to be drawn again: a map that is hidden, or behind another tab, falls silent by itself.
+    drawn: bool,
+    left: usize,
+}
+
+/// Whether a song that was at tick `from` and is now at `to`, going round between `looped`, passed one of `beats`
+/// on the way: from `from`, to just before `to`.
+fn beat_between(beats: &[u32], looped: Option<(u32, u32)>, from: u32, to: u32) -> bool {
+    let within = |from: u32, to: u32| beats.iter().any(|beat| (from..to).contains(beat));
+    match looped {
+        Some((start, end)) if to < from => within(from, end) || within(start, to),
+        _ => within(from, to),
+    }
+}
+
+impl Music {
+    fn start(archive: &bigstar_formats::SoundArchive, song: u32, world: usize, services: &dyn crate::Services) -> Result<Self, String> {
+        let song = archive.song(bigstar_formats::SoundId::Sequence(song as usize)).map_err(|error| error.message)?;
+        let notes = song.clone().notes();
+        let mut playback = bigstar_formats::SoundPlayback::new(std::sync::Arc::new(song));
+        playback.set_repeat(true);
+        let volume = services.load(crate::sounds::VOLUME_KEY).and_then(|text| text.parse::<f32>().ok()).filter(|volume| (0.0..=1.0).contains(volume));
+        let state = MusicState { playback, muted: false, volume: volume.unwrap_or(0.5), drawn: true, left: 0 };
+        let state = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let theirs = state.clone();
+        let fill = Box::new(move |frames: &mut [[f32; 2]], rate: u32| {
+            let mut state = theirs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if std::mem::take(&mut state.drawn) {
+                state.left = rate as usize / 2;
+            }
+            let give = frames.len().min(state.left);
+            state.left -= give;
+            let (now, later) = frames.split_at_mut(give);
+            state.playback.fill(now, rate);
+            let gain = if state.muted { 0.0 } else { state.volume };
+            now.iter_mut().flatten().for_each(|side| *side *= gain);
+            later.fill([0.0; 2]);
+        });
+        let output = services.play_sound(fill)?;
+        Ok(Self { world, state, _output: output, beats: notes.bahs.iter().map(|beat| beat.tick).collect(), looped: notes.looped, at: 0 })
+    }
+
+    /// Called as the map is drawn: keeps the song going, `muted` or not, and says whether it has passed a beat
+    /// since the last time.
+    fn heard(&mut self, muted: bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.drawn, state.muted) = (true, muted);
+        let now = state.playback.tick(self.looped);
+        beat_between(&self.beats, self.looped, std::mem::replace(&mut self.at, now), now)
+    }
 }
 
 /// The models of a world that the game moves by itself, each with the files that move it (its joints, what slides
@@ -449,19 +539,21 @@ impl Motion {
     }
 
     /// Leaves the moving part as it is at `tick`.
-    fn show(&mut self, tick: u64) {
-        if let Some(pose) = self.poses.get(frame_at(self.pace, self.poses.len(), tick)) {
+    fn show(&mut self, tick: u64, sway: Option<Option<u64>>) {
+        if let Some(pose) = self.poses.get(frame_at(self.pace, self.poses.len(), tick, sway)) {
             for (vertex, at) in self.moving.triangles.iter_mut().flat_map(|triangle| triangle.vertices.iter_mut()).zip(pose) {
                 vertex.position = *at;
             }
         }
         for (material, slides) in &self.slides {
-            if let (Some(material), Some(slide)) = (self.moving.materials.get_mut(*material), slides.get(frame_at(self.pace, slides.len(), tick))) {
+            if let (Some(material), Some(slide)) =
+                (self.moving.materials.get_mut(*material), slides.get(frame_at(self.pace, slides.len(), tick, sway)))
+            {
                 material.slide = *slide;
             }
         }
         for (material, shown) in &self.pictures {
-            let image = shown.get(frame_at(self.pace, shown.len(), tick)).and_then(|image| self.images.get(*image));
+            let image = shown.get(frame_at(self.pace, shown.len(), tick, sway)).and_then(|image| self.images.get(*image));
             if let (Some(material), Some(image)) = (self.moving.materials.get_mut(*material), image) {
                 material.texture = Some(image.clone());
             }
@@ -595,6 +687,13 @@ impl Default for WorldMapView {
             files: Default::default(),
             walked: Default::default(),
             playing: false,
+            armed: false,
+            started: false,
+            muted: false,
+            music: None,
+            silent: None,
+            told: false,
+            sway: None,
             motions: Default::default(),
             built: 0,
             drawn: None,
@@ -684,6 +783,49 @@ impl WorldMapView {
             self.move_files.insert(path.to_owned(), bytes.to_vec());
         }
         Ok(())
+    }
+
+    /// How the scenery is timed (tests): see the field.
+    #[cfg(test)]
+    pub fn sway(&self) -> Option<Option<u64>> {
+        self.sway
+    }
+
+    /// Whether Play was pressed since this was last asked: what else is heard is to stop.
+    pub fn take_started(&mut self) -> bool {
+        std::mem::take(&mut self.started)
+    }
+
+    /// Keeps the song of the world shown playing while its map plays, from `archive`, the game's sounds once they
+    /// are here, or why they cannot be read. `song` is the one the game's own list gives the world. Nothing is
+    /// played while `other` sound of the app is heard, nor again after it until Play is pressed. Returns what to
+    /// say when the song cannot be played: the scenery is then counted off.
+    pub fn play_music(
+        &mut self,
+        song: Option<u32>,
+        archive: Option<Result<&bigstar_formats::SoundArchive, &str>>,
+        other: bool,
+        services: &dyn crate::Services,
+    ) -> Option<String> {
+        self.armed &= self.playing && !other;
+        if !self.armed {
+            (self.music, self.silent, self.told) = (None, None, false);
+            return None;
+        }
+        if self.music.as_ref().is_some_and(|music| music.world == self.world) || self.silent == Some(self.world) {
+            return None;
+        }
+        self.music = None;
+        // The original game's songs are numbered from 100 in the order of its worlds.
+        let song = song.unwrap_or(100 + self.world as u32);
+        match archive?.map_err(str::to_owned).and_then(|archive| Music::start(archive, song, self.world, services)) {
+            Ok(music) => self.music = Some(music),
+            Err(error) => {
+                self.silent = Some(self.world);
+                return (!std::mem::replace(&mut self.told, true)).then(|| tr!("world_map.no_music").replacen("{}", &error, 1));
+            }
+        }
+        None
     }
 
     /// While playing, reads what moves the models of `world`, the one shown, from the files that have come, and
@@ -1059,6 +1201,7 @@ pub const LIMIT_KEY: &str = "world_map_limit_view";
 
 /// A switch of the View menu that is kept between runs, by the name it is kept under; `default` until it is flipped.
 pub const PLAY_KEY: &str = "world_map_play";
+pub const MUTE_KEY: &str = "world_map_mute";
 
 pub fn view_switch(ctx: &egui::Context, services: &dyn crate::Services, key: &'static str, default: bool) -> bool {
     let stored = || services.load(key).map_or(default, |stored| stored == "on");
@@ -1323,6 +1466,17 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         }
         canvas::grid_lines(&painter, ground, 256.0, Stroke::new(1.0, backdrop.coarse_grid), on_ground);
     }
+    // The game moves sixty times a second; thirty pictures of it are enough to watch. The song goes on for as long
+    // as the map is drawn, with its models or without, and its beats start the scenery swaying again.
+    let tick = (ui.input(|input| input.time) * 30.0) as u64 * 2;
+    view.sway = match view.music.as_mut().filter(|_| view.playing).map(|music| music.heard(view.muted)) {
+        Some(true) => Some(Some(tick)),
+        Some(false) => view.sway.or(Some(None)),
+        None => None,
+    };
+    if view.sway.is_some() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(1.0 / 30.0));
+    }
     // The world's own model, drawn again only when the view of it changes.
     let tint = model_tint(view.model_opacity).filter(|_| view.show_model && rect.width() >= 1.0 && rect.height() >= 1.0);
     let model = view.models.get(&files.ground).zip(tint);
@@ -1336,7 +1490,6 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
         let mut placed = placements(world, view.world, &files, None);
         placed.retain(|(path, ..)| view.models.contains_key(path));
         // Playing, what moves is left out of this picture and drawn over it, tick by tick.
-        let now = ui.input(|input| input.time);
         let playing = view.playing.then_some(view.built);
         let have = view
             .drawn
@@ -1363,14 +1516,12 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(SETTLE));
             }
             if view.playing {
-                // The game moves sixty times a second; thirty pictures of it are enough to watch.
-                let tick = (now * 30.0) as u64 * 2;
                 let under = (tick, (*origin, *scale, [*width, *height]));
                 if view.moving.as_ref().is_none_or(|(over, ..)| *over != under) {
                     let mut placed = placements(world, view.world, &files, Some(tick));
                     placed.retain(|(path, ..)| view.motions.contains_key(path));
                     for (_, motion) in view.motions.values_mut() {
-                        motion.show(tick);
+                        motion.show(tick, view.sway);
                     }
                     let parts: Vec<world_map_model::Part<'_>> =
                         placed.iter().filter_map(|(path, turn, at)| Some((&view.motions.get(path)?.1.moving, *turn, *at))).collect();
@@ -2144,6 +2295,10 @@ pub fn show(
                 }
                 if Button::new(tr!("world_map.play")).selected(view.playing).show(ui).on_hover_text(tr!("world_map.play_tip")).clicked() {
                     set_view_switch(ui.ctx(), services, PLAY_KEY, !view.playing);
+                    (view.armed, view.started) = (!view.playing, !view.playing);
+                }
+                if Button::new(tr!("world_map.mute")).selected(view.muted).show(ui).on_hover_text(tr!("world_map.mute_tip")).clicked() {
+                    set_view_switch(ui.ctx(), services, MUTE_KEY, !view.muted);
                 }
                 // What is drawn, and how, is one menu: the bar has no room for each.
                 controls::menu_button(ui, tr!("world_map.view"), |ui| {
@@ -2398,12 +2553,12 @@ mod tests {
     #[test]
     fn what_the_game_moves_is_shown_frame_by_frame_and_the_rest_left_still() {
         // Round and round; every other tick; and from the start at each beat, held at the end until the next.
-        assert_eq!([0, 5, 9, 10, 23].map(|tick| frame_at(Pace::Loop, 10, tick)), [0, 5, 9, 0, 3]);
-        assert_eq!([0, 1, 2, 19, 20].map(|tick| frame_at(Pace::Half, 10, tick)), [0, 0, 1, 9, 0]);
+        assert_eq!([0, 5, 9, 10, 23].map(|tick| frame_at(Pace::Loop, 10, tick, None)), [0, 5, 9, 0, 3]);
+        assert_eq!([0, 1, 2, 19, 20].map(|tick| frame_at(Pace::Half, 10, tick, None)), [0, 0, 1, 9, 0]);
         let beats = Pace::Beats(&[36, 108]);
-        assert_eq!([0, 35, 36, 75, 76, 143, 144, 180].map(|tick| frame_at(beats, 40, tick)), [0, 35, 0, 39, 39, 39, 0, 0]);
-        assert_eq!(frame_at(Pace::Beats(&[]), 40, 45), 5, "without beats it goes round");
-        assert_eq!(frame_at(Pace::Loop, 0, 7), 0);
+        assert_eq!([0, 35, 36, 75, 76, 143, 144, 180].map(|tick| frame_at(beats, 40, tick, None)), [0, 35, 0, 39, 39, 39, 0, 0]);
+        assert_eq!(frame_at(Pace::Beats(&[]), 40, 45, None), 5, "without beats it goes round");
+        assert_eq!(frame_at(Pace::Loop, 0, 7, None), 0);
         // The Hammer Bro walks to one side, turns round by the front, and walks back.
         assert_eq!(
             [0, 40, 56, 72, 112, 143].map(hammer_bro_walk),
@@ -2420,15 +2575,25 @@ mod tests {
         assert!(errors.len() == 1 && errors[0].starts_with("map/a.nsbta: "), "{errors:?}");
         // With the slides read, the water alone is the moving part, and is slid as the tick has it.
         let mut motion = Motion { still: mesh.clone(), moving: mesh.clone(), slides: vec![(1, vec![[0.0, 0.0], [0.25, 0.0]])], ..Motion::default() };
-        motion.show(3);
+        motion.show(3, None);
         assert_eq!((motion.moving.materials[0].slide, motion.moving.materials[1].slide), ([0.0; 2], [0.25, 0.0]));
         motion.poses = vec![vec![[0.0; 3]; 9], vec![[1.0, 2.0, 3.0]; 9]];
-        motion.show(1);
+        motion.show(1, None);
         assert_eq!(motion.moving.triangles[2].vertices[2].position, [1.0, 2.0, 3.0]);
         let image = bigstar_formats::RgbaImage { width: 1, height: 1, pixels: vec![9, 9, 9, 255] };
         (motion.pictures, motion.images) = (vec![(0, vec![0, 0])], vec![image.clone()]);
-        motion.show(1);
+        motion.show(1, None);
         assert_eq!(motion.moving.materials[0].texture, Some(image));
+
+        // With the song, the scenery goes round until its first beat, then plays once from each and holds its end.
+        assert_eq!([0, 39, 40, 50].map(|tick| frame_at(beats, 40, tick, Some(None))), [0, 39, 0, 10]);
+        assert_eq!([100, 110, 139, 140, 500].map(|tick| frame_at(beats, 40, tick, Some(Some(100)))), [0, 10, 39, 39, 39]);
+        assert_eq!(frame_at(Pace::Loop, 10, 23, Some(Some(20))), 3, "nothing else minds the song");
+        // A beat is passed from where the song was to just before where it is, and round its loop.
+        let passed = |from, to| beat_between(&[48, 96], Some((24, 120)), from, to);
+        assert!(passed(40, 49) && passed(48, 50) && !passed(49, 96) && passed(49, 97) && !passed(0, 48));
+        assert!(passed(100, 50) && !passed(100, 30) && passed(90, 30));
+        assert!(!beat_between(&[], None, 0, 1000) && beat_between(&[5], None, 5, 6));
 
         // Paused, a view reads nothing; playing, a world's files are asked for with its models.
         let world = WorldMap::default();

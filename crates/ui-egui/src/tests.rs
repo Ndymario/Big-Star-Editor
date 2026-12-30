@@ -3591,6 +3591,89 @@ fn ique_roms_are_roms_and_keep_their_extension() {
     assert_eq!(rom_extension("rom"), "nds");
 }
 
+/// Play on a world map plays the world's song with it, which is not heard when muted or when the map is not drawn,
+/// and gives way to the Music & Sound tab's player.
+#[test]
+fn a_world_maps_song_plays_with_it() {
+    let services = Speakers::default();
+    let playing = services.playing.clone();
+    crate::Services::store(&services, crate::world_map::PLAY_KEY, "on");
+    let app = BigStarApp::with_connection(Box::new(services), Box::new(DemoConnection::new()));
+    let mut harness =
+        Harness::builder().with_size(Vec2::new(1500.0, 800.0)).with_max_steps(16).build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
+    harness.run();
+    harness.state_mut().session_mut().unwrap().open_project("demo");
+    harness.run();
+    harness.get_all_by_label("World Maps").next().unwrap().click();
+    harness.step();
+    harness.get_all_by_label("World 2").next().unwrap().click();
+    for _ in 0..4 {
+        harness.step();
+    }
+    // The loudest of the next tenth of a second, or nothing when nothing plays.
+    let loudest = || {
+        let mut frames = vec![[0.0f32; 2]; 4800];
+        playing.lock().unwrap().as_mut().map(|fill| {
+            fill(&mut frames, 48_000);
+            frames.iter().flatten().fold(0.0f32, |most, side| most.max(side.abs()))
+        })
+    };
+    let view = |harness: &Harness<'static, BigStarApp>| harness.state().workspace.world_maps.as_ref().map(|(_, view)| (view.playing, view.sway()));
+    // Play was on when the app was last closed: the map plays, and nothing is heard until Play is pressed.
+    assert_eq!((view(&harness), loudest()), (Some((true, None)), None));
+    harness.get_by_label("Play").click();
+    harness.step();
+    harness.get_by_label("Play").click();
+    for _ in 0..4 {
+        harness.step();
+    }
+    assert!(loudest().unwrap() > 0.02);
+    harness.step();
+    assert!(matches!(view(&harness), Some((true, Some(_)))), "the song times the scenery");
+    assert!(harness.state().session().unwrap().notice.is_none());
+    // Muted, the song goes on unheard.
+    harness.get_by_label("Mute").click();
+    harness.step();
+    harness.step();
+    assert_eq!(loudest(), Some(0.0));
+    harness.get_by_label("Mute").click();
+    harness.step();
+    harness.step();
+    assert!(loudest().unwrap() > 0.02);
+    // A map that is not drawn again falls silent within the second, and is heard again when it is.
+    let heard: Vec<f32> = (0..8).map(|_| loudest().unwrap()).collect();
+    assert!(heard[7] == 0.0 && heard[0] > 0.0, "{heard:?}");
+    harness.step();
+    assert!(loudest().unwrap() > 0.02);
+    // The Music & Sound tab's player takes over, and the map's song does not come back by itself.
+    harness.get_by_label("Music & Sound").click();
+    harness.step();
+    harness.get_by_label("0 – MvsL Stage (BGM_DEMO)").click();
+    harness.step();
+    harness.step();
+    harness.get_by_label("Play").click();
+    for _ in 0..3 {
+        harness.step();
+    }
+    assert!(loudest().unwrap() > 0.02, "the tab's player is heard");
+    harness.get_all_by_label("World Maps").next().unwrap().click();
+    harness.step();
+    harness.get_all_by_label("World 2").next().unwrap().click();
+    for _ in 0..3 {
+        harness.step();
+    }
+    assert!(matches!(view(&harness), Some((true, None))), "{:?}", view(&harness));
+    // Pressing Play on the map again stops the tab's player and starts the song.
+    harness.get_by_label("Play").click();
+    harness.step();
+    harness.get_by_label("Play").click();
+    for _ in 0..4 {
+        harness.step();
+    }
+    assert!(matches!(view(&harness), Some((true, Some(_)))) && loudest().unwrap() > 0.02);
+    assert!(!harness.state().workspace.sounds.playing());
+}
+
 #[test]
 fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     let app = BigStarApp::with_connection(Box::new(MemoryServices::default()), Box::new(DemoConnection::new()));
@@ -3694,10 +3777,14 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     // button is remembered.
     let dirty = harness.state().workspace.world_maps.as_ref().unwrap().0.dirty();
     harness.get_by_label("Play").click();
-    harness.step();
-    harness.step();
+    for _ in 0..5 {
+        harness.step();
+    }
+    // These services have no speakers: that is said, and the scenery is counted off.
+    let notice = harness.state().session().unwrap().notice.as_ref().map(|notice| notice.text.clone()).unwrap_or_default();
+    assert!(notice.starts_with("The world's song cannot be played"), "{notice}");
     let (doc, view) = harness.state().workspace.world_maps.as_ref().unwrap();
-    assert!(view.playing && doc.dirty() == dirty);
+    assert!(view.playing && doc.dirty() == dirty && view.sway().is_none());
     let from = view.screen_of(-288, 0);
     let to = view.screen_of(-257, 17);
     click(&mut harness, from, PointerButton::Primary, Modifiers::NONE);

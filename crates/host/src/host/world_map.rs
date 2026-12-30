@@ -20,7 +20,7 @@
 
 use bigstar_formats::{
     WORLD_MAP_MAX_NODES, WORLD_MAP_MAX_PATHS, WORLD_MAP_OVERLAY, WorldMaps, grow_world_maps, parse_world_maps, parse_world_maps_around,
-    world_map_fault, world_map_files, world_map_lists, world_map_table, world_maps_run_over, write_world_maps,
+    world_map_fault, world_map_files, world_map_lists, world_map_songs, world_map_table, world_maps_run_over, write_world_maps,
 };
 use bigstar_project::overlay_address;
 
@@ -563,6 +563,9 @@ impl Shared {
         // What each world is drawn with; without the table the editor draws by the original game's.
         for (world, files) in maps.worlds.iter_mut().zip(world_map_files(&overlay, |number| files.get(&number).cloned()).unwrap_or_default()) {
             world.files = files;
+        }
+        for (world, song) in maps.worlds.iter_mut().zip(world_map_songs(&overlay, |number| files.get(&number).cloned()).unwrap_or_default()) {
+            world.song = Some(song);
         }
         drop(state);
         for note in notes.into_iter().flatten() {

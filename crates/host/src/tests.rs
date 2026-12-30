@@ -2052,6 +2052,8 @@ fn a_real_roms_world_maps_are_read_and_saved() {
     session.handle(Request::OpenRom { path: fixture.full("roms/game.nds") }).unwrap();
     let Response::WorldMaps(maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
     let counts: Vec<(usize, usize)> = maps.worlds.iter().map(|world| (world.nodes.len(), world.paths.len())).collect();
+    // Each world's song, from the game's own list: the original's are numbered in the order of its worlds.
+    assert_eq!(maps.worlds.iter().map(|world| world.song).collect::<Vec<_>>(), (100..108).map(Some).collect::<Vec<_>>());
     assert_eq!(counts, [(19, 23), (20, 24), (18, 23), (19, 23), (24, 30), (21, 26), (18, 24), (19, 22)]);
     // The game's own table is eight worlds long, and no world is said to be damaged by a longer one.
     assert!(!logged(&mut session).iter().any(|line| line.contains("may be damaged")));

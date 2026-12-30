@@ -194,6 +194,8 @@ fn demo_world_maps() -> bigstar_formats::WorldMaps {
                 vec![WorldMapStep { path: 5, bits: 0x18 }],
             ],
             files: Vec::new(),
+            // The demo's one piece of music.
+            song: Some(0),
             marks: nodes.iter().map(|node| [(128 + node.2 * 15 / 64) as i16, (55 + node.3 * 20 / 64) as i16]).collect(),
             marks_late: Vec::new(),
             views: vec![

@@ -154,6 +154,11 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
     // Every world's own model and path curves are read from the ROM without complaint, and so is what moves them,
     // which is played meanwhile.
     harness.get_by_label("Play").click();
+    // These services have no speakers, which is said once; the scenery is then counted off.
+    wait(&mut harness, "word of the song", &|h| {
+        h.state().session().unwrap().notice.as_ref().is_some_and(|notice| notice.text.contains("song cannot be played"))
+    });
+    harness.state_mut().session_mut().unwrap().dismiss_notice();
     for world in 2..=8 {
         harness.get_all_by_label(&format!("World {world}")).last().unwrap().click();
         for _ in 0..40 {

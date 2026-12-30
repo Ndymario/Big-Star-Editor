@@ -147,6 +147,9 @@ pub struct WorldMap {
     /// found. Read for the editor to draw by, and never written.
     #[serde(default)]
     pub files: Vec<String>,
+    /// The number of the song the game plays on the world's map, when its list was found. Read, and never written.
+    #[serde(default)]
+    pub song: Option<u32>,
     /// Where each node is marked on the lower screen's map, in its pixels: x along the map, which scrolls, and y
     /// down. A node the picture does not show is kept off the screen at -9, -13. Empty when the lists were not found.
     #[serde(default)]
@@ -586,9 +589,23 @@ pub const WORLD_MAP_FILE_HOUSE_STAND: usize = 14;
 /// are: every number names a file, and each world's first three kinds of file are a model, a joint animation and a
 /// texture animation. A world that has no file of a kind names a placeholder there.
 pub fn world_map_files(overlay: &[u8], path_of: impl Fn(u32) -> Option<String>) -> Option<Vec<Vec<String>>> {
+    files_table(overlay, path_of).map(|(_, files)| files)
+}
+
+/// The song the game plays on each world's map: a list of numbers that lies a fixed way before the files, in the
+/// USA game and the European one alike. `None` without the files, or where a number there could be no song's.
+pub fn world_map_songs(overlay: &[u8], path_of: impl Fn(u32) -> Option<String>) -> Option<Vec<u32>> {
+    let at = files_table(overlay, path_of)?.0.checked_sub(0x2288)?;
+    let songs: Vec<u32> =
+        overlay.get(at..)?.chunks_exact(4).take(WORLD_MAP_COUNT).filter_map(|word| Some(u32::from_le_bytes(word.try_into().ok()?))).collect();
+    (songs.len() == WORLD_MAP_COUNT && songs.iter().all(|song| *song < 0x1_0000)).then_some(songs)
+}
+
+/// Where the table of files is in the overlay, and what it names.
+fn files_table(overlay: &[u8], path_of: impl Fn(u32) -> Option<String>) -> Option<(usize, Vec<Vec<String>>)> {
     let words: Vec<u32> = overlay.chunks_exact(4).filter_map(|word| Some(u32::from_le_bytes(word.try_into().ok()?))).collect();
     let kinds = [(WORLD_MAP_FILE_GROUND, ".nsbmd"), (WORLD_MAP_FILE_MOVES, ".nsbca"), (WORLD_MAP_FILE_SLIDES, ".nsbta")];
-    words.windows(WORLD_MAP_COUNT * WORLD_MAP_FILE_COLUMNS).find_map(|table| {
+    words.windows(WORLD_MAP_COUNT * WORLD_MAP_FILE_COLUMNS).enumerate().find_map(|(at, table)| {
         let mut worlds = Vec::new();
         for row in table.chunks(WORLD_MAP_FILE_COLUMNS) {
             for (column, ending) in kinds {
@@ -598,7 +615,7 @@ pub fn world_map_files(overlay: &[u8], path_of: impl Fn(u32) -> Option<String>) 
             }
             worlds.push(row.iter().map(|number| path_of(*number)).collect::<Option<Vec<String>>>()?);
         }
-        Some(worlds)
+        Some((at * 4, worlds))
     })
 }
 
