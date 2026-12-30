@@ -122,10 +122,12 @@ the archive's own bytes, moving what follows and leaving every other byte as it 
 that result. Saving sends it through `Request::WriteFile`, so it lands in the ROM or the active module like any other
 file. `wav.rs` reads WAV files and encodes samples. `midi.rs` reads and writes MIDI files, and `sequence_midi.rs` turns
 songs into them and back: `synth::trace` plays a song out and records what it does, and `MidiSong::encode` writes
-commands. Variable 2, which the game reads each frame to have enemies dance, travels as controller 18. `sound_memory.rs`
-adds up what the game loads for each level, from `Request::LevelSounds`, against the memory it has for sound; how the
-game does that was read from its decompilation, and
-matches the USA game's single-player levels as they run. Mario vs. Luigi's levels load otherwise and are left out.
+commands. Variable 2, which the game reads each frame to have enemies dance, travels as controller 18.
+`sequence_edit.rs` changes notes and bah points in the commands a song has, keeping its loops, calls and jumps: an edit
+names a command, or a time that leads to one, only those are written anew, and what points past them is moved along.
+`sound_notes.rs` is the piano roll that asks for them; Write out is the one that flattens a song, through its MIDI form.
+`sound_memory.rs` adds up what the game loads for each level, from `Request::LevelSounds`, against the memory it has for
+sound; how the game does that was read from its decompilation, and matches the USA game's single-player levels as they run. Mario vs. Luigi's levels load otherwise and are left out.
 
 How it looks is decided in one place. `theme.rs` holds the palette as tokens, light and dark, and turns them into the
 egui style; `controls.rs` and `dialogs.rs` build every button, field, drop-down, tab row, list row, status line and

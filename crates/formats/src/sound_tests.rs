@@ -711,3 +711,151 @@ fn a_file_that_is_no_usable_midi_says_so() {
         let _ = parse_midi_song(&export[..at]);
     }
 }
+
+fn edit(archive: &SoundArchive, id: SoundId, edits: &[SequenceEdit]) -> bigstar_core::Result<SoundArchive> {
+    let mut made = SoundEdits::default();
+    made.edit_sequence(archive, id, archive.song(id)?, edits)?;
+    archive.edited(&made)
+}
+
+/// What is heard, without the commands that play it, which an edit moves.
+type Heard = (Vec<[u32; 5]>, Vec<[u32; 2]>, Vec<(usize, u64, String)>);
+fn heard(archive: &SoundArchive, id: SoundId) -> Heard {
+    let song = archive.song(id).unwrap();
+    let mut others = deeds(&trace(Arc::new(song.clone())));
+    others.retain(|(_, _, deed)| !deed.starts_with("note") && !deed.starts_with("variable 2"));
+    let view = song.notes();
+    let mut notes: Vec<[u32; 5]> =
+        view.notes.iter().map(|note| [note.track as u32, note.start, note.key.into(), note.velocity.into(), note.length]).collect();
+    let mut bahs: Vec<[u32; 2]> = view.bahs.iter().map(|bah| [bah.track as u32, bah.tick]).collect();
+    notes.sort_unstable();
+    bahs.sort_unstable();
+    (notes, bahs, others)
+}
+
+/// Edits to notes all over a sound do what they say and nothing else, whatever its loops, calls and jumps.
+fn edits_do_only_what_they_say(archive: &SoundArchive, id: SoundId, tally: &mut [usize; 3]) {
+    let view = archive.song(id).unwrap().notes();
+    let was = heard(archive, id);
+    // A note as long as its sample is waited for until the track is quiet, so a longer one before it holds it up.
+    let longer = if view.notes.iter().any(|note| note.fixed) { 0 } else { 200 };
+    let free: Vec<_> = view.notes.iter().filter(|note| !note.fixed && note.velocity > 0).collect();
+    let plain = |note: &SequenceNote| [note.track as u32, note.start, note.key.into(), note.velocity.into(), note.length];
+    for note in free.iter().step_by(free.len().div_ceil(6).max(1)) {
+        let command = note.command;
+        let same: Vec<_> = view.notes.iter().filter(|other| other.command == command).collect();
+        // Higher or lower, louder and longer, wherever its passage is played.
+        let keys = if same.iter().any(|note| note.key == 127) { -1 } else { 1 };
+        let change = SequenceEdit::Change { command, keys, velocity: 99, length: note.length + longer };
+        match edit(archive, id, &[change]) {
+            Ok(edited) => {
+                let mut wanted = was.clone();
+                for note in &same {
+                    let at = wanted.0.iter().position(|other| *other == plain(note)).unwrap();
+                    wanted.0[at] = [note.track as u32, note.start, (i32::from(note.key) + keys) as u32, 99, note.length + longer];
+                }
+                wanted.0.sort_unstable();
+                let mut got = heard(&edited, id);
+                // A track's end cuts what is longer, and so does the command that ties.
+                for (got, wanted) in got.0.iter_mut().zip(&wanted.0) {
+                    if got[4] < wanted[4] && got[4] >= wanted[4] - longer {
+                        got[4] = wanted[4];
+                    }
+                }
+                assert!(got == wanted, "{id:?} {note:?}");
+                tally[0] += 1;
+            }
+            Err(error) => {
+                assert_eq!(error.message, "this passage is played in more than one way, so it cannot be edited", "{id:?} {note:?}");
+                tally[2] += 1;
+            }
+        }
+        // Moved seven ticks on, and a bah point there.
+        let start = note.start + 7;
+        let edits = [
+            SequenceEdit::Remove { command },
+            SequenceEdit::Add { track: note.track, start, length: note.length, key: note.key, velocity: note.velocity },
+            SequenceEdit::AddBah { track: note.track, tick: start },
+        ];
+        if same.len() == 1
+            && start < view.end
+            && let Ok(edited) = edit(archive, id, &edits)
+        {
+            let got = heard(&edited, id);
+            let moved = got.0.iter().filter(|other| !was.0.contains(other)).count();
+            assert!(got.0.iter().any(|other| other[..2] == [note.track as u32, start]), "{id:?} {note:?}");
+            assert!(got.1.contains(&[note.track as u32, start]) && got.2 == was.2, "{id:?} {note:?}");
+            // Where the place is one that is played again and again, so is what was put there.
+            assert!(moved >= 1 && got.0.len() == was.0.len() - 1 + got.1.len() - was.1.len(), "{id:?} {note:?}");
+            tally[1] += 1;
+        }
+    }
+}
+
+#[test]
+fn a_note_is_edited_in_the_commands_there_are() {
+    let archive = parse_sound_archive(demo()).unwrap();
+    let mut tally = [0; 3];
+    archive.sounds().into_iter().for_each(|id| edits_do_only_what_they_say(&archive, id, &mut tally));
+    assert!(tally[0] > 0 && tally[1] > 0);
+}
+
+/// The other sounds of a set stay as they were, but for those said to share the notes.
+fn the_rest_of_its_set_stays(archive: &SoundArchive, id: SoundId) {
+    let SoundId::Effect { set, index } = id else { return };
+    let view = archive.song(id).unwrap().notes();
+    let Some(note) = view.notes.iter().find(|note| !note.fixed && note.key < 127) else { return };
+    let change = SequenceEdit::Change { command: note.command, keys: 1, velocity: note.velocity, length: note.length };
+    let edited = edit(archive, id, &[change]).unwrap();
+    let shared = archive.notes_shared_with(id);
+    for (other, effect) in archive.sets[set].as_ref().unwrap().effects.iter().enumerate() {
+        let Some(effect) = effect.as_ref().filter(|effect| other != index && !shared.contains(&effect.name)) else { continue };
+        let other = SoundId::Effect { set, index: other };
+        assert!(heard(&edited, other) == heard(archive, other), "{id:?} {}", effect.name);
+    }
+}
+
+#[test]
+fn a_song_written_out_plays_the_same_and_each_note_once() {
+    let archive = parse_sound_archive(demo()).unwrap();
+    for id in archive.sounds() {
+        let mut edits = SoundEdits::default();
+        if archive.song(id).unwrap().notes().notes.is_empty() || edits.write_out(&archive, id, &archive).is_err() {
+            continue;
+        }
+        let out = archive.edited(&edits).unwrap();
+        assert_eq!((heard(&out, id).0, heard(&out, id).1), (heard(&archive, id).0, heard(&archive, id).1), "{id:?}");
+        let mut commands = std::collections::BTreeSet::new();
+        assert!(out.song(id).unwrap().notes().notes.iter().all(|note| !note.fixed && commands.insert(note.command)), "{id:?}");
+    }
+}
+
+#[test]
+fn a_real_roms_notes_are_edited_in_the_commands_there_are() {
+    let Some(archives) = real_archives() else { return };
+    let tally = std::thread::scope(|scope| {
+        let mut hands = Vec::new();
+        for (_, archive) in &archives {
+            let ids = archive.sounds();
+            for part in 0..8 {
+                let ids: Vec<_> = ids.iter().copied().skip(part).step_by(8).collect();
+                hands.push(scope.spawn(move || {
+                    let mut tally = [0; 3];
+                    for id in ids {
+                        let song = archive.song(id).unwrap();
+                        // Nothing changed is nothing written.
+                        assert!(song.clone().with_edits(&[], &[song.start]).unwrap().0 == song.data, "{id:?}");
+                        assert!(edit(archive, id, &[]).unwrap().bytes == archive.bytes, "{id:?}");
+                        edits_do_only_what_they_say(archive, id, &mut tally);
+                        if matches!(id, SoundId::Effect { index, .. } if index % 5 == 0) {
+                            the_rest_of_its_set_stays(archive, id);
+                        }
+                    }
+                    tally
+                }));
+            }
+        }
+        hands.into_iter().map(|hand| hand.join().unwrap()).fold([0; 3], |all, part| [all[0] + part[0], all[1] + part[1], all[2] + part[2]])
+    });
+    assert_eq!(tally, [1846, 1171, 0]);
+}

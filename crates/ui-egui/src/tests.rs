@@ -2337,6 +2337,87 @@ fn the_sound_tab_edits_the_archive() {
     harness.run_ok();
     assert_eq!((commands(&edited(&harness)), volume(&edited(&harness))), (commands(&original), 90));
 
+    // The notes in the piano roll, by the pointer and the keys.
+    let notes = |harness: &Harness<'_, BigStarApp>| edited(harness).song(bigstar_formats::SoundId::Sequence(2)).unwrap().notes();
+    let was = notes(&harness);
+    let note = was.notes.iter().find(|note| !note.fixed).copied().unwrap();
+    let place = |harness: &Harness<'_, BigStarApp>, tick: u32, key: u8| {
+        let roll = harness.get_by_label("Piano roll").rect();
+        roll.min + Vec2::new(40.0 + tick as f32 + 4.0, 36.0 + (127.0 - f32::from(key)) * 10.0 + 5.0)
+    };
+    let drag = |harness: &mut Harness<'_, BigStarApp>, from: egui::Pos2, to: egui::Pos2| {
+        harness.hover_at(from);
+        harness.drag_at(from);
+        harness.run_ok();
+        harness.hover_at(from.lerp(to, 0.5));
+        harness.run_ok();
+        harness.hover_at(to);
+        harness.run_ok();
+        harness.drop_at(to);
+        harness.run_ok();
+        // The keys are for what the pointer is over.
+        harness.hover_at(to);
+        harness.run_ok();
+    };
+    let undo = |harness: &mut Harness<'_, BigStarApp>| {
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        harness.run_ok();
+        harness.run_ok();
+    };
+    let (from, up) = (place(&harness, note.start, note.key), place(&harness, note.start, note.key + 2));
+    drag(&mut harness, from, up);
+    let mut wanted = was.clone();
+    wanted.notes.iter_mut().filter(|other| other.command == note.command).for_each(|note| note.key += 2);
+    assert_eq!(notes(&harness), wanted, "two keys higher and nothing else");
+    harness.key_press(Key::ArrowDown);
+    harness.run_ok();
+    harness.run_ok();
+    assert_eq!(notes(&harness).notes.iter().filter(|other| other.key == note.key + 1 && other.start == note.start).count(), 1, "still selected");
+    harness.key_press(Key::Delete);
+    harness.run_ok();
+    harness.run_ok();
+    assert!(notes(&harness).notes.len() < was.notes.len());
+    (0..3).for_each(|_| undo(&mut harness));
+    assert_eq!(notes(&harness), was);
+    let end = from + Vec2::new(note.length as f32 - 6.0, 0.0);
+    drag(&mut harness, end, end + Vec2::new(24.0, 0.0));
+    let longer =
+        notes(&harness).notes.iter().find(|other| (other.track, other.start, other.key) == (note.track, note.start, note.key)).unwrap().length;
+    assert_eq!(longer, note.length + 24);
+    undo(&mut harness);
+    // A bah point: made where it is playing, taken along its row, and let go of with the rest of the edits.
+    press(&mut harness, "Add bah point");
+    assert_eq!(notes(&harness).bahs.iter().map(|bah| bah.tick).collect::<Vec<_>>(), [0]);
+    let row = egui::pos2(harness.get_by_label("Piano roll").rect().left() + 40.0, harness.get_by_label("Add bah point").rect().bottom() + 34.0);
+    drag(&mut harness, row, row + Vec2::new(12.0, 0.0));
+    assert_eq!((notes(&harness).bahs[0].tick, notes(&harness).notes.len()), (12, was.notes.len()));
+    undo(&mut harness);
+    undo(&mut harness);
+    // A double click adds a note, or a bah point in its row.
+    // A frame here is a quarter of a second, too long for a double click.
+    harness.ctx.options_mut(|options| options.input_options.max_double_click_delay = 5.0);
+    let twice = |harness: &mut Harness<'_, BigStarApp>, at: egui::Pos2| {
+        harness.hover_at(at);
+        harness.run_ok();
+        for pressed in [true, false, true, false] {
+            harness.event(egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+        harness.run_ok();
+        harness.run_ok();
+    };
+    let (free, key) = (24, note.key - 5);
+    let at = place(&harness, free, key);
+    twice(&mut harness, at);
+    let added = |harness: &Harness<'_, BigStarApp>| notes(harness).notes.iter().filter(|note| (note.start, note.key) == (free, key)).count();
+    assert_eq!((added(&harness), notes(&harness).notes.len()), (1, was.notes.len() + 1));
+    // Apart from the last click, or it would be a third.
+    (0..60).for_each(|_| harness.step());
+    twice(&mut harness, row + Vec2::new(48.0, 0.0));
+    assert_eq!(notes(&harness).bahs.iter().map(|bah| bah.tick).collect::<Vec<_>>(), [48]);
+    undo(&mut harness);
+    undo(&mut harness);
+    assert_eq!((commands(&edited(&harness)), volume(&edited(&harness))), (commands(&original), 90));
+
     // Closing asks; staying keeps it all.
     harness.state_mut().workspace.sounds.asking_close = true;
     harness.run_ok();

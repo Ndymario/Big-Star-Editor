@@ -18,7 +18,12 @@ use crate::sounds::file_name;
 pub fn export_midi(archive: &SoundArchive, id: SoundId, name: &str, services: &dyn Services) -> Result<Option<String>, String> {
     let export = archive.song(id).map_err(|error| error.message)?.midi(name);
     services.save_file(tr!("sounds.midi.export"), &format!("{}.mid", file_name(name)), "mid", &export.bytes)?;
-    let lost = export.losses.iter().map(|loss| match loss {
+    Ok(losses(&export.losses).map(|lost| format!("{}\n{lost}", tr!("sounds.midi.lost"))))
+}
+
+/// What notes on their own do not say of a sound, a line each.
+pub fn losses(losses: &[MidiLoss]) -> Option<String> {
+    let lost = losses.iter().map(|loss| match loss {
         MidiLoss::Random => tr!("sounds.midi.lost_random").to_owned(),
         MidiLoss::Conditional => tr!("sounds.midi.lost_conditional").to_owned(),
         MidiLoss::FromGame => tr!("sounds.midi.lost_from_game").to_owned(),
@@ -27,7 +32,7 @@ pub fn export_midi(archive: &SoundArchive, id: SoundId, name: &str, services: &d
         MidiLoss::Endless => tr!("sounds.midi.lost_endless").to_owned(),
     });
     let lost: Vec<String> = lost.collect();
-    Ok((!lost.is_empty()).then(|| format!("{}\n{}", tr!("sounds.midi.lost"), lost.join("\n"))))
+    (!lost.is_empty()).then(|| lost.join("\n"))
 }
 
 fn problem(problem: MidiProblem) -> &'static str {

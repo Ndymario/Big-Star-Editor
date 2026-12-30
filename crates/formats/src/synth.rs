@@ -315,6 +315,21 @@ pub(crate) struct Traced {
     pub tick: u64,
     pub track: usize,
     pub cue: Cue,
+    /// Where the command is that does it.
+    pub at: usize,
+}
+
+/// A command that has its track go on in time: a rest, or a note that is waited for. A track's end is one without a
+/// length.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Passing {
+    pub tick: u64,
+    pub track: usize,
+    pub at: usize,
+    pub length: Option<u32>,
+    pub note_wait: bool,
+    pub tie: bool,
+    pub transpose: i32,
 }
 
 /// A sequence played out, 48 ticks to a beat.
@@ -333,6 +348,9 @@ pub(crate) struct Trace {
     pub from_game: bool,
     /// Notes that last as long as their sample rather than for a length of their own.
     pub held: usize,
+    pub passing: Vec<Passing>,
+    /// The notes that are tied or have no length of their own, by the command that plays them.
+    pub unmeasured: Vec<usize>,
     /// Of those, the ones still sounding.
     holding: Vec<usize>,
 }
@@ -364,8 +382,9 @@ struct Synth {
     /// When each command was reached, by track, while a sound is followed to its end; and the latest loop's start.
     visits: Option<HashMap<(usize, usize), Visit>>,
     repeats: Option<u64>,
-    /// What the tracks do, when that is asked for.
+    /// What the tracks do, when that is asked for, and the command being run.
     trace: Option<Trace>,
+    now: usize,
 }
 
 impl Synth {
@@ -391,6 +410,7 @@ impl Synth {
             visits: None,
             repeats: None,
             trace: None,
+            now: 0,
         }
     }
 
@@ -419,9 +439,17 @@ impl Synth {
     }
 
     fn cue(&mut self, track: usize, cue: Cue) {
-        let tick = self.ticks;
+        let (tick, at) = (self.ticks, self.now);
         if let Some(trace) = &mut self.trace {
-            trace.cues.push(Traced { tick, track, cue });
+            trace.cues.push(Traced { tick, track, cue, at });
+        }
+    }
+
+    fn pass(&mut self, index: usize, track: &Track, length: Option<u32>) {
+        let (tick, at) = (self.ticks, self.now);
+        if let Some(trace) = &mut self.trace {
+            let Track { note_wait, tie, transpose, .. } = *track;
+            trace.passing.push(Passing { tick, track: index, at, length, note_wait, tie, transpose });
         }
     }
 
@@ -525,6 +553,7 @@ impl Synth {
             Random,
             Variable,
         }
+        self.now = track.at;
         let visit = Visit { step: self.steps, tick: self.ticks, variables: self.variables };
         if let Some(visits) = &mut self.visits {
             visits.insert((index, track.at), visit);
@@ -574,13 +603,17 @@ impl Synth {
                     if track.note_wait {
                         track.wait = length;
                         track.waits_for_note = length == 0;
+                        self.pass(index, track, Some(length));
                     }
                 }
             }
             0x80..0x90 => {
                 let value = last(self, track, Kind::Number)?.max(0);
                 match command {
-                    0x80 if doing => track.wait = value as u32,
+                    0x80 if doing => {
+                        track.wait = value as u32;
+                        self.pass(index, track, Some(track.wait));
+                    }
                     0x81 if doing => {
                         track.program = value as usize;
                         self.cue(index, Cue::Set { command, value });
@@ -686,7 +719,10 @@ impl Synth {
                     other.allocated |= mask >> bit & 1 != 0;
                 }
             }
-            0xff if doing => return None,
+            0xff if doing => {
+                self.pass(index, track, None);
+                return None;
+            }
             _ => {}
         }
         Some(())
@@ -744,6 +780,7 @@ impl Synth {
         let note = self.trace.as_ref().map_or(0, |trace| trace.cues.len().saturating_sub(1));
         if let Some(trace) = self.trace.as_mut().filter(|_| track.tie || length == 0) {
             trace.held += usize::from(length == 0);
+            trace.unmeasured.push(self.now);
             trace.holding.push(note);
         }
         let tied = track.tie.then(|| self.channels.iter_mut().flatten().find(|channel| channel.track == index && channel.stage != Stage::Release));
@@ -963,10 +1000,11 @@ pub(crate) fn trace(song: Arc<Song>) -> Trace {
     let mut trace = synth.trace.unwrap_or_default();
     (trace.end, trace.ending, trace.uneven) = (end, Some(ending), uneven);
     trace.cues.retain(|traced| traced.tick < end || traced.cue == Cue::End);
+    trace.passing.retain(|passing| passing.tick < end || passing.length.is_none());
     // A track's end, and the command that ties notes, let go of what the track plays.
     let mut sounding: [Vec<usize>; SOUND_TRACKS] = Default::default();
     for at in 0..trace.cues.len() {
-        let Some(&Traced { tick, track, cue }) = trace.cues.get(at) else { continue };
+        let Some(&Traced { tick, track, cue, .. }) = trace.cues.get(at) else { continue };
         let Some(notes) = sounding.get_mut(track) else { continue };
         match cue {
             Cue::Note { .. } => notes.push(at),
@@ -1025,6 +1063,23 @@ impl SoundPlayback {
                 start + (self.synth.steps - start) % (self.timeline.length - start).max(1)
             }
             _ => self.synth.steps.min(self.timeline.length),
+        }
+    }
+
+    /// The tick it is at, once `looped` has brought it back.
+    pub fn tick(&self, looped: Option<(u32, u32)>) -> u32 {
+        let tick = self.synth.ticks;
+        let tick = match looped.map(|(start, end)| (u64::from(start), u64::from(end))) {
+            Some((start, end)) if tick >= end && start < end => start + (tick - start) % (end - start),
+            _ => tick,
+        };
+        u32::try_from(tick).unwrap_or(u32::MAX)
+    }
+
+    pub fn seek_tick(&mut self, tick: u32) {
+        self.seek(0);
+        while self.synth.ticks < tick.into() && !self.synth.finished() && self.synth.steps < FOLLOW_LIMIT {
+            self.synth.skip();
         }
     }
 

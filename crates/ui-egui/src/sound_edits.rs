@@ -127,6 +127,7 @@ impl ArchiveDoc {
 
     /// Takes what [`Self::with_change`] made, as one step to undo.
     pub fn take(&mut self, step: &'static str, (edits, archive): (SoundEdits, Arc<SoundArchive>)) {
+        self.history.commit(&self.edits);
         let before = std::mem::replace(&mut self.edits, edits);
         self.current = archive;
         self.history.record(step, before, &self.edits);

@@ -18,6 +18,7 @@ use crate::services::{Services, SoundOutput};
 use crate::session::Session;
 use crate::sound_edits::{ArchiveDoc, Import, ImportChoice, MemoryReport, bytes, encoding_name};
 use crate::sound_midi::{MidiImport, export_midi};
+use crate::sound_notes::NoteEditor;
 use crate::theme::Tokens;
 
 /// The game's sound archives: its own, and the one of its minigames.
@@ -199,6 +200,7 @@ struct SoundDoc {
     muted: u16,
     solo: u16,
     repeat: bool,
+    notes: NoteEditor,
     /// What the MIDI file just written leaves out.
     left_out: Option<String>,
     /// Why nothing is heard, when the device says so.
@@ -217,6 +219,7 @@ impl SoundDoc {
             muted: 0,
             solo: 0,
             repeat: true,
+            notes: NoteEditor::default(),
             left_out: None,
             problem: None,
         };
@@ -237,6 +240,9 @@ impl SoundDoc {
             }),
             _ => None,
         };
+        if let (Ok(song), None) = (&song, &self.sample) {
+            self.notes.load(song.clone(), archive.notes_shared_with(self.sound.id));
+        }
         self.archive = archive;
         self.playing = song.map(|song| {
             let mut playback = SoundPlayback::new(Arc::new(song));
@@ -459,7 +465,7 @@ impl SoundPlayer {
         }
         let memory = self.memory.as_ref().filter(|_| measured);
         let (mut settings, mut replace, mut decision) = (None, false, None);
-        let mut play = false;
+        let (mut play, mut noted) = (false, None);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(doc.name()).strong().size(16.0));
@@ -485,6 +491,17 @@ impl SoundPlayer {
                     }
                     ui.add_space(8.0);
                     let playing = self.output.is_some();
+                    // A file being tried is not the sound that would be edited.
+                    if doc.sample.is_none() && self.import.is_none() {
+                        let looped = doc.notes.looped();
+                        let at = doc.with(|playing| playing.playback.tick(looped)).unwrap_or(0);
+                        let (asked, seek) = doc.notes.ui(ui, at, playing);
+                        noted = asked;
+                        if let Some(tick) = seek {
+                            doc.with(|playing| playing.playback.seek_tick(tick));
+                        }
+                        ui.add_space(8.0);
+                    }
                     if doc.sample.is_some() {
                         replace = facts(ui, doc, &mut settings);
                     // Side by side where there is room: a song can use all sixteen tracks, and would push the rest down.
@@ -519,6 +536,9 @@ impl SoundPlayer {
                 memory.ui(ui, index);
             }
         });
+        if let Some(asked) = noted {
+            doc.notes.apply(edited, doc.sound.id, asked);
+        }
         if let Some(settings) = settings {
             self.refused = edited.set_settings(doc.sound.id, settings).err();
         }

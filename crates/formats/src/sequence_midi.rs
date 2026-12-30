@@ -66,7 +66,7 @@ const COMMANDS: [Command; 24] = [
 const VARIABLES: [(u8, u8); 8] = [(16, 0), (17, 1), (18, 2), (19, 3), (80, 32), (81, 33), (82, 34), (83, 35)];
 
 /// The variable a song sets for a moment to have the enemies dance: the game looks at it each frame.
-const BAH: u8 = 2;
+pub(crate) const BAH: u8 = 2;
 
 /// What a MIDI file cannot say of the sound it was made from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +144,7 @@ impl Song {
                 put(track, track, true, 0, MidiEvent::Control { number: 7, value: 127 });
             }
         }
-        for Traced { tick, track, cue } in &trace.cues {
+        for Traced { tick, track, cue, .. } in &trace.cues {
             let (tick, track) = (*tick, *track);
             match *cue {
                 Cue::Note { key, velocity, length } if velocity > 0 => {

@@ -36,6 +36,7 @@ mod services;
 mod session;
 mod sound_edits;
 mod sound_midi;
+mod sound_notes;
 mod sounds;
 mod theme;
 mod theme_editor;

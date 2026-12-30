@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bigstar_core::{Error, ErrorCode, LittleEndianReader, Result};
 
 use crate::sound_archive::{missing, offsets, wave_info};
-use crate::{Instrument, SequenceSettings, SoundArchive, SoundId, Voice, VoiceKind, parse_bank, parse_sound_archive};
+use crate::{Instrument, SequenceEdit, SequenceSettings, Song, SoundArchive, SoundId, Voice, VoiceKind, parse_bank, parse_sound_archive};
 
 /// What is changed in an archive, against the archive as it was read.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -109,6 +109,38 @@ impl SoundEdits {
         };
         if bytes.len() >= 1 << 24 {
             return Err(Error::new(ErrorCode::OutOfBounds, "the sequence is longer than one can be"));
+        }
+        let size = bytes.len() as u32;
+        put(&mut bytes, 8, &size.to_le_bytes())?;
+        put(&mut bytes, 0x14, &(size - 16).to_le_bytes())?;
+        self.put_file(original, file, bytes)
+    }
+
+    /// Changes notes and bah points in the commands of `song`, which is `id` as it is with these edits.
+    pub fn edit_sequence(&mut self, original: &SoundArchive, id: SoundId, song: Song, edits: &[SequenceEdit]) -> Result<()> {
+        let SoundId::Effect { set, .. } = id else {
+            let (bytes, _) = song.with_edits(edits, &[0])?;
+            return self.replace_sequence(original, id, |_| bytes);
+        };
+        // The effects of a set share their commands: all of them are moved, and where each starts.
+        let file = original.sets.get(set).and_then(Option::as_ref).ok_or_else(|| missing("set", set))?.file;
+        let mut bytes = self.file(original, file)?.to_vec();
+        let mut starts = Vec::new();
+        {
+            let reader = LittleEndianReader::new(&bytes);
+            for index in 0..reader.u32(0x1c)? as usize {
+                let at = reader.u32(0x20 + index * 12)?;
+                starts.extend((at != u32::MAX).then_some((index, at as usize)));
+            }
+        }
+        let roots: Vec<usize> = starts.iter().map(|(_, at)| *at).collect();
+        let (commands, moved) = song.with_edits(edits, &roots)?;
+        let data = LittleEndianReader::new(&bytes).u32(0x18)? as usize;
+        bytes.truncate(data);
+        bytes.extend(commands);
+        for (index, at) in starts {
+            let at = moved.get(&at).ok_or_else(|| missing("sound effect", index))?;
+            put(&mut bytes, 0x20 + index * 12, &(*at as u32).to_le_bytes())?;
         }
         let size = bytes.len() as u32;
         put(&mut bytes, 8, &size.to_le_bytes())?;
