@@ -20,7 +20,7 @@ use bigstar_protocol::{
     DrawKind, EditOutcome, EntryKey, Event, FileEntry, FileIcon, FileStatus, FilesystemListing, FoundEntity, GraphicsSubject, ImageGraphics,
     LayerListEntry, LayerListing, LevelBytes, LevelEdit, LevelGraphics, LevelGroup, LevelId, LevelListing, LevelSnapshot, LevelSounds, LevelSummary,
     LogLevel, ModuleChoice, ProjectData, ProjectInfo, ProjectMode, ProjectSummary, RecoverableLevel, Request, RequestId, Response, ResponseResult,
-    TextureData, TilesetGraphics,
+    SimulatedActor, SimulationFrame, SimulationState, TextureData, TilesetGraphics,
 };
 
 const AREA: &str = "A01_1";
@@ -1191,6 +1191,21 @@ impl DemoConnection {
                 self.settings.autosave_minutes = autosave_minutes.clamp(1, 60);
                 self.settings.backups_kept = backups_kept.clamp(1, 100);
                 Ok(Response::Settings(self.settings.clone()))
+            }
+            Request::Simulate { .. } | Request::StopSimulation => Ok(Response::Done),
+            // The first sprite of the first level has walked two tiles to the right, and Mario stands under it.
+            Request::SimulationFrame { .. } => {
+                let sprite = self.level(1)?.course().sprites.first().cloned().unwrap_or_default();
+                let [x, y] = [f32::from(sprite.x) * 16.0, f32::from(sprite.y) * 16.0];
+                let walked = SimulatedActor { id: 40, position: [x + 32.0, y], moved: [32.0, 0.0], sprite: Some((sprite.id, sprite.x, sprite.y)) };
+                let mario = SimulatedActor { id: 21, position: [x, y + 32.0], ..SimulatedActor::default() };
+                let frame = SimulationFrame {
+                    area: Some(AREA.to_owned()),
+                    camera: [x - 64.0, y - 96.0, 256.0, 192.0],
+                    actors: vec![walked, mario],
+                    screen: [92, 148, 252, 255].repeat(256 * 192),
+                };
+                Ok(Response::Simulation { state: SimulationState::Running, frame: Some(Box::new(frame)), sound: [100, 0].repeat(1600) })
             }
             Request::BuildConfig => Ok(Response::BuildConfig(bigstar_protocol::BuildConfigKind::Yaml)),
             Request::MigrateConfig | Request::CancelBuild | Request::ExtractRom { .. } => Ok(Response::Done),

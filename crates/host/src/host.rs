@@ -30,6 +30,7 @@ use crate::workspace::Workspace;
 mod build;
 mod layers;
 mod rom;
+mod simulation;
 mod uploads;
 mod virtual_rom;
 mod world_map;
@@ -177,6 +178,8 @@ pub(crate) struct Shared {
     generation: AtomicU64,
     /// The running build's cancel token, while one runs.
     build: Mutex<Option<Arc<bigstar_patching::ProcessCancel>>>,
+    /// The level being simulated, while one is.
+    simulation: Mutex<Option<simulation::Simulation>>,
     /// How many uploaded ROMs the connections to this host hold, finished or arriving.
     uploads: std::sync::atomic::AtomicUsize,
 }
@@ -299,6 +302,7 @@ impl Shared {
             subscribers: Mutex::new(Vec::new()),
             generation: AtomicU64::new(1),
             build: Mutex::new(None),
+            simulation: Mutex::new(None),
             uploads: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -383,6 +387,12 @@ impl Shared {
             Request::Build { verbose } => self.ncpatcher_only().and_then(|()| self.build(verbose)),
             Request::CancelBuild => self.cancel_build(),
             Request::ExtractRom { directory } => self.ncpatcher_only().and_then(|()| self.extract_rom(&directory)),
+            Request::Simulate { level, restart } => self.simulate(level, restart),
+            Request::SimulationFrame { keys } => self.simulation_frame(keys),
+            Request::StopSimulation => {
+                *lock(&self.simulation) = None;
+                Ok(Response::Done)
+            }
         }
     }
 
@@ -510,6 +520,7 @@ impl Shared {
         }
         let had_project = state.open.take().is_some();
         drop(state);
+        *lock(&self.simulation) = None;
         if had_project {
             self.emit(Event::ProjectClosed);
         }

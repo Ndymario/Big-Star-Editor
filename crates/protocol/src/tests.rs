@@ -151,6 +151,12 @@ fn graphics_messages_survive_the_wire() {
     let sounds = bigstar_formats::AreaSounds { group: 7, background: 2, song: Some(65) };
     let sounds = crate::LevelSounds { area: "A01_1".into(), title: "1-1".into(), sounds: vec![sounds] };
     server_round_trip(ServerFrame::Response { id: 7, result: Ok(Response::LevelSounds(vec![sounds])) });
+    let actor = crate::SimulatedActor { id: 62, position: [1376.0, 256.5], moved: [-4.0, 0.0], sprite: Some((264, 86, 16)) };
+    let frame = crate::SimulationFrame { area: Some("A01_1".into()), camera: [0.0, 1.0, 256.0, 192.0], actors: vec![actor], screen: vec![7; 16] };
+    server_round_trip(ServerFrame::Response {
+        id: 7,
+        result: Ok(Response::Simulation { state: crate::SimulationState::Running, frame: Some(Box::new(frame)), sound: vec![1; 8] }),
+    });
     let offered = crate::RecoverableLevel { area: "A01_1".into(), title: "1-1".into() };
     server_round_trip(ServerFrame::Response { id: 8, result: Ok(Response::Recovery(vec![offered])) });
     server_round_trip(ServerFrame::Response { id: 9, result: Ok(Response::Recovered(vec!["A01_1".into()])) });
@@ -173,6 +179,9 @@ fn graphics_messages_survive_the_wire() {
         Request::Build { verbose: true },
         Request::CancelBuild,
         Request::ExtractRom { directory: "out".into() },
+        Request::Simulate { level: 3, restart: true },
+        Request::SimulationFrame { keys: crate::sim_keys::RIGHT },
+        Request::StopSimulation,
         Request::WriteFiles { files: vec![crate::FileWrite { path: "BG_ncg/a.bin".into(), bytes: vec![9] }] },
     ] {
         client_round_trip(ClientFrame::Request { id: 16, request });

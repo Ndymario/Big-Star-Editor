@@ -141,6 +141,8 @@ pub struct BigStarApp {
     side: Side,
     /// The canvas toolbar's switches, the same on every canvas.
     canvas_options: CanvasOptions,
+    /// How the simulation is played, as last stored.
+    simulation: crate::simulation::Options,
     /// The graphics canvases' grid switches, as last stored.
     grids: Grids,
     /// The connection is the desktop's own host for a ROM on this machine, which holds nothing but that ROM.
@@ -168,6 +170,8 @@ pub const THEME_KEY: &str = "theme";
 pub const CUSTOM_THEMES_KEY: &str = "custom_themes";
 /// Where the canvas toolbar's switches are kept.
 pub const CANVAS_OPTIONS_KEY: &str = "canvas_options";
+/// Where how the simulation is played is kept.
+pub const SIMULATION_KEY: &str = "simulation";
 /// Where the graphics canvases' grid switches are kept.
 pub const GRIDS_KEY: &str = "graphics_grids";
 
@@ -415,6 +419,7 @@ impl BigStarApp {
         let theme = services.load(THEME_KEY).map_or_else(Theme::default, |stored| Theme::parse(&stored));
         let custom_themes = services.load(CUSTOM_THEMES_KEY).map_or_else(Vec::new, |stored| theme::parse_stored_themes(&stored));
         let canvas_options = services.load(CANVAS_OPTIONS_KEY).and_then(|stored| serde_json::from_str(&stored).ok()).unwrap_or_default();
+        let simulation = services.load(SIMULATION_KEY).and_then(|stored| serde_json::from_str(&stored).ok()).unwrap_or_default();
         let grids = services.load(GRIDS_KEY).and_then(|stored| serde_json::from_str(&stored).ok()).unwrap_or_default();
         Self {
             services,
@@ -446,6 +451,7 @@ impl BigStarApp {
             sound_filter: String::new(),
             side: Side::default(),
             canvas_options,
+            simulation,
             grids,
             data_drafts: level_data::Drafts::new(),
             local_rom: false,
@@ -475,6 +481,20 @@ impl BigStarApp {
         session.canvas_options = self.canvas_options;
         for view in session.levels.values_mut() {
             view.options = self.canvas_options;
+        }
+    }
+
+    /// How the simulation is played: handed to a new session, and remembered when it is changed.
+    fn share_simulation_options(&mut self, ctx: &egui::Context) {
+        let Some(session) = &mut self.session else { return };
+        if session.simulation.is_none() {
+            session.simulation_options = self.simulation.clone();
+        } else if session.simulation_options != self.simulation && !ctx.input(|input| input.pointer.any_down()) {
+            // Once a drag is over rather than at each step of it: the desktop writes its settings file.
+            self.simulation = session.simulation_options.clone();
+            if let Ok(stored) = serde_json::to_string(&self.simulation) {
+                self.services.store(SIMULATION_KEY, &stored);
+            }
         }
     }
 
@@ -816,6 +836,17 @@ impl BigStarApp {
         {
             ctx.request_repaint();
         }
+        if let Some(session) = &mut self.session
+            && session.follow_simulation()
+        {
+            ctx.request_repaint();
+        }
+        if let Some(session) = &mut self.session
+            && let Some(simulation) = &mut session.simulation
+        {
+            simulation.upload(ctx);
+            simulation.speak(&*self.services, session.simulation_options.sound);
+        }
         if self.awaiting_theme
             && let Some(picked) = self.services.take_picked_file()
         {
@@ -906,6 +937,7 @@ impl BigStarApp {
         let ctx = ui.ctx().clone();
         self.style(&ctx);
         self.share_canvas_options();
+        self.share_simulation_options(&ctx);
         self.share_grids(&ctx);
         self.logic(&ctx);
         if self.session.is_none() {
@@ -940,6 +972,7 @@ impl BigStarApp {
             self.workspace.show_detached(&ctx, session, &mut self.textures, keyboard);
             self.tools.show(&ctx, session, &mut self.workspace);
             self.builds.windows(&ctx, session);
+            crate::simulation::window(&ctx, session);
         }
         self.preferences_window(&ctx);
         self.about_window(&ctx);
@@ -1060,6 +1093,8 @@ impl BigStarApp {
         let system = self.system;
         let preferences = &mut self.preferences;
         let about = &mut self.about;
+        // Only a host on this machine, the app's own, plays levels.
+        let can_simulate = self.local_rom || self.session.as_ref().is_some_and(|session| session.local_files);
         egui::Panel::top("top").show(ui, |ui| {
             let Some(session) = &mut self.session else { return };
             let actions = &mut self.actions;
@@ -1275,6 +1310,18 @@ impl BigStarApp {
                             .on_hover_text(tr!("app.run_patcher_hint"))
                             .clicked();
                         crate::builds::Builds::variant_selector(ui, session);
+                    }
+                    if can_simulate {
+                        let running = session.simulation.as_ref().map(|simulation| simulation.level);
+                        let simulate = Button::new(tr!("app.simulate"))
+                            .with_icon(icons::PLAY)
+                            .enabled(session.active.is_some())
+                            .selected(running.is_some() && running == session.active)
+                            .show(ui)
+                            .on_hover_text(tr!("app.simulate_hint"));
+                        if simulate.clicked() {
+                            if running == session.active { session.stop_simulation() } else { session.simulate() }
+                        }
                     }
                     ui.separator();
                     let Some(snapshot) = session.level().map(|view| &view.snapshot) else {

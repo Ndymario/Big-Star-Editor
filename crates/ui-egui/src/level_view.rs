@@ -476,6 +476,8 @@ pub struct LevelView {
     placing: bool,
     /// Where the pointer is over the canvas, in level pixels: what the DS screen follows.
     pub hover: Option<Pos2>,
+    /// What the simulation has alive in this area, while it is the one being played.
+    pub live: Option<crate::simulation::Live>,
 }
 
 /// One screen of the DS screen overlay: what the game would show with its camera here.
@@ -560,6 +562,7 @@ impl LevelView {
             release_after_clone: false,
             placing: false,
             hover: None,
+            live: None,
         }
     }
 

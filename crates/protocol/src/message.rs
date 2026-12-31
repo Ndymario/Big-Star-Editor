@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::graphics::{ActorCatalog, ActorDraw, ActorInput, LevelGraphics, ProjectSettings, TextureData, TextureId};
 
 /// Bumped whenever a message changes shape. The host refuses a frontend that disagrees.
-pub const PROTOCOL_VERSION: u32 = 36;
+pub const PROTOCOL_VERSION: u32 = 37;
 
 pub type RequestId = u64;
 
@@ -253,6 +253,19 @@ pub enum Request {
     ExtractRom {
         directory: String,
     },
+    /// Runs the open level, as it is with its unsaved edits, in an emulator on the host, in place of whatever ran
+    /// before. Asked again for the same level it hands the running game what changed, or starts it over if `restart` is
+    /// set. Only the desktop app's own host runs one.
+    Simulate {
+        level: LevelId,
+        restart: bool,
+    },
+    /// The simulation's newest frame, if one came since it was last asked, while the keys in `keys` (`sim_keys`) are
+    /// held down. A simulation nobody asks about for two seconds waits.
+    SimulationFrame {
+        keys: u16,
+    },
+    StopSimulation,
 }
 
 /// The project's NCPatcher configuration file, as far as building is concerned.
@@ -589,7 +602,64 @@ pub enum Response {
         #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
+    Simulation {
+        state: SimulationState,
+        frame: Option<Box<SimulationFrame>>,
+        /// What was heard since it was last asked, at most a quarter of a second: 48000 times a second, left and
+        /// right as little-endian `i16`s.
+        #[serde(with = "serde_bytes")]
+        sound: Vec<u8>,
+    },
     Done,
+}
+
+/// The DS buttons `Request::SimulationFrame` holds down.
+pub mod sim_keys {
+    pub const A: u16 = 1 << 0;
+    pub const SELECT: u16 = 1 << 2;
+    pub const START: u16 = 1 << 3;
+    pub const RIGHT: u16 = 1 << 4;
+    pub const LEFT: u16 = 1 << 5;
+    pub const UP: u16 = 1 << 6;
+    pub const DOWN: u16 = 1 << 7;
+    pub const R: u16 = 1 << 8;
+    pub const L: u16 = 1 << 9;
+    pub const B: u16 = 1 << 1;
+    pub const X: u16 = 1 << 10;
+    pub const Y: u16 = 1 << 11;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SimulationState {
+    #[default]
+    Loading,
+    Running,
+    /// Why it stopped. The next `Simulate` starts it again.
+    Failed(String),
+}
+
+/// The game at one moment. Positions are in the level's pixels.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SimulationFrame {
+    /// The area being played, as `LevelSnapshot::area` names it; `None` between areas.
+    pub area: Option<String>,
+    /// What the game's camera shows: left, top, width and height.
+    pub camera: [f32; 4],
+    pub actors: Vec<SimulatedActor>,
+    /// The top screen, 256 by 192 pixels of RGBA.
+    #[serde(with = "serde_bytes")]
+    pub screen: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SimulatedActor {
+    /// The game's number for this kind of actor, which is not the level's sprite number.
+    pub id: u16,
+    pub position: [f32; 2],
+    /// How far it has moved since it appeared.
+    pub moved: [f32; 2],
+    /// The number and tile position of the level sprite it was made from; `None` for one the game made itself.
+    pub sprite: Option<(u16, u16, u16)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -10,12 +10,14 @@ use bigstar_formats::SoundArchive;
 use bigstar_protocol::{
     ActorCatalog, DirectoryListing, DrawCommand, Event, FileWrite, FilesystemListing, FoundEntity, GraphicsSubject, LayerListing, LevelBytes,
     LevelEdit, LevelId, LevelListing, LevelSnapshot, LevelSounds, LogLevel, ProjectData, ProjectInfo, ProjectMode, ProjectSettings, ProjectSummary,
-    ROM_CHUNK_BYTES, RecoverableLevel, Request, RequestId, Response, ResponseResult, TextureData, TextureId, TilesetResources,
+    ROM_CHUNK_BYTES, RecoverableLevel, Request, RequestId, Response, ResponseResult, SimulationFrame, SimulationState, TextureData, TextureId,
+    TilesetResources,
 };
 use bigstar_protocol::{BuildConfigKind, BuildDiagnostic, BuildEvent, BuildOutcome, DiagnosticLevel};
 
 use crate::i18n::tr;
 use crate::level_view::{ActorIndex, ActorKey, CanvasOptions, LevelView};
+use crate::simulation::Simulation;
 use crate::sounds::ARCHIVES;
 
 /// What a request in flight was for, so its response lands in the right place.
@@ -72,6 +74,8 @@ enum Pending {
     BuildConfig,
     Migrate,
     Build,
+    Simulate,
+    SimulationFrame,
     /// A request whose answer is only `Done`; what it did, the host logs.
     Quiet,
 }
@@ -250,6 +254,11 @@ pub struct Session {
     /// A level's tilesets and backgrounds as files, once asked for.
     pub tileset_resources: Option<TilesetResources>,
     pub build: BuildState,
+    /// The level the host is playing, while it plays one.
+    pub simulation: Option<Simulation>,
+    pub simulation_options: crate::simulation::Options,
+    /// The area a warp led the simulation to, for the workspace to bring forward.
+    pub warped_to: Option<String>,
     /// The project's NCPatcher configuration, once asked for before a build.
     pub build_config: Option<BuildConfigKind>,
     /// A legacy configuration was converted; the build it was converted for can start.
@@ -327,6 +336,9 @@ impl Session {
             project_epoch: 0,
             tileset_resources: None,
             build: BuildState::default(),
+            simulation: None,
+            simulation_options: Default::default(),
+            warped_to: None,
             build_config: None,
             migrated: false,
             log: Vec::new(),
@@ -553,11 +565,97 @@ impl Session {
     /// Leaves a level. The host keeps the session (and its unsaved edits) only until this arrives, so a dirty level
     /// is closed only on the person's say-so; the caller asks first.
     pub fn close_level(&mut self, level: LevelId) {
+        if self.simulation.as_ref().is_some_and(|simulation| simulation.level == level) {
+            self.stop_simulation();
+        }
         if self.levels.remove(&level).is_some() {
             self.request(Request::CloseLevel { level }, Pending::CloseLevel);
         }
         if self.active == Some(level) {
             self.active = None;
+        }
+    }
+
+    /// Has the host play the active document as it is, unsaved edits included.
+    pub fn simulate(&mut self) {
+        if let Some(level) = self.active
+            && let Some(view) = self.levels.get(&level)
+        {
+            self.simulation = Some(Simulation::new(level, view.snapshot.area.clone(), self.revisions_beside(level)));
+            self.request(Request::Simulate { level, restart: true }, Pending::Simulate);
+        }
+    }
+
+    pub fn stop_simulation(&mut self) {
+        if self.simulation.take().is_some() {
+            self.levels.values_mut().for_each(|view| view.live = None);
+            self.request(Request::StopSimulation, Pending::Quiet);
+        }
+    }
+
+    pub fn restart_simulation(&mut self) {
+        self.start_simulation_again(true);
+    }
+
+    fn start_simulation_again(&mut self, restart: bool) {
+        let Some(level) = self.simulation.as_ref().map(|simulation| simulation.level) else { return };
+        let revisions = self.revisions_beside(level);
+        if let Some(simulation) = &mut self.simulation {
+            simulation.started = revisions;
+            // An edit goes into the running game, which plays on.
+            if restart || simulation.state != SimulationState::Running {
+                simulation.state = SimulationState::Loading;
+            }
+        }
+        self.request(Request::Simulate { level, restart }, Pending::Simulate);
+    }
+
+    /// Per-frame work of a simulation: the next frame asked for, and the game given the edits since the last. Whether it
+    /// wants to be called again without anything else happening.
+    pub fn follow_simulation(&mut self) -> bool {
+        let Some(level) = self.simulation.as_ref().map(|simulation| simulation.level) else { return false };
+        let revisions = self.revisions_beside(level);
+        let busy = self.busy();
+        let Some(simulation) = &self.simulation else { return false };
+        let keys = simulation.keys;
+        let outdated = revisions != simulation.started;
+        let failed = matches!(simulation.state, SimulationState::Failed(_));
+        if outdated && !busy {
+            self.start_simulation_again(false);
+        } else if !failed && !self.pending.values().any(|kind| *kind == Pending::SimulationFrame) {
+            self.request(Request::SimulationFrame { keys }, Pending::SimulationFrame);
+        }
+        outdated || !failed
+    }
+
+    /// The revisions of the open areas of the game level `level` is an area of: a pipe can lead to any of them.
+    fn revisions_beside(&self, level: LevelId) -> Vec<(LevelId, u64)> {
+        let course = |id: &LevelId| self.levels.get(id).and_then(|view| view.snapshot.area.rsplit_once('_')).map(|(course, _)| course);
+        let wanted = course(&level);
+        self.levels.iter().filter(|(id, _)| **id == level || course(id) == wanted).map(|(&id, view)| (id, view.snapshot.revision)).collect()
+    }
+
+    fn take_simulation(&mut self, state: SimulationState, frame: Option<SimulationFrame>, sound: &[u8]) {
+        let Some(simulation) = &mut self.simulation else { return };
+        // An answer from before the game was started again says nothing about this start.
+        if simulation.state == SimulationState::Loading && self.pending.values().any(|kind| *kind == Pending::Simulate) {
+            return;
+        }
+        simulation.state = state;
+        simulation.hear(sound, self.simulation_options.volume);
+        let Some(frame) = frame else { return };
+        let (area, live) = simulation.take(frame);
+        // Between areas nothing is alive and the camera is nowhere. It stays where it was, for a screen pinned there.
+        if area.is_none() {
+            self.levels.values_mut().filter_map(|view| view.live.as_mut()).for_each(|live| live.actors.clear());
+            return;
+        }
+        if self.simulation_options.follow && simulation.shown != area {
+            simulation.shown = area.clone();
+            self.warped_to = area.clone();
+        }
+        for view in self.levels.values_mut() {
+            view.live = (Some(&view.snapshot.area) == area.as_ref()).then(|| live.clone());
         }
     }
 
@@ -873,6 +971,13 @@ impl Session {
                     self.log_line(LogLevel::Warning, tr!("session.log.world_map_file", message = error.message));
                     return;
                 }
+                if kind == Pending::Simulate {
+                    self.stop_simulation();
+                }
+                // Asked for just before the simulation went away.
+                if kind == Pending::SimulationFrame {
+                    return;
+                }
                 // The pieces after one the host refused are refused too; one notice is enough.
                 if kind == Pending::Upload && self.upload.take().is_none() {
                     return;
@@ -1015,7 +1120,10 @@ impl Session {
             (Pending::TilesetResources, Response::TilesetResources(resources)) => self.tileset_resources = Some(*resources),
             (Pending::BuildConfig, Response::BuildConfig(kind)) => self.build_config = Some(kind),
             (Pending::Migrate, Response::Done) => self.migrated = true,
-            (Pending::Quiet | Pending::Build, Response::Done) => {}
+            (Pending::Quiet | Pending::Build | Pending::Simulate, Response::Done) => {}
+            (Pending::SimulationFrame, Response::Simulation { state, frame, sound }) => {
+                self.take_simulation(state, frame.map(|frame| *frame), &sound)
+            }
             (Pending::Settings, Response::Settings(settings)) => {
                 // A project that cannot be built until it has a clean ROM asks for one when it opens.
                 if settings.clean_rom_problem.is_some() && !self.clean_rom_asked {
@@ -1098,6 +1206,9 @@ impl Session {
             if self.active == Some(old) {
                 self.active = Some(level);
             }
+            if let Some(simulation) = self.simulation.as_mut().filter(|simulation| simulation.level == old) {
+                simulation.level = level;
+            }
             self.request(Request::LevelGraphics { level }, Pending::LevelGraphics(level));
         }
         match self.levels.get_mut(&level) {
@@ -1163,6 +1274,7 @@ impl Session {
         self.world_maps_imported = None;
         self.world_maps_grown = false;
         self.world_maps_more = None;
+        self.stop_simulation();
         self.undownloaded = false;
         self.downloading = None;
         self.level_list = LevelListing::default();

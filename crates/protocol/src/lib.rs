@@ -19,7 +19,8 @@ pub use message::{
     DirectoryListing, EditOutcome, EntryKey, Event, FileEntry, FileIcon, FileStatus, FileWrite, FilesystemListing, FoundEntity, GraphicsSubject,
     LayerListEntry, LayerListing, LevelBytes, LevelEdit, LevelGroup, LevelId, LevelListing, LevelSnapshot, LevelSounds, LevelSummary, LogLevel,
     Map16Overlay, ModuleChoice, ObjectBankOverlays, PROTOCOL_VERSION, ProjectData, ProjectInfo, ProjectMode, ProjectSummary, ROM_CHUNK_BYTES,
-    RecoverableLevel, Request, RequestId, ResourceBytes, Response, ResponseResult, ServerFrame, TilemapSlot, TilesetResources, TilesetSlot,
+    RecoverableLevel, Request, RequestId, ResourceBytes, Response, ResponseResult, ServerFrame, SimulatedActor, SimulationFrame, SimulationState,
+    TilemapSlot, TilesetResources, TilesetSlot, sim_keys,
 };
 pub use service::Service;
 pub use wire::{decode_client_frame, decode_server_frame, encode_client_frame, encode_server_frame};

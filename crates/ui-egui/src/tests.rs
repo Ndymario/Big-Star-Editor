@@ -3940,3 +3940,88 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     assert!(spot(&harness, 100).x - spot(&harness, 0).x > apart);
     assert!((spot(&harness, 0) - (at + Vec2::new(30.0, -20.0))).length() < 0.01);
 }
+
+/// Simulate is offered only where the host is this app's own, puts what is alive on the level it plays, is given
+/// an edit as it plays, and ends with the document.
+#[test]
+fn a_simulated_level_shows_what_is_alive_until_it_is_closed() {
+    let mut harness = canvas_on(DemoConnection::new(), Vec2::new(1500.0, 800.0));
+    assert!(harness.query_by_label("Simulate").is_none(), "a host elsewhere plays nothing");
+    harness.state_mut().session_mut().unwrap().local_files = true;
+    harness.run();
+    harness.get_by_label("Simulate").click();
+    // It repaints for as long as it plays, so the frames are counted out.
+    harness.run_steps(6);
+    harness.get_by_label("Game screen");
+    let live = view(&harness).live.clone().expect("the open level is the one played");
+    let first = view(&harness).snapshot.course.sprites[0].clone();
+    assert_eq!(live.actors[0].sprite, Some((first.id, first.x, first.y)));
+
+    let session = harness.state_mut().session_mut().unwrap();
+    let started = session.simulation.as_ref().unwrap().started.clone();
+    let edit = {
+        let view = session.level_mut().unwrap();
+        view.selection.push(Item::new(Kind::Sprite, 0));
+        view.move_edit(Vec2::new(16.0, 0.0)).unwrap()
+    };
+    session.edit(edit);
+    harness.run_steps(6);
+    let session = harness.state_mut().session_mut().unwrap();
+    let simulation = session.simulation.as_ref().unwrap();
+    assert_ne!(simulation.started, started, "given the edit");
+    assert_eq!(simulation.state, bigstar_protocol::SimulationState::Running, "and never stopped for it");
+
+    // Pinned, the screen is where the camera is in the level, which keeps it in the middle while it is played.
+    harness.get_by_label("Pin to level").click();
+    harness.run_steps(6);
+    let level = view(&harness);
+    let screen = harness.get_by_label("Game screen").rect();
+    let camera = level.live.as_ref().unwrap().camera_rect();
+    assert_eq!(level.zoom, crate::simulation::SCALE, "a fitted level comes closer");
+    assert!((screen.center() - level.canvas.center()).length() < 1.0, "{screen} in {}", level.canvas);
+    assert!((screen.size() - camera.size() * level.zoom).length() < 1.0);
+    // A click elsewhere is an edit's: the level stays where the person takes it, until the game is gone back to.
+    let aside = level.canvas.left_bottom() + Vec2::new(20.0, -20.0);
+    harness.hover_at(aside);
+    harness.drag_at(aside);
+    harness.drop_at(aside);
+    harness.run_steps(3);
+    harness.state_mut().session_mut().unwrap().level_mut().unwrap().pan.x += 500.0;
+    harness.run_steps(3);
+    let aside = harness.get_by_label("Game screen").rect();
+    assert!(aside.center().x < screen.center().x - 500.0, "{aside} was {screen}");
+    harness.get_by_label("Go to the game").click();
+    harness.run_steps(4);
+    assert!((harness.get_by_label("Game screen").rect().center() - screen.center()).length() < 1.0);
+    harness.get_by_label("Pin to level").click();
+    harness.run_steps(3);
+    assert!(!harness.state_mut().session_mut().unwrap().simulation_options.pinned);
+    // A key is chosen by pressing it, arrows included, and does nothing else.
+    let count = view(&harness).snapshot.course.sprites.len();
+    harness.get_by_label("Controls").click();
+    harness.run_steps(3);
+    harness.get_by_label("Z").click();
+    harness.run_steps(3);
+    harness.get_by_label("Press a key");
+    harness.key_press(egui::Key::Delete);
+    harness.run_steps(3);
+    assert_eq!(harness.state().session().unwrap().simulation_options.keys[4], "Delete");
+    assert_eq!(view(&harness).snapshot.course.sprites.len(), count);
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    // The next area the game is in comes forward once, however it was left.
+    let session = harness.state_mut().session_mut().unwrap();
+    session.simulation_options.follow = true;
+    session.simulation.as_mut().unwrap().shown = Some("elsewhere".into());
+    harness.run_steps(4);
+    let session = harness.state_mut().session_mut().unwrap();
+    assert_eq!(session.simulation.as_ref().unwrap().shown, Some(session.level().unwrap().snapshot.area.clone()));
+    assert_eq!(session.warped_to, None, "the workspace took it");
+    harness.get_by_label("Game screen");
+
+    let session = harness.state_mut().session_mut().unwrap();
+    let level = session.active.unwrap();
+    session.close_level(level);
+    assert!(session.simulation.is_none());
+    harness.run();
+}

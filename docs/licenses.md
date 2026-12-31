@@ -31,6 +31,7 @@ Nitro Studio 2 has no license file. Its use here rests on Gota7's permission to 
 
 The hardware's own behaviour (the mixer's rate, timers, channel volume and ADPCM) is as [GBATEK](https://problemkaputt.de/gbatek.htm) describes it. The archive writer (`sound_edit.rs`), the MIDI file reader and writer (`midi.rs`), the WAV reader, resampler and ADPCM encoder (`wav.rs`) and the count of the game's sound memory (`sound_memory.rs`) are this repository's own; the sizes and the loading order in the last were found by reading a decompilation of the game, from which no code is copied. No sound, sequence, bank or sample of the game's is in this repository: `crates/ui-egui/assets/demo/demo.sdat` is made by a test in `crates/formats/src/sound_tests.rs` from tones computed there.
 
+
 The desktop app reaches the speakers through [cpal](https://github.com/RustAudio/cpal), under Apache-2.0.
 
 ## NCPatcher
@@ -54,6 +55,12 @@ The writer for a world's `move` file (`crates/formats/src/nsbca.rs`) is Big Star
 ## Goombatlas
 
 [Goombatlas](https://github.com/RicBent/Goombatlas) by RicBent is the older world map tool for the game, under the GNU GPL version 3. The world map editor reads maps that were made with it out of a ROM. Its source was read to learn the form of what it exports (which lists it writes, how each ends, and which words of the game's table it replaces); none of its code is used, and the reader is Big Star Editor's own.
+
+## melonDS
+
+`bigstar-sim` (`simulator/`) links the core of melonDS, GPL-3.0-or-later, from <https://github.com/melonDS-emu/melonDS> at commit `8fa251f40ef40db3987bc4c5786e78ad9e5db294`. Its source is not vendored: CMake downloads that commit and checks its hash. It is there because playing a level takes an emulator; it is updated by hand, by changing the commit and hash and simulating a few levels again. The game addresses in `simulator/main.cpp` were found with the help of the nsmbds decompilation, which names no license, so nothing of its code is copied here.
+
+The core has a replacement DS BIOS built in, copyright 2013 Gilead Kutnick, under the two-clause BSD license; a package that carries `bigstar-sim` must carry its notice (`freebios/drastic_bios_readme.txt` in melonDS's source) too.
 
 ## Nintendo ROM data and SDK content
 
