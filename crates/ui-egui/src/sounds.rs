@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bigstar_formats::{
-    SOUND_TRACKS, SequenceSettings, SoundArchive, SoundEnding, SoundId, SoundPlayback, SoundTimeline, WaveInfo, parse_sample, sound_seconds,
-    wave_infos, wave_rate,
+    Bank, SOUND_TRACKS, SequenceSettings, SoundArchive, SoundEnding, SoundId, SoundPlayback, SoundTimeline, TrackInstrument, WaveInfo, parse_sample,
+    sound_seconds, wave_infos, wave_rate,
 };
 use egui::{RichText, Ui, vec2};
 
@@ -17,8 +17,8 @@ use crate::icons;
 use crate::services::{Services, SoundOutput};
 use crate::session::Session;
 use crate::sound_edits::{ArchiveDoc, Import, ImportChoice, MemoryReport, bytes, encoding_name};
-use crate::sound_midi::{MidiImport, export_midi};
-use crate::sound_notes::NoteEditor;
+use crate::sound_midi::{MidiImport, export_midi, instrument_choices, read_bank};
+use crate::sound_notes::{NoteAction, NoteEditor};
 use crate::theme::Tokens;
 
 /// The game's sound archives: its own, and the one of its minigames.
@@ -201,6 +201,8 @@ struct SoundDoc {
     solo: u16,
     repeat: bool,
     notes: NoteEditor,
+    /// The bank it plays from, and what its instruments are.
+    bank: Option<(Bank, Vec<(u32, String)>)>,
     /// What the MIDI file just written leaves out.
     left_out: Option<String>,
     /// Why nothing is heard, when the device says so.
@@ -220,6 +222,7 @@ impl SoundDoc {
             solo: 0,
             repeat: true,
             notes: NoteEditor::default(),
+            bank: None,
             left_out: None,
             problem: None,
         };
@@ -243,6 +246,11 @@ impl SoundDoc {
         if let (Ok(song), None) = (&song, &self.sample) {
             self.notes.load(song.clone(), archive.notes_shared_with(self.sound.id));
         }
+        self.bank = self.settings.and_then(|settings| {
+            let bank = read_bank(&archive, settings.bank).ok()?;
+            let choices = instrument_choices(&archive, settings.bank, &bank);
+            Some((bank, choices))
+        });
         self.archive = archive;
         self.playing = song.map(|song| {
             let mut playback = SoundPlayback::new(Arc::new(song));
@@ -373,7 +381,8 @@ impl SoundPlayer {
     }
 
     pub fn close(&mut self) {
-        (self.doc, self.output, self.import, self.refused, self.memory) = (None, None, None, None, None);
+        self.stop();
+        (self.doc, self.import, self.refused, self.memory) = (None, None, None, None);
         (self.asking_close, self.awaiting_file) = (false, false);
     }
 
@@ -386,7 +395,7 @@ impl SoundPlayer {
     /// Shows a sound, and plays it when asked to or when the one before it was playing.
     pub fn act(&mut self, services: &dyn Services, action: SoundAction) {
         let (sound, play) = match action {
-            SoundAction::Open(sound) => (sound, self.output.is_some()),
+            SoundAction::Open(sound) => (sound, self.playing()),
             SoundAction::Play(sound) => (sound, true),
         };
         if self.open() != Some(sound) {
@@ -502,7 +511,8 @@ impl SoundPlayer {
                     ui.add_space(8.0);
                     let playing = self.output.is_some();
                     // A file being tried is not the sound that would be edited.
-                    if doc.sample.is_none() && self.import.is_none() {
+                    let editable = doc.sample.is_none() && self.import.is_none();
+                    if editable {
                         let looped = doc.notes.looped();
                         let at = doc.with(|playing| playing.playback.tick(looped)).unwrap_or(0);
                         let (asked, seek) = doc.notes.ui(ui, at, playing);
@@ -515,13 +525,13 @@ impl SoundPlayer {
                     if doc.sample.is_some() {
                         replace = facts(ui, doc, &mut settings);
                     // Side by side where there is room: a song can use all sixteen tracks, and would push the rest down.
-                    } else if ui.available_width() > 860.0 {
+                    } else if ui.available_width() > 1000.0 {
                         ui.columns_const(|[left, right]| {
-                            tracks(left, doc, timeline, playing);
+                            noted = tracks(left, doc, timeline, playing, editable).or(noted.take());
                             facts(right, doc, &mut settings);
                         });
                     } else {
-                        tracks(ui, doc, timeline, playing);
+                        noted = tracks(ui, doc, timeline, playing, editable).or(noted.take());
                         ui.add_space(8.0);
                         facts(ui, doc, &mut settings);
                     }
@@ -699,17 +709,35 @@ fn transport(
     replace
 }
 
-/// A line for each track the sound uses: how loud it is now, and whether it is heard.
-fn tracks(ui: &mut Ui, doc: &mut SoundDoc, timeline: SoundTimeline, playing: bool) {
+/// A line for each track the sound uses: how loud it is now, whether it is heard, and what plays it. The answer is the
+/// instrument chosen for one.
+fn tracks(ui: &mut Ui, doc: &mut SoundDoc, timeline: SoundTimeline, playing: bool, editable: bool) -> Option<NoteAction> {
+    let mut action = None;
+    // One that a new instrument has silenced is still there to be given another.
+    let used = doc.notes.instruments().iter().fold(timeline.tracks, |used, instrument| used | 1 << instrument.track);
     let levels = doc.with(|playing| playing.playback.levels()).filter(|_| playing).unwrap_or([0.0; SOUND_TRACKS]);
     let (muted, solo) = (&mut doc.muted, &mut doc.solo);
     controls::section(ui, tr!("sounds.tracks"), |ui| {
-        egui::Grid::new("sound-tracks").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
-            for (track, level) in levels.iter().enumerate().filter(|(track, _)| timeline.tracks & (1 << track) != 0) {
+        let t = Tokens::get(ui.ctx());
+        // Under the rest of its row where there is no room beside it.
+        let narrow = ui.available_width() < 430.0;
+        for (track, level) in levels.iter().enumerate().filter(|(track, _)| used & (1 << track) != 0) {
+            let mut instruments = |ui: &mut Ui| {
+                // A file being tried has pickers of its own.
+                let Some(bank) = doc.bank.as_ref().filter(|_| editable) else { return };
+                for (at, instrument) in doc.notes.instruments().iter().filter(|instrument| instrument.track == track).enumerate() {
+                    if let Some(to) = instrument_row(ui, bank, instrument, at) {
+                        action = Some(doc.notes.choosing(track, instrument.number, to));
+                    }
+                }
+            };
+            ui.horizontal(|ui| {
                 let bit = 1u16 << track;
                 let heard = if *solo == 0 { *muted & bit == 0 } else { *solo & bit != 0 };
-                let name = tr!("sounds.track", number = track + 1);
-                ui.add_enabled_ui(heard, |ui| ui.label(&name));
+                ui.allocate_ui_with_layout(vec2(56.0, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(56.0);
+                    ui.add_enabled_ui(heard, |ui| ui.label(tr!("sounds.track", number = track + 1)));
+                });
                 let (mute, only) = (tr!("sounds.mute_track", number = track + 1), tr!("sounds.solo_track", number = track + 1));
                 if Button::new(tr!("sounds.mute")).small().name(&mute).selected(*muted & bit != 0).show(ui).clicked() {
                     *muted ^= bit;
@@ -717,16 +745,44 @@ fn tracks(ui: &mut Ui, doc: &mut SoundDoc, timeline: SoundTimeline, playing: boo
                 if Button::new(tr!("sounds.solo")).small().name(&only).selected(*solo & bit != 0).show(ui).clicked() {
                     *solo ^= bit;
                 }
-                let t = Tokens::get(ui.ctx());
-                let (rect, _) = ui.allocate_exact_size(vec2(160.0, 6.0), egui::Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(vec2(60.0, 6.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 3.0, t.border);
                 let mut bar = rect;
                 bar.set_width(rect.width() * level.sqrt().min(1.0));
                 ui.painter().rect_filled(bar, 3.0, t.primary);
-                ui.end_row();
+                if !narrow {
+                    ui.vertical(&mut instruments);
+                }
+            });
+            if narrow {
+                ui.indent(("sound-track", track), &mut instruments);
             }
-        });
+        }
     });
+    action
+}
+
+/// One of the instruments a track plays; the answer is the one chosen in its place.
+fn instrument_row(ui: &mut Ui, (bank, choices): &(Bank, Vec<(u32, String)>), instrument: &TrackInstrument, at: usize) -> Option<u32> {
+    let width = ui.available_width().clamp(120.0, 260.0);
+    let picker = controls::filtered_choice(("sound-instrument", instrument.track, at), choices, tr!("sounds.midi.filter")).width(width);
+    let shown = ui.add_enabled_ui(!instrument.fixed, |ui| picker.show(ui, Some(instrument.number.into())));
+    let picked = shown.inner;
+    let notes: usize = instrument.keys.values().sum();
+    let plays = tr!("sounds.midi.notes", count = notes);
+    shown.response.on_hover_text(if instrument.fixed { format!("{plays}\n{}", tr!("sounds.instrument.fixed")) } else { plays });
+    let voiced = |key: u8| usize::try_from(instrument.number).is_ok_and(|number| bank.voice(number, key).is_some());
+    let silent: usize = instrument.keys.iter().filter(|(key, _)| !voiced(**key)).map(|(_, count)| count).sum();
+    if !choices.iter().any(|(number, _)| *number == instrument.number) {
+        controls::warning_text(ui, tr!("sounds.midi.missing"));
+    } else if silent > 0 {
+        controls::warning_text(ui, tr!("sounds.midi.some_silent", count = silent));
+    }
+    if !instrument.shared.is_empty() {
+        let list: Vec<String> = instrument.shared.iter().map(|track| (track + 1).to_string()).collect();
+        ui.weak(tr!("sounds.instrument.shared", list = list.join(", "))).on_hover_text(tr!("sounds.instrument.shared_hint"));
+    }
+    picked
 }
 
 /// What the archive says about the sound, and the settings that can be changed. A change goes in `changed`; the answer

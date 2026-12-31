@@ -800,6 +800,70 @@ fn a_note_is_edited_in_the_commands_there_are() {
     assert!(tally[0] > 0 && tally[1] > 0);
 }
 
+/// Each track's instruments are changed for another: its notes play that, with those of the tracks it is said to share
+/// with, and all else stays. The answer is how many could be, how many of them share, and how many could not.
+fn instruments_change_alone(archive: &SoundArchive, id: SoundId, tally: &mut [usize; 3]) {
+    type Voices = Vec<(usize, u32, std::collections::BTreeMap<u8, usize>)>;
+    let voices = |view: &SequenceNotes| -> Voices { view.instruments.iter().map(|one| (one.track, one.number, one.keys.clone())).collect() };
+    let was = archive.song(id).unwrap().notes();
+    for instrument in was.instruments.iter().filter(|instrument| !instrument.fixed) {
+        let (track, from) = (instrument.track, instrument.number);
+        // One of two bytes, which moves what comes after.
+        let to = 200 + was.instruments.iter().map(|other| other.number).max().unwrap();
+        let Ok(edited) = edit(archive, id, &[SequenceEdit::Instrument { track, from, to }]) else {
+            tally[2] += 1;
+            continue;
+        };
+        tally[0] += 1;
+        tally[1] += usize::from(!instrument.shared.is_empty());
+        let got = edited.song(id).unwrap().notes();
+        for (was, got) in voices(&was).iter().zip(voices(&got)).filter(|(was, _)| was.0 != track && !instrument.shared.contains(&was.0)) {
+            assert_eq!((was.0, was.1), (got.0, got.1), "{id:?} {track} {from}");
+        }
+        assert!(got.instruments.iter().all(|other| (other.track, other.number) != (track, from)), "{id:?} {track} {from}");
+        // How long a sample is decides when the rest comes, where a note lasts as long as that.
+        if was.notes.iter().all(|note| !note.fixed) {
+            let plain = |view: &SequenceNotes| view.notes.iter().map(|note| (note.track, note.start, note.length, note.key)).collect::<Vec<_>>();
+            assert!(plain(&got) == plain(&was) && got.bahs.len() == was.bahs.len(), "{id:?} {track} {from}");
+            let mut wanted = voices(&was);
+            wanted.iter_mut().filter(|other| (other.0, other.1) == (track, from)).for_each(|other| other.1 = to);
+            if instrument.shared.is_empty() {
+                assert!(voices(&got) == wanted, "{id:?} {track} {from}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_track_takes_another_instrument() {
+    let archive = parse_sound_archive(demo()).unwrap();
+    let mut tally = [0; 3];
+    archive.sounds().into_iter().for_each(|id| instruments_change_alone(&archive, id, &mut tally));
+    assert!(tally[0] > 0 && tally[2] == 0, "{tally:?}");
+}
+
+#[test]
+fn a_real_roms_tracks_take_other_instruments() {
+    let Some(archives) = real_archives() else { return };
+    let tallies = std::thread::scope(|scope| {
+        let hands: Vec<_> = archives
+            .iter()
+            .flat_map(|(_, archive)| (0..8).map(move |part| (archive, part)))
+            .map(|(archive, part)| {
+                scope.spawn(move || {
+                    let mut tally = [0; 3];
+                    let ids = archive.sounds().into_iter().skip(part).step_by(8);
+                    ids.for_each(|id| instruments_change_alone(archive, id, &mut tally));
+                    tally
+                })
+            })
+            .collect();
+        hands.into_iter().map(|hand| hand.join().unwrap()).fold([0; 3], |all, part| [all[0] + part[0], all[1] + part[1], all[2] + part[2]])
+    });
+    // The two left play a passage with the instrument they started on and with another.
+    assert_eq!(tallies, [2109, 335, 2]);
+}
+
 /// The other sounds of a set stay as they were, but for those said to share the notes.
 fn the_rest_of_its_set_stays(archive: &SoundArchive, id: SoundId) {
     let SoundId::Effect { set, index } = id else { return };

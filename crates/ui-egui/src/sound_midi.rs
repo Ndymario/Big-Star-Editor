@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bigstar_formats::{
     Bank, Instrument, MidiChoice, MidiLoss, MidiProblem, MidiSong, SEQUENCE_BEAT, SoundArchive, SoundEdits, SoundEnding, SoundId, SoundPlayback,
-    SoundTimeline, parse_bank, parse_midi_song,
+    SoundTimeline, Voice, VoiceKind, parse_bank, parse_midi_song,
 };
 use egui::Ui;
 
@@ -84,9 +84,37 @@ pub struct MidiImport {
     made: Result<(SoundEdits, Arc<SoundArchive>), String>,
 }
 
-fn read_bank(archive: &SoundArchive, bank: u16) -> Result<Bank, String> {
+pub fn read_bank(archive: &SoundArchive, bank: u16) -> Result<Bank, String> {
     let info = archive.banks.get(usize::from(bank)).and_then(Option::as_ref).ok_or(tr!("sounds.missing"))?;
     archive.file(info.file).and_then(parse_bank).map_err(|error| error.message)
+}
+
+/// What each instrument of a bank is, for a list to pick from.
+pub fn instrument_choices(archive: &SoundArchive, bank: u16, voices: &Bank) -> Vec<(u32, String)> {
+    let waves = archive.banks.get(usize::from(bank)).and_then(Option::as_ref).map(|bank| bank.wave_archives);
+    let single = |voice: &Voice| match voice.kind {
+        VoiceKind::Psg => tr!("sounds.midi.instrument_square").to_owned(),
+        VoiceKind::Noise => tr!("sounds.midi.instrument_noise").to_owned(),
+        _ => {
+            let waves = waves.and_then(|waves| *waves.get(usize::from(voice.archive))?);
+            match waves.and_then(|waves| archive.wave_archives.get(usize::from(waves))?.as_ref()) {
+                Some(waves) => tr!("sounds.sample_of", number = voice.wave, archive = waves.name),
+                None => tr!("sounds.midi.instrument").to_owned(),
+            }
+        }
+    };
+    let kinds = voices.instruments.iter().enumerate().filter_map(|(number, instrument)| {
+        let kind = match instrument {
+            Instrument::Empty => return None,
+            Instrument::Single(voice) => single(voice),
+            Instrument::Split(_) => tr!("sounds.midi.instrument_split").to_owned(),
+            Instrument::Drums { low, voices } => {
+                tr!("sounds.midi.instrument_drums", low, high = usize::from(*low) + voices.len().saturating_sub(1))
+            }
+        };
+        Some((number as u32, kind))
+    });
+    kinds.collect()
 }
 
 impl MidiImport {
@@ -191,18 +219,7 @@ impl MidiImport {
             (self.bank, self.instruments, self.voices) = (bank as u16, self.song.instruments(&voices), voices);
         }
         ui.end_row();
-        let kinds = self.voices.instruments.iter().enumerate().filter_map(|(number, instrument)| {
-            let kind = match instrument {
-                Instrument::Empty => return None,
-                Instrument::Single(_) => tr!("sounds.midi.instrument").to_owned(),
-                Instrument::Split(_) => tr!("sounds.midi.instrument_split").to_owned(),
-                Instrument::Drums { low, voices } => {
-                    tr!("sounds.midi.instrument_drums", low, high = usize::from(*low) + voices.len().saturating_sub(1))
-                }
-            };
-            Some((number as u32, kind))
-        });
-        let kinds: Vec<(u32, String)> = kinds.collect();
+        let kinds = instrument_choices(&doc.current, self.bank, &self.voices);
         for (at, (program, instrument)) in self.song.programs.iter().zip(&mut self.instruments).enumerate() {
             if program.keys.is_empty() {
                 continue;
