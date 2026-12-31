@@ -214,6 +214,8 @@ pub struct WorldMapView {
     /// Whether the song is not heard; it still times the scenery.
     pub muted: bool,
     music: Option<Music>,
+    /// Whether the song was heard as the map was last drawn, until the app has seen it: a map not drawn is silent.
+    heard: bool,
     /// The world whose song could not be played, so that it is not tried again, and whether that has been said since
     /// Play was pressed: it is said once.
     silent: Option<usize>,
@@ -691,6 +693,7 @@ impl Default for WorldMapView {
             started: false,
             muted: false,
             music: None,
+            heard: false,
             silent: None,
             told: false,
             sway: None,
@@ -796,6 +799,15 @@ impl WorldMapView {
         std::mem::take(&mut self.started)
     }
 
+    pub fn take_heard(&mut self) -> bool {
+        std::mem::take(&mut self.heard)
+    }
+
+    /// Lets go of the song, which does not come back until Play is pressed.
+    pub fn quiet(&mut self) {
+        (self.armed, self.music, self.heard) = (false, None, false);
+    }
+
     /// Keeps the song of the world shown playing while its map plays, from `archive`, the game's sounds once they
     /// are here, or why they cannot be read. `song` is the one the game's own list gives the world. Nothing is
     /// played while `other` sound of the app is heard, nor again after it until Play is pressed. Returns what to
@@ -812,6 +824,7 @@ impl WorldMapView {
             (self.music, self.silent, self.told) = (None, None, false);
             return None;
         }
+        self.heard = self.music.is_some() && !self.muted;
         if self.music.as_ref().is_some_and(|music| music.world == self.world) || self.silent == Some(self.world) {
             return None;
         }

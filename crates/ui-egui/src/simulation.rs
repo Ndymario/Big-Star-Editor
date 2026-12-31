@@ -114,11 +114,13 @@ pub struct Simulation {
     pub shown: Option<String>,
     heard: Heard,
     /// The speakers, or why they do not play. `None` while the sound is off.
-    speakers: Option<Result<Box<dyn SoundOutput>, String>>,
+    pub speakers: Option<Result<Box<dyn SoundOutput>, String>>,
     /// The screen has yet to be given the keyboard.
     fresh: bool,
     /// The screen has the keyboard.
     pub playing: bool,
+    /// Started, or its sound turned on, since the app last looked: what else is playing then stops for it.
+    pub claims_speakers: bool,
     /// A level drew the screen this frame, so the window need not.
     pub in_level: bool,
 }
@@ -152,6 +154,7 @@ impl Simulation {
             speakers: None,
             fresh: true,
             playing: false,
+            claims_speakers: true,
             in_level: false,
         }
     }
@@ -335,7 +338,9 @@ pub fn window(ctx: &egui::Context, session: &mut Session) {
             options.pinned ^= pin;
             let follow = Button::new(tr!("simulation.follow")).small().selected(options.follow).show(ui);
             options.follow ^= follow.on_hover_text(tr!("simulation.follow_hint")).clicked();
-            options.sound ^= Button::new(tr!("simulation.sound")).small().selected(options.sound).show(ui).clicked();
+            let sound = Button::new(tr!("simulation.sound")).small().selected(options.sound).show(ui).clicked();
+            options.sound ^= sound;
+            simulation.claims_speakers |= sound;
             let keys = Button::new(tr!("simulation.controls")).small().show(ui);
             controls::popover(&keys, |ui| key_menu(ui, options));
             // The level may have been scrolled away from the game, which then cannot be clicked.

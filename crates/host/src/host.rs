@@ -36,6 +36,7 @@ mod virtual_rom;
 mod world_map;
 
 use rom::Backing;
+pub use simulation::available as simulator_available;
 pub use virtual_rom::unmount_all as unmount_virtual_roms;
 
 /// What a host needs besides its root: where the shipped actor, tile and background scripts are, and which NCPatcher to ask.

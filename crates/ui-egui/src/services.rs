@@ -121,6 +121,11 @@ pub trait Services {
         Err(tr!("services.this_build_cannot_play_sound").to_owned())
     }
 
+    /// Whether the app's own host has the simulator to play levels with.
+    fn can_simulate(&self) -> bool {
+        false
+    }
+
     /// Shows a folder on this machine in the system's file manager.
     fn open_folder(&self, _path: &str) -> Result<(), String> {
         Err(tr!("services.this_build_cannot_open_folders").to_owned())

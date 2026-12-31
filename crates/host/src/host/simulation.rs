@@ -70,6 +70,11 @@ impl Course {
     }
 }
 
+/// Whether there is a simulator to play levels with.
+pub fn available() -> bool {
+    program().is_ok()
+}
+
 /// `BIGSTAR_SIM` when set; otherwise beside the executable; otherwise where building it from the source tree leaves it.
 fn program() -> Result<PathBuf> {
     if let Some(program) = std::env::var_os("BIGSTAR_SIM") {

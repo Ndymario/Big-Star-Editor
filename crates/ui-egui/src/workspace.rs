@@ -5,7 +5,7 @@
 use crate::controls::{self, Button};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bigstar_protocol::{GraphicsSubject, LevelId};
+use bigstar_protocol::{FileWrite, GraphicsSubject, LevelId};
 use egui::{Id, RichText, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId, WidgetText};
 use egui_dock::tab_viewer::OnCloseResponse;
 use egui_dock::{DockArea, DockState, TabViewer};
@@ -171,6 +171,8 @@ pub struct Workspace {
     last_saved: Option<String>,
     /// A document whose unsaved edits the person is being asked about before it closes.
     pub asking_close: Option<LevelId>,
+    /// The world maps' tab was closed with unsaved edits; the app asks before they are lost.
+    pub asking_close_world_maps: bool,
     /// A palette or graphics file the person is being asked where to attach.
     pub asking_attach: Option<AttachPrompt>,
     pub files: BTreeMap<u64, FileDoc>,
@@ -200,6 +202,7 @@ impl Default for Workspace {
             to_select: None,
             last_saved: None,
             asking_close: None,
+            asking_close_world_maps: false,
             asking_attach: None,
             files: BTreeMap::new(),
             next_file: 1,
@@ -694,6 +697,32 @@ impl Workspace {
         }
     }
 
+    pub fn world_maps_dirty(&self) -> bool {
+        self.world_maps.as_ref().is_some_and(|(doc, _)| doc.dirty())
+    }
+
+    /// Closes the world maps, with what was not saved there.
+    pub fn discard_world_maps(&mut self) {
+        self.world_maps = None;
+        if let Some(path) = self.dock.find_tab(&DocTab::WorldMaps) {
+            let _ = self.dock.remove_tab(path);
+        }
+    }
+
+    /// Whether the Music & Sound tab or a world map's song is heard.
+    pub fn heard(&mut self) -> bool {
+        let map = self.world_maps.as_mut().is_some_and(|(_, view)| view.take_heard());
+        self.sounds.playing() || map
+    }
+
+    /// Stops both: the simulated game is about to be heard.
+    pub fn quiet(&mut self) {
+        self.sounds.stop();
+        if let Some((_, view)) = &mut self.world_maps {
+            view.quiet();
+        }
+    }
+
     /// The front editor's undo and redo steps, and whether each can be taken.
     pub fn editor_history(&mut self) -> Option<(Vec<String>, Vec<String>, bool, bool)> {
         let editor = self.editor_in_front()?;
@@ -795,6 +824,7 @@ impl Workspace {
             tilesets: &mut tilesets,
             closed_tilesets: Vec::new(),
             world_maps: &mut self.world_maps,
+            asking_close_world_maps: &mut self.asking_close_world_maps,
             level_choices: None,
             sounds: &mut sounds,
         };
@@ -899,6 +929,7 @@ struct Viewer<'a, 'f> {
     tilesets: &'f mut BTreeMap<u64, (TilesetDoc, TilesetView)>,
     closed_tilesets: Vec<u64>,
     world_maps: &'f mut Option<(WorldMapDoc, WorldMapView)>,
+    asking_close_world_maps: &'f mut bool,
     /// The levels a map's node can open, gathered when the map is first drawn in a frame.
     level_choices: Option<Vec<(u16, String)>>,
     sounds: &'f mut SoundPlayer,
@@ -1021,8 +1052,9 @@ impl TabViewer for Viewer<'_, '_> {
                 }
                 if shown.save {
                     self.session.write_world_maps(doc.maps.clone());
-                    for (path, bytes) in shown.files {
-                        self.session.write_file(&path, bytes);
+                    // Together, so that they are one backup.
+                    if !shown.files.is_empty() {
+                        self.session.write_files(shown.files.into_iter().map(|(path, bytes)| FileWrite { path, bytes }).collect());
                     }
                 }
                 match shown.said {
@@ -1065,7 +1097,10 @@ impl TabViewer for Viewer<'_, '_> {
                 self.closed_tilesets.push(key);
                 OnCloseResponse::Close
             }
-            // shortcut: closing drops unsaved map edits unasked, as a tileset workspace's tab does; ask when levels' prompt is shared.
+            DocTab::WorldMaps if self.world_maps.as_ref().is_some_and(|(doc, _)| doc.dirty()) => {
+                *self.asking_close_world_maps = true;
+                OnCloseResponse::Ignore
+            }
             DocTab::WorldMaps => {
                 *self.world_maps = None;
                 OnCloseResponse::Close

@@ -2144,6 +2144,10 @@ impl crate::Services for Speakers {
         self.files.open_file(title, extensions)
     }
 
+    fn can_simulate(&self) -> bool {
+        true
+    }
+
     fn play_sound(&self, fill: crate::SoundFill) -> Result<Box<dyn crate::SoundOutput>, String> {
         let output = Playing(self.playing.clone());
         *self.playing.lock().unwrap() = Some(fill);
@@ -3688,6 +3692,30 @@ fn a_world_maps_song_plays_with_it() {
     }
     assert!(matches!(view(&harness), Some((true, Some(_)))) && loudest().unwrap() > 0.02);
     assert!(!harness.state().workspace.sounds.playing());
+
+    // A game that is started is heard instead of either, and falls silent for as long as one of them is played.
+    let speaks = |harness: &Harness<'static, BigStarApp>| {
+        let simulation = harness.state().session().unwrap().simulation.as_ref().unwrap();
+        matches!(simulation.speakers, Some(Ok(_)))
+    };
+    harness.state_mut().session_mut().unwrap().open_level("A01_1");
+    harness.run_steps(6);
+    harness.state_mut().session_mut().unwrap().simulate();
+    harness.run_steps(3);
+    assert!(speaks(&harness));
+    harness.get_all_by_label("World Maps").next().unwrap().click();
+    harness.step();
+    harness.get_all_by_label("World 2").next().unwrap().click();
+    harness.run_steps(4);
+    assert!(speaks(&harness) && matches!(view(&harness), Some((true, None))), "the song does not come back by itself");
+    harness.get_by_label("Play").click();
+    harness.step();
+    harness.get_by_label("Play").click();
+    harness.run_steps(4);
+    assert!(!speaks(&harness) && matches!(view(&harness), Some((true, Some(_)))));
+    harness.get_by_label("Mute").click();
+    harness.run_steps(3);
+    assert!(speaks(&harness), "a muted song leaves the speakers to the game");
 }
 
 #[test]
@@ -3727,6 +3755,14 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     harness.state_mut().workspace.world_maps.as_mut().unwrap().0.redo();
     harness.run();
     assert!(harness.state().workspace.world_maps.as_ref().unwrap().0.dirty());
+    // Closing the tab asks first, and staying keeps the edits.
+    harness.state_mut().workspace.asking_close_world_maps = true;
+    harness.run();
+    harness.get_by_label_contains("The world maps have changes that were not saved.");
+    harness.get_by_label("Stay").click();
+    harness.run();
+    assert!(harness.state().unsaved(), "nor is the app closed unasked");
+    assert_eq!(bits(&harness), 0x89);
     // The toolbar's own buttons step back through every edit and forward again; an edit after a step back ends Redo.
     let press = |harness: &mut Harness<'static, BigStarApp>, label: &str| {
         harness.get_all_by_label(label).last().unwrap().click();
@@ -3945,7 +3981,19 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
 /// an edit as it plays, and ends with the document.
 #[test]
 fn a_simulated_level_shows_what_is_alive_until_it_is_closed() {
-    let mut harness = canvas_on(DemoConnection::new(), Vec2::new(1500.0, 800.0));
+    let mut without = canvas_on(DemoConnection::new(), Vec2::new(1500.0, 800.0));
+    without.state_mut().session_mut().unwrap().local_files = true;
+    without.run();
+    assert!(without.query_by_label("Simulate").is_none(), "nor does an app without the simulator");
+
+    let app = BigStarApp::with_connection(Box::new(Speakers::default()), Box::new(DemoConnection::new()));
+    let mut harness =
+        Harness::builder().with_size(Vec2::new(1500.0, 800.0)).with_max_steps(16).build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
+    harness.run();
+    harness.state_mut().session_mut().unwrap().open_project("demo");
+    harness.run();
+    harness.state_mut().session_mut().unwrap().open_level("A01_1");
+    harness.run();
     assert!(harness.query_by_label("Simulate").is_none(), "a host elsewhere plays nothing");
     harness.state_mut().session_mut().unwrap().local_files = true;
     harness.run();

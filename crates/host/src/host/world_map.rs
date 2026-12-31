@@ -615,7 +615,10 @@ impl Shared {
                 "The world maps are saved as a source file, and no enabled module compiles ARM9 sources. Add a module with an arm9 target first.",
             ));
         }
-        let message = match write_patches(&clean, &overlay, ram_address, &pointers) {
+        let text = write_patches(&clean, &overlay, ram_address, &pointers);
+        back_up_sources(&open.directory, &target, left.as_deref(), text.as_deref())?;
+        prune_patch_backups(&open.directory, open_backups_kept(&open.settings));
+        let message = match text {
             Some(text) => {
                 if let Some(directory) = target.parent() {
                     std::fs::create_dir_all(directory)
@@ -807,6 +810,17 @@ impl Shared {
         self.log(LogLevel::Info, format!("Added the save patch to the world map module: {}", file.display()));
         Ok(Response::Done)
     }
+}
+
+/// Keeps the sources a save of the maps is about to overwrite with `text` or take away: `target`, and `left`, which
+/// goes when `target` is written.
+fn back_up_sources(project: &Path, target: &Path, left: Option<&Path>, text: Option<&str>) -> Result<()> {
+    let mut sources = Vec::new();
+    if target.is_file() && text.map(str::as_bytes) != Some(&read_file(target)?) {
+        sources.push((target.to_owned(), Vec::new()));
+    }
+    sources.extend(left.filter(|_| text.is_some()).map(|left| (left.to_owned(), Vec::new())));
+    back_up(project, "worldmaps", &sources)
 }
 
 /// `ncpatcher.yaml` with the world map module added to the end of `modules: enabled:`, when that is a list of one

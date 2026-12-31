@@ -43,7 +43,8 @@ any change that the copy did not survive. Actors, coins and the clock start over
 - The desktop app only, and only for a host in the same process.
 - An NCPatcher project plays its last build with the open levels laid over it, or the clean ROM if it was never built.
 - No touch screen yet, and only the screen the level is on is shown.
-- The packages in `packaging/` do not carry `bigstar-sim` yet, and it has only been built on macOS.
+- The packages in `packaging/` do not carry `bigstar-sim` yet, and it has only been built on macOS. Without it the Simulate
+  button is not shown.
 
 ## Messages
 

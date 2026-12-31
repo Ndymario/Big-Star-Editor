@@ -2108,6 +2108,50 @@ fn a_real_roms_world_maps_are_read_and_saved() {
     assert_eq!((after.ram_address, after.ram_size, after.file_id), (before.ram_address, before.ram_size, before.file_id));
 }
 
+/// In a project the world maps are saved as a source file, and one that a save changes or takes away is kept first.
+/// Skipped without a real ROM, named by `BIGSTAR_NSMB_ROM`.
+#[test]
+fn a_projects_world_maps_source_is_backed_up_before_it_is_overwritten() {
+    let Some(rom) = std::env::var_os("BIGSTAR_NSMB_ROM") else { return };
+    let fixture = Fixture::new("host-world-map-backups");
+    make_project(fixture.root.path(), "proj", &std::fs::read(rom).unwrap());
+    let project = fixture.root.path().join("proj");
+    let mut session = fixture.session();
+    session.handle(Request::OpenProject { path: "proj".into() }).unwrap();
+    let source = project.join("modules/mine/source/main.cpp");
+    write_bytes(&source, b"");
+    let modules = serde_json::json!({"schema": "ncpatcher.modules/1", "dir": project.join("modules"), "modules": [{
+        "key": "mine", "id": "Mine", "name": "My module", "enabled": true, "dir": project.join("modules/mine"),
+        "components": [{"enabled": true, "target": {"proc": "arm9"}, "sources": [source]}],
+    }]});
+    write_bytes(&project.join("build/generated/modules.json"), modules.to_string().as_bytes());
+    session.handle(Request::CloseProject).unwrap();
+    session.handle(Request::OpenProject { path: "proj".into() }).unwrap();
+
+    let Response::WorldMaps(clean) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    let patches = source.with_file_name("bigstar_world_maps.s");
+    let mut save = |cost: Option<u8>| {
+        let mut maps = clean.clone();
+        cost.into_iter().for_each(|cost| maps.worlds[7].paths[12].cost = cost);
+        session.handle(Request::WriteWorldMaps { maps }).unwrap();
+        std::fs::read(&patches).ok()
+    };
+    let kept = || {
+        let mut found: Vec<_> =
+            std::fs::read_dir(project.join(".bigstar/backups")).into_iter().flatten().map(|entry| entry.unwrap().path()).collect();
+        found.sort();
+        let read = |backup: &std::path::PathBuf| std::fs::read(backup.join("modules/mine/source/bigstar_world_maps.s")).unwrap();
+        found.iter().map(read).collect::<Vec<_>>()
+    };
+    let first = save(Some(1)).unwrap();
+    save(Some(1));
+    assert!(kept().is_empty(), "there was nothing to overwrite, and then nothing changed");
+    let second = save(Some(2)).unwrap();
+    assert_eq!(kept(), std::slice::from_ref(&first));
+    assert_eq!(save(None), None, "the clean ROM's maps need no patches");
+    assert_eq!(kept(), [first, second]);
+}
+
 /// A ROM whose world maps were made with Goombatlas, named by `BIGSTAR_GOOMBATLAS_ROM` and copied first: the maps are
 /// read from the overlay and the ARM9 binary, for looking at only, and a save is refused and changes nothing.
 /// Skipped without one.

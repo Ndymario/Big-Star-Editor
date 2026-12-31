@@ -9,7 +9,7 @@ mod settings;
 mod watch;
 mod workspace;
 
-pub use host::{Host, HostOptions, HostSession, default_data_dir, unmount_virtual_roms};
+pub use host::{Host, HostOptions, HostSession, default_data_dir, simulator_available, unmount_virtual_roms};
 pub use settings::stored_clean_rom;
 pub use workspace::Workspace;
 

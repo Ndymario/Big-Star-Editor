@@ -51,6 +51,7 @@ enum Confirm {
     Leave(Leave),
     Close(LevelId),
     CloseSounds,
+    CloseWorldMaps,
     Quit,
 }
 
@@ -845,7 +846,13 @@ impl BigStarApp {
             && let Some(simulation) = &mut session.simulation
         {
             simulation.upload(ctx);
-            simulation.speak(&*self.services, session.simulation_options.sound);
+            // The game, a world map's song and the Music & Sound tab are never heard at once: the one started last is,
+            // and the game is heard again once the others are done.
+            let sound = session.simulation_options.sound;
+            if std::mem::take(&mut simulation.claims_speakers) && sound {
+                self.workspace.quiet();
+            }
+            simulation.speak(&*self.services, sound && !self.workspace.heard());
         }
         if self.awaiting_theme
             && let Some(picked) = self.services.take_picked_file()
@@ -930,6 +937,9 @@ impl BigStarApp {
         if self.confirm.is_none() && std::mem::take(&mut self.workspace.sounds.asking_close) {
             self.confirm = Some(Confirm::CloseSounds);
         }
+        if self.confirm.is_none() && std::mem::take(&mut self.workspace.asking_close_world_maps) {
+            self.confirm = Some(Confirm::CloseWorldMaps);
+        }
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
@@ -989,8 +999,8 @@ impl BigStarApp {
     }
 
     /// Closing the window with unsaved edits asks first.
-    fn unsaved(&self) -> bool {
-        self.session.as_ref().is_some_and(Session::dirty) || self.workspace.sounds.dirty()
+    pub(crate) fn unsaved(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::dirty) || self.workspace.sounds.dirty() || self.workspace.world_maps_dirty()
     }
 
     fn guard_quit(&mut self, ctx: &egui::Context) {
@@ -1093,8 +1103,9 @@ impl BigStarApp {
         let system = self.system;
         let preferences = &mut self.preferences;
         let about = &mut self.about;
-        // Only a host on this machine, the app's own, plays levels.
-        let can_simulate = self.local_rom || self.session.as_ref().is_some_and(|session| session.local_files);
+        // Only a host on this machine, the app's own, plays levels, and only with the simulator beside it.
+        let local = self.local_rom || self.session.as_ref().is_some_and(|session| session.local_files);
+        let can_simulate = local && self.services.can_simulate();
         egui::Panel::top("top").show(ui, |ui| {
             let Some(session) = &mut self.session else { return };
             let actions = &mut self.actions;
@@ -1865,6 +1876,7 @@ impl BigStarApp {
         let (text, leave) = match question {
             Confirm::Close(_) => (tr!("app.confirm.close_text"), tr!("app.confirm.close_leave")),
             Confirm::CloseSounds => (tr!("app.confirm.close_sounds_text"), tr!("app.confirm.close_leave")),
+            Confirm::CloseWorldMaps => (tr!("app.confirm.close_world_maps_text"), tr!("app.confirm.close_leave")),
             Confirm::Quit if undownloaded => (tr!("app.confirm.quit_download_text"), tr!("app.confirm.quit_download_leave")),
             Confirm::Leave(_) if undownloaded => (tr!("app.confirm.leave_download_text"), tr!("app.confirm.leave_download_leave")),
             Confirm::Quit => (tr!("app.confirm.quit_text"), tr!("app.confirm.quit_leave")),
@@ -1896,6 +1908,7 @@ impl BigStarApp {
                         }
                     }
                     Confirm::CloseSounds => self.workspace.discard_sounds(),
+                    Confirm::CloseWorldMaps => self.workspace.discard_world_maps(),
                     Confirm::Quit => {
                         self.allow_quit = true;
                         ctx.send_viewport_cmd(ViewportCommand::Close);
