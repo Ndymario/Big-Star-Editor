@@ -213,6 +213,8 @@ pub struct WorldMapView {
     started: bool,
     /// Whether the song is not heard; it still times the scenery.
     pub muted: bool,
+    /// How loud the song is, from 0 to 1, once read from what is kept between runs.
+    pub volume: Option<f32>,
     music: Option<Music>,
     /// Whether the song was heard as the map was last drawn, until the app has seen it: a map not drawn is silent.
     heard: bool,
@@ -325,6 +327,8 @@ const SHADOW: &str = "map/map_shadow.nsbmd";
 /// The last world's own: the bridge its first castle lowers, and Bowser's castle.
 const BRIDGE: &str = "map/w8_bridge.nsbmd";
 const BOWSERS_CASTLE: &str = "map/w8_koppaC.nsbmd";
+/// The first world's own: the blue Toad house. The game has it in no other world, and its table of files leaves it out.
+const BLUE_HOUSE: &str = "map/w1_kinoko_a.nsbmd";
 const LAST_WORLD: usize = 7;
 /// How an animation file changes a model that is not drawn as it rests: its joints as the first animation starts or
 /// ends, or its textures on a frame of the first pattern animation.
@@ -414,8 +418,7 @@ struct Music {
 
 struct MusicState {
     playback: bigstar_formats::SoundPlayback,
-    muted: bool,
-    volume: f32,
+    gain: f32,
     /// The map was drawn since the sound device last asked, and the frames of sound still to give before the song
     /// waits for it to be drawn again: a map that is hidden, or behind another tab, falls silent by itself.
     drawn: bool,
@@ -438,8 +441,8 @@ impl Music {
         let notes = song.clone().notes();
         let mut playback = bigstar_formats::SoundPlayback::new(std::sync::Arc::new(song));
         playback.set_repeat(true);
-        let volume = services.load(crate::sounds::VOLUME_KEY).and_then(|text| text.parse::<f32>().ok()).filter(|volume| (0.0..=1.0).contains(volume));
-        let state = MusicState { playback, muted: false, volume: volume.unwrap_or(0.5), drawn: true, left: 0 };
+        // Silent until the map is drawn, which says how loud.
+        let state = MusicState { playback, gain: 0.0, drawn: true, left: 0 };
         let state = std::sync::Arc::new(std::sync::Mutex::new(state));
         let theirs = state.clone();
         let fill = Box::new(move |frames: &mut [[f32; 2]], rate: u32| {
@@ -451,7 +454,7 @@ impl Music {
             state.left -= give;
             let (now, later) = frames.split_at_mut(give);
             state.playback.fill(now, rate);
-            let gain = if state.muted { 0.0 } else { state.volume };
+            let gain = state.gain;
             now.iter_mut().flatten().for_each(|side| *side *= gain);
             later.fill([0.0; 2]);
         });
@@ -459,11 +462,11 @@ impl Music {
         Ok(Self { world, state, _output: output, beats: notes.bahs.iter().map(|beat| beat.tick).collect(), looped: notes.looped, at: 0 })
     }
 
-    /// Called as the map is drawn: keeps the song going, `muted` or not, and says whether it has passed a beat
+    /// Called as the map is drawn: keeps the song going, as loud as `volume`, and says whether it has passed a beat
     /// since the last time.
-    fn heard(&mut self, muted: bool) -> bool {
+    fn heard(&mut self, volume: f32) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        (state.drawn, state.muted) = (true, muted);
+        (state.drawn, state.gain) = (true, volume * volume);
         let now = state.playback.tick(self.looped);
         beat_between(&self.beats, self.looped, std::mem::replace(&mut self.at, now), now)
     }
@@ -627,12 +630,13 @@ fn placements(world: &WorldMap, index: usize, files: &WorldFiles, tick: Option<u
     for marker in &world.toad_houses {
         // Node 0 marks the house that comes and goes, of a kind the game picks: the first is shown.
         let house = match kind_at(marker) {
-            Some(kind @ 17..=19) if marker.index != 0 => files.houses.get(usize::from(kind) - 17),
-            _ if marker.index == 0 => files.houses.first(),
+            Some(kind @ 17..=19) if marker.index != 0 => files.houses.get(usize::from(kind) - 17).map(String::as_str),
+            Some(23) if marker.index != 0 && index == 0 => Some(BLUE_HOUSE),
+            _ if marker.index == 0 => files.houses.first().map(String::as_str),
             _ => None,
         };
         placed.push((files.house_stand.clone(), UPRIGHT, marker.position.map(fixed)));
-        placed.extend(house.map(|house| (house.clone(), UPRIGHT, marker.position.map(fixed))));
+        placed.extend(house.map(|house| (house.to_owned(), UPRIGHT, marker.position.map(fixed))));
     }
     for marker in &world.signs {
         placed.push((SIGN.to_owned(), tipped_back(20.0), marker.position.map(fixed)));
@@ -692,6 +696,7 @@ impl Default for WorldMapView {
             armed: false,
             started: false,
             muted: false,
+            volume: None,
             music: None,
             heard: false,
             silent: None,
@@ -758,6 +763,7 @@ impl WorldMapView {
         wanted.extend(files.castles);
         wanted.extend(files.houses);
         wanted.extend((self.world == LAST_WORLD).then(|| BRIDGE.to_owned()));
+        wanted.extend((self.world == 0).then(|| BLUE_HOUSE.to_owned()));
         let poses: Vec<String> =
             POSED.iter().filter(|(model, ..)| wanted.iter().any(|path| path == model)).map(|(_, animation, ..)| (*animation).to_owned()).collect();
         wanted.extend(poses);
@@ -1213,8 +1219,10 @@ pub const GIZMO_KEY: &str = "world_map_gizmo";
 pub const LIMIT_KEY: &str = "world_map_limit_view";
 
 /// A switch of the View menu that is kept between runs, by the name it is kept under; `default` until it is flipped.
-pub const PLAY_KEY: &str = "world_map_play";
 pub const MUTE_KEY: &str = "world_map_mute";
+/// Where the song's volume is kept between runs, and what it is until it is set.
+const VOLUME_KEY: &str = "world_map_volume";
+const DEFAULT_VOLUME: f32 = 0.25;
 
 pub fn view_switch(ctx: &egui::Context, services: &dyn crate::Services, key: &'static str, default: bool) -> bool {
     let stored = || services.load(key).map_or(default, |stored| stored == "on");
@@ -1482,7 +1490,8 @@ fn canvas(ui: &mut Ui, doc: &mut WorldMapDoc, view: &mut WorldMapView) {
     // The game moves sixty times a second; thirty pictures of it are enough to watch. The song goes on for as long
     // as the map is drawn, with its models or without, and its beats start the scenery swaying again.
     let tick = (ui.input(|input| input.time) * 30.0) as u64 * 2;
-    view.sway = match view.music.as_mut().filter(|_| view.playing).map(|music| music.heard(view.muted)) {
+    let volume = if view.muted { 0.0 } else { view.volume.unwrap_or(DEFAULT_VOLUME) };
+    view.sway = match view.music.as_mut().filter(|_| view.playing).map(|music| music.heard(volume)) {
         Some(true) => Some(Some(tick)),
         Some(false) => view.sway.or(Some(None)),
         None => None,
@@ -2226,11 +2235,24 @@ fn take_from_blender(doc: &mut WorldMapDoc, view: &mut WorldMapView, text: &str)
     if loose.is_empty() { Ok(done) } else { Err(format!("{done} {}", tr!("world_map.blender.loose_ends", paths = loose.join(", ")))) }
 }
 
+/// What each system calls showing a file where it is.
+fn show_in_file_manager() -> &'static str {
+    if cfg!(target_os = "macos") {
+        tr!("world_map.blender.show_finder")
+    } else if cfg!(windows) {
+        tr!("world_map.blender.show_explorer")
+    } else {
+        tr!("world_map.blender.show_files")
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Blender {
     Open,
     Read,
     StartOver,
+    Export,
+    Show,
 }
 
 /// What a frame of the editor asks of its owner.
@@ -2307,11 +2329,24 @@ pub fn show(
                     view.fitted = None;
                 }
                 if Button::new(tr!("world_map.play")).selected(view.playing).show(ui).on_hover_text(tr!("world_map.play_tip")).clicked() {
-                    set_view_switch(ui.ctx(), services, PLAY_KEY, !view.playing);
-                    (view.armed, view.started) = (!view.playing, !view.playing);
+                    view.playing = !view.playing;
+                    (view.armed, view.started) = (view.playing, view.playing);
                 }
                 if Button::new(tr!("world_map.mute")).selected(view.muted).show(ui).on_hover_text(tr!("world_map.mute_tip")).clicked() {
                     set_view_switch(ui.ctx(), services, MUTE_KEY, !view.muted);
+                }
+                if !view.muted {
+                    let stored = || services.load(VOLUME_KEY)?.parse().ok().filter(|volume| (0.0..=1.0).contains(volume));
+                    let volume = view.volume.get_or_insert_with(|| stored().unwrap_or(DEFAULT_VOLUME));
+                    let mut shown = f64::from(*volume);
+                    let slider = controls::slider(ui, &mut shown, 0.0..=1.0, 80.0, tr!("world_map.volume"));
+                    *volume = shown as f32;
+                    // Once a drag is over rather than at each step of it: the desktop writes its settings file.
+                    if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                        services.store(VOLUME_KEY, &volume.to_string());
+                    }
+                    slider.on_hover_text(tr!("world_map.volume"));
+                    ui.weak(format!("{:.0}%", *volume * 100.0));
                 }
                 // What is drawn, and how, is one menu: the bar has no room for each.
                 controls::menu_button(ui, tr!("world_map.view"), |ui| {
@@ -2357,6 +2392,8 @@ pub fn show(
                             (Blender::Open, tr!("world_map.blender.open"), tr!("world_map.blender.open_tip")),
                             (Blender::Read, tr!("world_map.blender.read"), tr!("world_map.blender.read_tip")),
                             (Blender::StartOver, tr!("world_map.blender.start_over"), tr!("world_map.blender.start_over_tip")),
+                            (Blender::Export, tr!("world_map.blender.export"), tr!("world_map.blender.export_tip")),
+                            (Blender::Show, show_in_file_manager(), tr!("world_map.blender.show_tip")),
                         ] {
                             if Button::menu(name).show(ui).on_hover_text(tip).clicked() {
                                 blender = Some(action);
@@ -2433,7 +2470,10 @@ pub fn show(
     let folder = format!("{key}-world{}", view.world + 1);
     let said = blender.map(|action| match action {
         Blender::Read => services.read_from_blender(&folder).and_then(|text| take_from_blender(doc, view, &text)),
-        Blender::Open | Blender::StartOver => {
+        Blender::Show => services
+            .blender_folder(&folder)
+            .and_then(|folder| services.open_folder(&folder).map(|()| tr!("world_map.blender.shown", folder = folder))),
+        Blender::Open | Blender::StartOver | Blender::Export => {
             let (glb, scene) = blender_files(doc, view).ok_or_else(|| tr!("world_map.blender.not_ready").to_owned())?;
             let files: [(&str, &[u8]); 4] = [
                 ("world.glb", &glb),
@@ -2441,6 +2481,10 @@ pub fn show(
                 ("build.py", world_map_blender::BUILD_SCRIPT.as_bytes()),
                 ("read.py", world_map_blender::READ_SCRIPT.as_bytes()),
             ];
+            if action == Blender::Export {
+                let file = services.export_for_blender(&folder, &files)?;
+                return Ok(tr!("world_map.blender.exported", world = view.world + 1, file = file));
+            }
             let file = services.open_in_blender(&folder, &files, action == Blender::StartOver)?;
             Ok(tr!("world_map.blender.opened", world = view.world + 1, file = file))
         }

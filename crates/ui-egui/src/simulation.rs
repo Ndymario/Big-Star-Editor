@@ -57,7 +57,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pinned: false, follow: false, sound: true, volume: 0.5, keys: BUTTONS.map(|(_, key)| key.name().to_owned()) }
+        Self { pinned: false, follow: false, sound: true, volume: 0.25, keys: BUTTONS.map(|(_, key)| key.name().to_owned()) }
     }
 }
 
@@ -381,9 +381,9 @@ mod tests {
     }
 
     #[test]
-    fn options_kept_before_there_was_a_volume_are_half_as_loud() {
+    fn options_kept_before_there_was_a_volume_get_the_default() {
         let options: Options = serde_json::from_str(r#"{"pinned":true}"#).unwrap();
-        assert_eq!((options.pinned, options.volume), (true, 0.5));
+        assert_eq!((options.pinned, options.volume), (true, 0.25));
     }
 
     #[test]

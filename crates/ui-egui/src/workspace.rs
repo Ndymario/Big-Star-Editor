@@ -689,6 +689,11 @@ impl Workspace {
         self.dock.find_active_focused().is_some_and(|(_, tab)| *tab == DocTab::Sound)
     }
 
+    /// Whether what is in front has nothing for the level's properties panel: the world maps, or the sounds.
+    pub fn without_properties(&mut self) -> bool {
+        self.active().is_none() && self.dock.find_active_focused().is_some_and(|(_, tab)| matches!(tab, DocTab::WorldMaps | DocTab::Sound))
+    }
+
     /// Closes the document that plays sounds, with what was not saved there.
     pub fn discard_sounds(&mut self) {
         self.sounds.discard();
@@ -1019,7 +1024,6 @@ impl TabViewer for Viewer<'_, '_> {
                 // Files kept for this ROM or project are under its name, as far as that is plain letters.
                 let name = self.session.project.as_ref().map_or("", |project| project.name.as_str());
                 let key: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-                view.playing = crate::world_map::view_switch(ui.ctx(), self.services, crate::world_map::PLAY_KEY, false);
                 view.muted = crate::world_map::view_switch(ui.ctx(), self.services, crate::world_map::MUTE_KEY, false);
                 // The map's song and the Music & Sound tab are never heard at once: the one started last is.
                 if view.take_started() {

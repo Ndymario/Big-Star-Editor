@@ -120,7 +120,8 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
     let services = MemoryServices::default();
     let shelf = services.shelf.clone();
     let app = BigStarApp::with_connection(Box::new(services), Box::new(local()));
-    let builder = Harness::builder().with_size(egui::Vec2::new(1900.0, 900.0)).with_pixels_per_point(1.5).with_max_steps(16);
+    // No wider: the map's picture has to fit the harness's largest texture, 2048 pixels, where the app's is 8192.
+    let builder = Harness::builder().with_size(egui::Vec2::new(1570.0, 900.0)).with_pixels_per_point(1.5).with_max_steps(16);
     let builder = if shots.is_some() { builder.wgpu() } else { builder };
     let mut harness = builder.build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
     let wait = |harness: &mut Harness<'_, BigStarApp>, what: &str, done: &dyn Fn(&mut Harness<'_, BigStarApp>) -> bool| {
@@ -176,7 +177,7 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
         harness.get_by_label("Cutscene routes");
         harness.get_by_label("Blender").click();
         harness.step();
-        harness.get_by_label("Open in Blender").click();
+        harness.get_by_label(if world == 3 { "Export .blend file" } else { "Open in Blender" }).click();
         harness.step();
         assert_eq!(harness.state().session().unwrap().notice.as_ref().map(|notice| notice.text.clone()), None, "world {world}");
         let sent = std::mem::take(&mut shelf.lock().unwrap().saved);
@@ -218,7 +219,11 @@ fn a_world_map_is_edited_in_the_app_and_saved_into_a_real_rom() {
                 assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
             };
             let file = |name: &str| folder.join(name).into_os_string();
-            run(&["--python".as_ref(), &file("build.py")]);
+            // Built again, the file made before is kept beside the new one, however often.
+            let build = || crate::services::build_blender_file(blender.as_ref(), &folder).unwrap();
+            let first = std::fs::read(build()).unwrap();
+            assert_eq!((build(), build()), (folder.join("world.blend"), folder.join("world.blend")));
+            assert!(std::fs::read(folder.join("world-1.blend")).unwrap() == first && folder.join("world-2.blend").is_file());
             run(&[&file("world.blend"), "--python".as_ref(), &file("move.py")]);
             run(&[&file("world.blend"), "--python".as_ref(), &file("read.py"), "--".as_ref(), &file("read.json")]);
             std::fs::read(folder.join("read.json")).unwrap()

@@ -964,7 +964,9 @@ impl BigStarApp {
         let project_open = self.session.as_ref().is_some_and(|s| s.connected() && s.project.is_some());
         if project_open {
             self.left_panel(ui);
-            self.right_panel(ui);
+            if !self.workspace.without_properties() {
+                self.right_panel(ui);
+            }
         }
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(session) = &mut self.session else { return };
@@ -1486,7 +1488,8 @@ impl BigStarApp {
     }
 
     /// The properties and level data of the active document. The panel stays while a project is open, whatever is in
-    /// front, so moving between a level and another document does not resize everything in the middle.
+    /// front but the world maps and the sounds, so moving between a level and a file does not resize everything in the
+    /// middle.
     fn right_panel(&mut self, ui: &mut Ui) {
         let Some(session) = &mut self.session else { return };
         let level = session.active;

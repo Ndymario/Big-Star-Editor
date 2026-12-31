@@ -1,7 +1,7 @@
 //! What the desktop gives the frontend: a settings file, file and folder dialogs, and a host in this process.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use bigstar_client::{Connection, HostInfo, InProcess, Waker};
@@ -38,6 +38,42 @@ fn blender_folder(key: &str) -> Result<PathBuf, String> {
     let plain = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     let settings = settings_path().filter(|_| plain).ok_or("there is nowhere to keep files for Blender")?;
     Ok(settings.with_file_name("blender").join(key))
+}
+
+/// Puts `files` in the folder kept for `key`, and returns that folder.
+fn fill_blender_folder(key: &str, files: &[(&str, &[u8])]) -> Result<PathBuf, String> {
+    let folder = blender_folder(key)?;
+    std::fs::create_dir_all(&folder).map_err(|e| format!("could not make {}: {e}", folder.display()))?;
+    for (name, bytes) in files {
+        bigstar_core::write_file_atomically(&folder.join(name), bytes).map_err(|e| e.message)?;
+    }
+    Ok(folder)
+}
+
+/// Has Blender, without a window, build the file to edit from the others in `folder`. One made before is the person's
+/// work: it is kept under the first free of `world-1.blend`, `world-2.blend` and so on.
+pub(crate) fn build_blender_file(blender: &Path, folder: &Path) -> Result<PathBuf, String> {
+    let made = folder.join(BLENDER_FILE);
+    let failed = |e: std::io::Error| format!("could not keep {}: {e}", made.display());
+    let kept = (1..).map(|number| folder.join(format!("world-{number}.blend"))).find(|kept| !kept.exists()).filter(|_| made.is_file());
+    if let Some(kept) = &kept {
+        std::fs::rename(&made, kept).map_err(failed)?;
+    }
+    // shortcut: the window waits the few seconds Blender takes; run it on a thread when that is felt.
+    let ran = std::process::Command::new(blender)
+        .args(["--background", "--factory-startup", "--python"])
+        .arg(folder.join("build.py"))
+        .output()
+        .map_err(|e| format!("could not run {}: {e}", blender.display()));
+    if made.is_file() {
+        return Ok(made);
+    }
+    if let Some(kept) = &kept {
+        std::fs::rename(kept, &made).map_err(failed)?;
+    }
+    let ran = ran?;
+    let said = String::from_utf8_lossy(&ran.stderr);
+    Err(format!("Blender did not make {}: {}", made.display(), said.lines().last().unwrap_or("it said nothing")))
 }
 
 /// Blender's program: the one `BIGSTAR_BLENDER` names, else where each system installs it, else `blender` on the
@@ -163,11 +199,7 @@ impl Services for NativeServices {
 
     fn open_in_blender(&self, key: &str, files: &[(&str, &[u8])], fresh: bool) -> Result<String, String> {
         let blender = find_blender()?;
-        let folder = blender_folder(key)?;
-        std::fs::create_dir_all(&folder).map_err(|e| format!("could not make {}: {e}", folder.display()))?;
-        for (name, bytes) in files {
-            bigstar_core::write_file_atomically(&folder.join(name), bytes).map_err(|e| e.message)?;
-        }
+        let folder = fill_blender_folder(key, files)?;
         let edited = folder.join(BLENDER_FILE);
         let mut command = std::process::Command::new(&blender);
         // A file made before is the person's work: it is opened as it is unless they ask to start over, and then
@@ -180,6 +212,20 @@ impl Services for NativeServices {
         }
         command.spawn().map_err(|e| format!("could not run {}: {e}", blender.display()))?;
         Ok(edited.to_string_lossy().into_owned())
+    }
+
+    fn export_for_blender(&self, key: &str, files: &[(&str, &[u8])]) -> Result<String, String> {
+        let blender = find_blender()?;
+        let folder = fill_blender_folder(key, files)?;
+        Ok(build_blender_file(&blender, &folder)?.to_string_lossy().into_owned())
+    }
+
+    fn blender_folder(&self, key: &str) -> Result<String, String> {
+        let folder = blender_folder(key)?;
+        if !folder.join(BLENDER_FILE).is_file() {
+            return Err("There is no Blender file of this world yet: export it, or open it in Blender, first.".to_owned());
+        }
+        Ok(folder.to_string_lossy().into_owned())
     }
 
     fn read_from_blender(&self, key: &str) -> Result<String, String> {

@@ -3617,7 +3617,8 @@ fn ique_roms_are_roms_and_keep_their_extension() {
 fn a_world_maps_song_plays_with_it() {
     let services = Speakers::default();
     let playing = services.playing.clone();
-    crate::Services::store(&services, crate::world_map::PLAY_KEY, "on");
+    // What an earlier version kept: Play is off all the same when the map opens.
+    crate::Services::store(&services, "world_map_play", "on");
     let app = BigStarApp::with_connection(Box::new(services), Box::new(DemoConnection::new()));
     let mut harness =
         Harness::builder().with_size(Vec2::new(1500.0, 800.0)).with_max_steps(16).build_ui_state(|ui, app: &mut BigStarApp| app.ui(ui), app);
@@ -3639,15 +3640,20 @@ fn a_world_maps_song_plays_with_it() {
         })
     };
     let view = |harness: &Harness<'static, BigStarApp>| harness.state().workspace.world_maps.as_ref().map(|(_, view)| (view.playing, view.sway()));
-    // Play was on when the app was last closed: the map plays, and nothing is heard until Play is pressed.
-    assert_eq!((view(&harness), loudest()), (Some((true, None)), None));
-    harness.get_by_label("Play").click();
-    harness.step();
+    assert_eq!((view(&harness), loudest()), (Some((false, None)), None));
+    let panel = |harness: &Harness<'static, BigStarApp>| harness.query_by_label("Level Data").is_some();
+    assert!(!panel(&harness), "a world map has no level's properties");
     harness.get_by_label("Play").click();
     for _ in 0..4 {
         harness.step();
     }
-    assert!(loudest().unwrap() > 0.02);
+    // A quarter as loud as can be until the slider says otherwise.
+    let quiet = loudest().unwrap();
+    assert!(quiet > 0.0 && harness.state().workspace.world_maps.as_ref().unwrap().1.volume == Some(0.25));
+    harness.get_by_label("25%");
+    harness.state_mut().workspace.world_maps.as_mut().unwrap().1.volume = Some(1.0);
+    harness.step();
+    assert!(loudest().unwrap() > 0.02 && loudest().unwrap() > quiet * 4.0);
     harness.step();
     assert!(matches!(view(&harness), Some((true, Some(_)))), "the song times the scenery");
     assert!(harness.state().session().unwrap().notice.is_none());
@@ -3656,6 +3662,7 @@ fn a_world_maps_song_plays_with_it() {
     harness.step();
     harness.step();
     assert_eq!(loudest(), Some(0.0));
+    assert!(harness.query_by_label("100%").is_none(), "nothing to set while muted");
     harness.get_by_label("Mute").click();
     harness.step();
     harness.step();
@@ -3671,6 +3678,7 @@ fn a_world_maps_song_plays_with_it() {
     harness.get_by_label("0 – MvsL Stage (BGM_DEMO)").click();
     harness.step();
     harness.step();
+    assert!(!panel(&harness), "nor has a sound");
     harness.get_by_label("Play").click();
     for _ in 0..3 {
         harness.step();
@@ -3702,7 +3710,7 @@ fn a_world_maps_song_plays_with_it() {
     harness.run_steps(6);
     harness.state_mut().session_mut().unwrap().simulate();
     harness.run_steps(3);
-    assert!(speaks(&harness));
+    assert!(speaks(&harness) && panel(&harness), "a level's properties are back with it");
     harness.get_all_by_label("World Maps").next().unwrap().click();
     harness.step();
     harness.get_all_by_label("World 2").next().unwrap().click();
@@ -3825,8 +3833,7 @@ fn a_world_map_opens_from_its_tab_is_edited_undone_and_saved() {
     assert_eq!(node(&harness), [-288, 0, 0]);
     harness.state_mut().workspace.world_maps.as_mut().unwrap().1.look(55.0, 0.0);
     harness.run();
-    // Playing what the game moves changes nothing of the maps, and a node is picked and dragged as before; the
-    // button is remembered.
+    // Playing what the game moves changes nothing of the maps, and a node is picked and dragged as before.
     let dirty = harness.state().workspace.world_maps.as_ref().unwrap().0.dirty();
     harness.get_by_label("Play").click();
     for _ in 0..5 {

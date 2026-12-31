@@ -143,6 +143,17 @@ pub trait Services {
         Err(tr!("services.this_build_cannot_use_blender").to_owned())
     }
 
+    /// Puts `files` in the folder kept for `key` and has Blender, without a window, build the file to edit there from
+    /// them. One made before is kept beside it. Returns where the new file is.
+    fn export_for_blender(&self, _key: &str, _files: &[(&str, &[u8])]) -> Result<String, String> {
+        Err(tr!("services.this_build_cannot_use_blender").to_owned())
+    }
+
+    /// The folder kept for `key`, once it holds a file to edit in Blender.
+    fn blender_folder(&self, _key: &str) -> Result<String, String> {
+        Err(tr!("services.this_build_cannot_use_blender").to_owned())
+    }
+
     /// Has Blender, without a window, run the `read.py` of the folder kept for `key` on the file edited there, and
     /// returns what it wrote. Scripts inside that file are not run.
     fn read_from_blender(&self, _key: &str) -> Result<String, String> {
@@ -225,6 +236,10 @@ impl Services for MemoryServices {
         let mut shelf = self.shelf.lock().map_err(|_| "the shelf is poisoned".to_owned())?;
         shelf.saved.extend(files.iter().map(|(name, bytes)| (format!("{key}/{name}"), bytes.to_vec())));
         Ok(format!("{key}/world.blend"))
+    }
+
+    fn export_for_blender(&self, key: &str, files: &[(&str, &[u8])]) -> Result<String, String> {
+        self.open_in_blender(key, files, true)
     }
 
     /// What Blender would have written: the next file on the shelf.
