@@ -76,12 +76,26 @@ pub(crate) fn build_blender_file(blender: &Path, folder: &Path) -> Result<PathBu
     Err(format!("Blender did not make {}: {}", made.display(), said.lines().last().unwrap_or("it said nothing")))
 }
 
-/// Blender's program: the one `BIGSTAR_BLENDER` names, else where each system installs it, else `blender` on the
-/// PATH.
-fn find_blender() -> Result<PathBuf, String> {
-    if let Some(named) = std::env::var_os("BIGSTAR_BLENDER") {
-        return Ok(PathBuf::from(named));
-    }
+/// Where the Blender the person selected is kept between runs.
+const BLENDER_KEY: &str = "blender-program";
+
+/// The program to run for what the person selected as Blender: on macOS the one inside the application. `None` when it
+/// is not Blender.
+pub(crate) fn blender_program(selected: &Path) -> Option<PathBuf> {
+    let inside = selected.join("Contents/MacOS/Blender");
+    // Windows' launcher does not wait for the Blender it starts, which is beside it.
+    let beside = selected.with_file_name("blender.exe");
+    let name = selected.file_name()?.to_string_lossy().to_lowercase();
+    let program = match name.as_str() {
+        _ if inside.is_file() => inside,
+        "blender-launcher.exe" if beside.is_file() => beside,
+        _ => selected.to_owned(),
+    };
+    (name.contains("blender") && program.is_file()).then_some(program)
+}
+
+/// Blender's program where each system installs it, else `blender` on the PATH.
+fn find_blender() -> Option<PathBuf> {
     let mut places: Vec<PathBuf> = Vec::new();
     if cfg!(target_os = "macos") {
         let inside = "Blender.app/Contents/MacOS/Blender";
@@ -98,13 +112,28 @@ fn find_blender() -> Result<PathBuf, String> {
     }
     let name = if cfg!(windows) { "blender.exe" } else { "blender" };
     places.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths).map(|folder| folder.join(name)));
-    places
-        .into_iter()
-        .find(|place| place.is_file())
-        .ok_or_else(|| "Blender was not found. Install it, or set BIGSTAR_BLENDER to its program.".to_owned())
+    places.into_iter().find(|place| place.is_file())
 }
 
 impl NativeServices {
+    /// Blender's program: the one `BIGSTAR_BLENDER` names, else the one selected before while it is still there, else
+    /// the one found, else the one the person selects now.
+    fn blender(&self) -> Result<PathBuf, String> {
+        if let Some(named) = std::env::var_os("BIGSTAR_BLENDER") {
+            return Ok(PathBuf::from(named));
+        }
+        let selected = self.load(BLENDER_KEY).map(PathBuf::from).filter(|program| program.is_file());
+        if let Some(blender) = selected.or_else(find_blender) {
+            return Ok(blender);
+        }
+        let dialog = rfd::FileDialog::new().set_title("Blender was not found. Select the Blender program");
+        let dialog = if cfg!(windows) { dialog.add_filter("Blender", &["exe"]) } else { dialog };
+        let picked = dialog.pick_file().ok_or("Blender was not found, and none was selected.")?;
+        let blender = blender_program(&picked).ok_or_else(|| format!("{} is not Blender.", picked.display()))?;
+        self.store(BLENDER_KEY, &blender.to_string_lossy());
+        Ok(blender)
+    }
+
     /// Has `ctx` redrawn when the system's accent colour or mode changes.
     pub fn wake(&self, ctx: egui::Context) {
         self.accent.wake_with(move || ctx.request_repaint());
@@ -198,7 +227,7 @@ impl Services for NativeServices {
     }
 
     fn open_in_blender(&self, key: &str, files: &[(&str, &[u8])], fresh: bool) -> Result<String, String> {
-        let blender = find_blender()?;
+        let blender = self.blender()?;
         let folder = fill_blender_folder(key, files)?;
         let edited = folder.join(BLENDER_FILE);
         let mut command = std::process::Command::new(&blender);
@@ -215,7 +244,7 @@ impl Services for NativeServices {
     }
 
     fn export_for_blender(&self, key: &str, files: &[(&str, &[u8])]) -> Result<String, String> {
-        let blender = find_blender()?;
+        let blender = self.blender()?;
         let folder = fill_blender_folder(key, files)?;
         Ok(build_blender_file(&blender, &folder)?.to_string_lossy().into_owned())
     }
@@ -229,7 +258,7 @@ impl Services for NativeServices {
     }
 
     fn read_from_blender(&self, key: &str) -> Result<String, String> {
-        let blender = find_blender()?;
+        let blender = self.blender()?;
         let folder = blender_folder(key)?;
         let (edited, read) = (folder.join(BLENDER_FILE), folder.join("read.json"));
         if !edited.is_file() {

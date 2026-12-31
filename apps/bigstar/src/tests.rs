@@ -362,3 +362,23 @@ fn the_output_panels_lines_go_to_the_terminal_and_a_librarys_only_from_a_warning
     assert_eq!(crate::stream_of("wgpu_core", log::Level::Info), None);
     assert_eq!(crate::stream_of("wgpu_core", log::Level::Warn), Some(false));
 }
+
+#[test]
+fn what_is_selected_as_blender_is_run_only_when_it_is_blender() {
+    use crate::services::blender_program;
+    let root = TempDir::new("blender-program");
+    let file = |name: &str| {
+        let path = root.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        path
+    };
+    let inside = file("Blender 4.5.app/Contents/MacOS/Blender");
+    assert_eq!(blender_program(&root.path().join("Blender 4.5.app")), Some(inside));
+    let (launcher, windows, linux) = (file("w/blender-launcher.exe"), file("w/blender.exe"), file("l/blender-4.5"));
+    assert_eq!(blender_program(&launcher), Some(windows.clone()));
+    assert_eq!(blender_program(&windows), Some(windows));
+    assert_eq!(blender_program(&linux), Some(linux.clone()));
+    assert_eq!(blender_program(&file("notes.txt")), None);
+    assert_eq!(blender_program(&root.path().join("blender-gone")), None);
+}
