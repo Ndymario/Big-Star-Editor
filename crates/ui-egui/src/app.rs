@@ -479,11 +479,12 @@ impl BigStarApp {
     }
 
     /// How the simulation is played: handed to a new session, and remembered when it is changed.
-    fn share_simulation_options(&mut self) {
+    fn share_simulation_options(&mut self, ctx: &egui::Context) {
         let Some(session) = &mut self.session else { return };
         if session.simulation.is_none() {
             session.simulation_options = self.simulation.clone();
-        } else if session.simulation_options != self.simulation {
+        } else if session.simulation_options != self.simulation && !ctx.input(|input| input.pointer.any_down()) {
+            // Once a drag is over rather than at each step of it: the desktop writes its settings file.
             self.simulation = session.simulation_options.clone();
             if let Ok(stored) = serde_json::to_string(&self.simulation) {
                 self.services.store(SIMULATION_KEY, &stored);
@@ -918,7 +919,7 @@ impl BigStarApp {
         let ctx = ui.ctx().clone();
         self.style(&ctx);
         self.share_canvas_options();
-        self.share_simulation_options();
+        self.share_simulation_options(&ctx);
         self.share_grids(&ctx);
         self.logic(&ctx);
         if self.session.is_none() {

@@ -49,13 +49,15 @@ pub struct Options {
     /// A warp to another area brings that area's tab forward.
     pub follow: bool,
     pub sound: bool,
+    /// How loud the sound is, from 0 to 1.
+    pub volume: f32,
     /// The name of the key for each of `BUTTONS`.
     pub keys: [String; 12],
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pinned: false, follow: false, sound: true, keys: BUTTONS.map(|(_, key)| key.name().to_owned()) }
+        Self { pinned: false, follow: false, sound: true, volume: 0.5, keys: BUTTONS.map(|(_, key)| key.name().to_owned()) }
     }
 }
 
@@ -161,10 +163,12 @@ impl Simulation {
     }
 
     /// Takes what the game sounded like since the last time, for the speakers if they are on.
-    pub fn hear(&mut self, sound: &[u8]) {
+    pub fn hear(&mut self, sound: &[u8], volume: f32) {
         let Ok(mut heard) = self.heard.lock() else { return };
         if matches!(self.speakers, Some(Ok(_))) {
-            let sample = |low: u8, high: u8| f32::from(i16::from_le_bytes([low, high])) / 32768.0;
+            // Squared, because loudness is not heard in proportion.
+            let gain = volume.clamp(0.0, 1.0).powi(2) / 32768.0;
+            let sample = |low: u8, high: u8| f32::from(i16::from_le_bytes([low, high])) * gain;
             heard.extend(sound.as_chunks().0.iter().map(|&[a, b, c, d]| [sample(a, b), sample(c, d)]));
         }
         // Too far behind the picture: skip to where the speakers should be.
@@ -261,6 +265,9 @@ fn key_menu(ui: &mut Ui, options: &mut Options) {
         })
     });
     egui::Grid::new("simulation-keys").num_columns(2).show(ui, |ui| {
+        ui.weak(tr!("simulation.ds_button"));
+        ui.weak(tr!("simulation.keyboard_key"));
+        ui.end_row();
         for (index, name) in names.into_iter().enumerate() {
             ui.label(name);
             let mine = waiting == Some(index);
@@ -335,6 +342,16 @@ pub fn window(ctx: &egui::Context, session: &mut Session) {
             let find = in_level && !simulation.playing && Button::new(tr!("simulation.find")).small().show(ui).clicked();
             simulation.fresh |= restart || pin || find;
         });
+        if options.sound {
+            ui.horizontal(|ui| {
+                ui.label(tr!("simulation.volume"));
+                let mut volume = f64::from(options.volume);
+                if controls::slider(ui, &mut volume, 0.0..=1.0, 140.0, tr!("simulation.volume")).changed() {
+                    options.volume = volume as f32;
+                }
+                ui.weak(format!("{:.0}%", options.volume * 100.0));
+            });
+        }
     });
     if !open {
         session.stop_simulation();
@@ -356,6 +373,28 @@ mod tests {
         for name in &options.keys {
             assert!(Key::from_name(name).is_some(), "{name} is read back");
         }
+    }
+
+    #[test]
+    fn options_kept_before_there_was_a_volume_are_half_as_loud() {
+        let options: Options = serde_json::from_str(r#"{"pinned":true}"#).unwrap();
+        assert_eq!((options.pinned, options.volume), (true, 0.5));
+    }
+
+    #[test]
+    fn the_volume_quietens_what_is_heard() {
+        struct Speakers;
+        impl SoundOutput for Speakers {
+            fn error(&self) -> Option<String> {
+                None
+            }
+        }
+        let mut simulation = Simulation::new(1, String::new(), Default::default());
+        simulation.speakers = Some(Ok(Box::new(Speakers)));
+        for volume in [0.0, 0.5, 1.0] {
+            simulation.hear(&[0, 0x40, 0, 0xC0], volume);
+        }
+        assert_eq!(*simulation.heard.lock().unwrap(), [[0.0, 0.0], [0.125, -0.125], [0.5, -0.5]]);
     }
 
     #[test]

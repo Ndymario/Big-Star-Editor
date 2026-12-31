@@ -14,7 +14,8 @@ anywhere; a click on the game or **Go to the game** goes on. What is dragged or 
 When the area Mario is in is not the document showing, the screen is in the window until it is.
 
 **Follow warps** brings the tab of the area Mario warps to forward, and opens it if it is closed. **Controls** sets the
-key of each DS button, and **Sound** turns the game's sound on and off. These are remembered on this machine.
+key of each DS button, and **Sound** turns the game's sound on and off, with a
+**Volume** under it while it is on. These are remembered on this machine.
 
 ## Editing while it plays
 

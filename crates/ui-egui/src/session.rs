@@ -586,7 +586,7 @@ impl Session {
             return;
         }
         simulation.state = state;
-        simulation.hear(sound);
+        simulation.hear(sound, self.simulation_options.volume);
         let Some(frame) = frame else { return };
         let (area, live) = simulation.take(frame);
         // Between areas nothing is alive and the camera is nowhere. It stays where it was, for a screen pinned there.
