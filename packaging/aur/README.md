@@ -7,7 +7,7 @@ Unlike the AppImage, the installer and the disk image, it carries nothing the sy
 editor is built from the tag's source and installed beside the system's
 programs (`/usr/bin/bigstar`, its catalogs in `/usr/share/bigstar/data`). The
 window system, keyboard and graphics libraries are opened at run time, so
-`depends` names them even though nothing links them.
+`depends` names them even though nothing links them. ALSA, which plays sound, is linked.
 
 NCPatcher is not a dependency. The editor opens and edits a project without
 it, and runs the `ncpatcher` it finds on the `PATH` to build.

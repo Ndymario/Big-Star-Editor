@@ -14,7 +14,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential ca-certificates curl file git patchelf pkg-config xz-utils \
-        libwayland-dev libxkbcommon-dev \
+        libasound2-dev libwayland-dev libxkbcommon-dev \
         desktop-file-utils squashfs-tools zsync \
     && rm -rf /var/lib/apt/lists/*
 

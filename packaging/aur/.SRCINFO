@@ -9,6 +9,7 @@ pkgbase = big-star-editor
 	makedepends = rust
 	depends = glibc
 	depends = gcc-libs
+	depends = alsa-lib
 	depends = wayland
 	depends = libxkbcommon
 	depends = libx11

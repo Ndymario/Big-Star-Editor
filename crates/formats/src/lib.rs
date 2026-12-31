@@ -11,12 +11,23 @@ mod graphics;
 mod identify;
 mod level;
 mod message;
+mod midi;
 mod narc;
 mod ncrt;
+mod nsbca;
+mod nsbmd;
+mod sequence_edit;
+mod sequence_midi;
+mod sound_archive;
+mod sound_edit;
+mod sound_memory;
+mod synth;
 mod tex0;
 mod tile_overlay;
 mod tileset;
 mod ui_resources;
+mod wav;
+mod worldmap;
 
 pub use compression::*;
 pub use g2d::{
@@ -29,12 +40,25 @@ pub use graphics::*;
 pub use identify::*;
 pub use level::*;
 pub use message::*;
+pub use midi::MidiProblem;
 pub use narc::*;
 pub use ncrt::*;
+pub use nsbca::*;
+pub use nsbmd::*;
+pub use sequence_edit::*;
+pub use sequence_midi::*;
+pub use sound_archive::*;
+pub use sound_edit::*;
+pub use sound_memory::*;
+pub use synth::*;
 pub use tex0::*;
 pub use tile_overlay::*;
 pub use tileset::*;
 pub use ui_resources::*;
+pub use wav::*;
+pub use worldmap::*;
 
+#[cfg(test)]
+mod sound_tests;
 #[cfg(test)]
 mod tests;

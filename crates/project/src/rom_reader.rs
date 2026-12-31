@@ -197,6 +197,11 @@ impl RomReader {
         self.read_region(entry.start_address, length, "NitroFS file")
     }
 
+    /// Where the game loads an overlay and which file holds it.
+    pub fn overlay_entry(&self, overlay_id: u32) -> Option<OverlayTableEntry> {
+        self.overlays.iter().find(|entry| entry.overlay_id == overlay_id).copied()
+    }
+
     /// Decompressed, whatever the ROM stores. An overlay the ROM keeps raw comes back unchanged, because BLZ marks its
     /// own absence.
     pub fn read_overlay(&mut self, overlay_id: u32) -> Result<Vec<u8>> {

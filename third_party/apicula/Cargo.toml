@@ -1,0 +1,13 @@
+[package]
+name = "apicula"
+description = "The Nitro (NSBMD, NSBTX, NSBCA) readers of scurest's apicula, as a library"
+version = "0.1.1"
+authors = ["scurest <scurest@users.noreply.github.com>"]
+license = "0BSD"
+# As upstream is written: paths without `crate::`.
+edition = "2015"
+publish = false
+
+[dependencies]
+cgmath = { version = "0.18", default-features = false }
+log = "0.4"

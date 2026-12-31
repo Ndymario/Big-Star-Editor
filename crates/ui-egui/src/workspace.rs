@@ -24,7 +24,9 @@ use crate::resource_editor::{ResourceDoc, ResourceView};
 use crate::services::Services;
 use crate::session::FileRead;
 use crate::session::Session;
+use crate::sounds::{SoundAction, SoundPlayer};
 use crate::tileset_editor::{TilesetAction, TilesetDoc, TilesetView};
+use crate::world_map::{WorldMapDoc, WorldMapView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DocTab {
@@ -36,6 +38,9 @@ pub enum DocTab {
     /// A tileset workspace, by its key in `Workspace::tilesets`: a level's tilesets and backgrounds, or an entry of the
     /// layer list.
     Tileset(u64),
+    WorldMaps,
+    /// The sound in `Workspace::sounds`.
+    Sound,
 }
 
 /// A file open as a document, in the editor that understands it, or as hex.
@@ -171,8 +176,13 @@ pub struct Workspace {
     pub files: BTreeMap<u64, FileDoc>,
     next_file: u64,
     /// Tileset workspaces, by key; at most one for each thing they edit.
+    /// What is heard, and the document that plays it.
+    pub sounds: SoundPlayer,
     pub tilesets: BTreeMap<u64, (TilesetDoc, TilesetView)>,
     next_tileset: u64,
+    /// The world map editor, one for all eight worlds, and the project epoch it was opened in.
+    pub world_maps: Option<(WorldMapDoc, WorldMapView)>,
+    world_maps_epoch: u64,
 }
 
 impl Default for Workspace {
@@ -193,8 +203,11 @@ impl Default for Workspace {
             asking_attach: None,
             files: BTreeMap::new(),
             next_file: 1,
+            sounds: SoundPlayer::default(),
             tilesets: BTreeMap::new(),
             next_tileset: 1,
+            world_maps: None,
+            world_maps_epoch: 0,
         }
     }
 }
@@ -212,7 +225,7 @@ impl Workspace {
             .iter_all_tabs()
             .filter_map(|(_, tab)| match tab {
                 DocTab::Level(id) => Some(*id),
-                DocTab::Preview | DocTab::File(_) | DocTab::Tileset(_) => None,
+                DocTab::Preview | DocTab::File(_) | DocTab::Tileset(_) | DocTab::WorldMaps | DocTab::Sound => None,
             })
             .collect();
         ids.extend(self.detached.iter().copied());
@@ -360,8 +373,17 @@ impl Workspace {
         key
     }
 
+    /// Shows a sound in its document, or plays it there.
+    pub fn sound(&mut self, services: &dyn Services, action: SoundAction) {
+        self.sounds.act(services, action);
+        self.raise(DocTab::Sound);
+    }
+
     fn raise_file(&mut self, key: u64) {
-        let tab = DocTab::File(key);
+        self.raise(DocTab::File(key));
+    }
+
+    fn raise(&mut self, tab: DocTab) {
         if self.dock.find_tab(&tab).is_none() {
             self.push_tab(tab);
         }
@@ -380,6 +402,25 @@ impl Workspace {
     #[cfg(test)]
     pub fn tileset_mut(&mut self, subject: &GraphicsSubject) -> Option<&mut (TilesetDoc, TilesetView)> {
         self.tilesets.values_mut().find(|(doc, _)| doc.subject == *subject)
+    }
+
+    /// Brings the world map editor forward on `world`, taking `maps` when it is not open yet (an open one keeps its
+    /// unsaved edits). Returns whether it is open: when not, the maps are to be asked for.
+    pub fn show_world_map(&mut self, world: usize, maps: Option<bigstar_formats::WorldMaps>, epoch: u64) -> bool {
+        if self.world_maps.is_none() {
+            self.world_maps = maps.map(|maps| (WorldMapDoc::new(maps), WorldMapView::default()));
+            self.world_maps_epoch = epoch;
+        }
+        let Some((_, view)) = &mut self.world_maps else { return false };
+        view.show_world(world);
+        if self.dock.find_tab(&DocTab::WorldMaps).is_none() {
+            self.push_tab(DocTab::WorldMaps);
+        }
+        if let Some(path) = self.dock.find_tab(&DocTab::WorldMaps) {
+            let _ = self.dock.set_active_tab(path);
+            self.dock.set_focused_node_and_surface(path.node_path());
+        }
+        true
     }
 
     /// Opens a tileset workspace, or brings forward the one already open on the same thing; a fresh one replaces
@@ -507,18 +548,46 @@ impl Workspace {
         for area in session.take_recovered() {
             session.open_level(&area);
         }
+        self.sounds.sync(session);
         // Documents whose levels are gone: the project closed, or the host refused them. An entry of the layer list
         // goes with its project.
         let levels = &session.levels;
         let project = session.project.is_some();
         self.tilesets.retain(|_, (doc, _)| doc.level().map_or(project, |level| levels.contains_key(&level)));
+        if !project || self.world_maps_epoch != session.project_epoch {
+            self.world_maps = None;
+        }
+        if std::mem::take(&mut session.world_maps_saved)
+            && let Some((doc, _)) = &mut self.world_maps
+        {
+            doc.note_saved();
+        }
+        if let Some((maps, files, replaced)) = session.world_maps_imported.take()
+            && let Some((doc, _)) = &mut self.world_maps
+        {
+            doc.import(maps, files, &replaced);
+        }
+        if std::mem::take(&mut session.world_maps_grown)
+            && let Some((doc, _)) = &mut self.world_maps
+        {
+            doc.note_room();
+        }
+        if let Some(on) = session.world_maps_more.take()
+            && let Some((doc, _)) = &mut self.world_maps
+        {
+            doc.note_more(on);
+        }
+        let world_maps = self.world_maps.is_some();
+        let sound = self.sounds.open().is_some();
         let files = &self.files;
         let tilesets = &self.tilesets;
         self.dock.retain_tabs(|tab| match tab {
             DocTab::Level(level) => levels.contains_key(level),
             DocTab::File(key) => files.contains_key(key),
             DocTab::Tileset(key) => tilesets.contains_key(key),
+            DocTab::WorldMaps => world_maps,
             DocTab::Preview => true,
+            DocTab::Sound => sound,
         });
         self.detached.retain(|level| levels.contains_key(level));
         if self.preview.is_some_and(|level| !levels.contains_key(&level)) {
@@ -594,12 +663,28 @@ impl Workspace {
         let tab = *self.dock.find_active_focused()?.1;
         match tab {
             DocTab::Tileset(key) => self.tilesets.get_mut(&key).map(|(doc, _)| doc as &mut dyn Undoable),
+            DocTab::WorldMaps => self.world_maps.as_mut().map(|(doc, _)| doc as &mut dyn Undoable),
             DocTab::File(key) => match &mut self.files.get_mut(&key)?.view {
                 FileView::Graphics(doc, _) => Some(doc.as_mut()),
                 FileView::Resource { doc, .. } => Some(doc.as_mut()),
                 _ => None,
             },
+            DocTab::Sound => self.sounds.editor(),
             _ => None,
+        }
+    }
+
+    /// Whether the document that plays sounds is in front, so saving saves what is edited there.
+    pub fn sound_in_front(&mut self) -> bool {
+        self.mend_dock();
+        self.dock.find_active_focused().is_some_and(|(_, tab)| *tab == DocTab::Sound)
+    }
+
+    /// Closes the document that plays sounds, with what was not saved there.
+    pub fn discard_sounds(&mut self) {
+        self.sounds.discard();
+        if let Some(path) = self.dock.find_tab(&DocTab::Sound) {
+            let _ = self.dock.remove_tab(path);
         }
     }
 
@@ -690,6 +775,7 @@ impl Workspace {
     pub fn show(&mut self, ui: &mut Ui, session: &mut Session, pool: &mut TexturePool, keyboard: bool, services: &dyn Services) {
         let mut files = std::mem::take(&mut self.files);
         let mut tilesets = std::mem::take(&mut self.tilesets);
+        let mut sounds = std::mem::take(&mut self.sounds);
         let mut viewer = Viewer {
             session,
             services,
@@ -702,6 +788,9 @@ impl Workspace {
             closed_files: Vec::new(),
             tilesets: &mut tilesets,
             closed_tilesets: Vec::new(),
+            world_maps: &mut self.world_maps,
+            level_choices: None,
+            sounds: &mut sounds,
         };
         DockArea::new(&mut self.dock)
             .style(crate::theme::dock_style(ui))
@@ -709,6 +798,7 @@ impl Workspace {
             .show_leaf_collapse_buttons(false)
             .show_inside(ui, &mut viewer);
         let Viewer { close, detach, session, closed_files, closed_tilesets, .. } = viewer;
+        self.sounds = sounds;
         for key in closed_files {
             files.remove(&key);
         }
@@ -801,6 +891,10 @@ struct Viewer<'a, 'f> {
     closed_files: Vec<u64>,
     tilesets: &'f mut BTreeMap<u64, (TilesetDoc, TilesetView)>,
     closed_tilesets: Vec<u64>,
+    world_maps: &'f mut Option<(WorldMapDoc, WorldMapView)>,
+    /// The levels a map's node can open, gathered when the map is first drawn in a frame.
+    level_choices: Option<Vec<(u16, String)>>,
+    sounds: &'f mut SoundPlayer,
     pool: &'a mut TexturePool,
     keyboard: bool,
     close: Vec<LevelId>,
@@ -835,6 +929,14 @@ impl TabViewer for Viewer<'_, '_> {
                 Some((doc, _)) => format!("{} — {}", tr!("workspace.tab.layer"), doc.title).into(),
                 None => "…".into(),
             },
+            DocTab::WorldMaps => match &self.world_maps {
+                Some((doc, _)) if doc.dirty() => format!("{} •", tr!("workspace.tab.world_maps")).into(),
+                _ => tr!("workspace.tab.world_maps").into(),
+            },
+            DocTab::Sound => {
+                let dirty = if self.sounds.dirty() { " •" } else { "" };
+                format!("{} — {}{dirty}", tr!("workspace.tab.sound"), self.sounds.title()).into()
+            }
         }
     }
 
@@ -845,6 +947,7 @@ impl TabViewer for Viewer<'_, '_> {
                 document(ui, self.session, self.pool, level, mine);
             }
             DocTab::Preview => preview(ui, self.session, self.pool, self.preview),
+            DocTab::Sound => self.sounds.ui(ui, self.session, self.services),
             DocTab::File(key) => {
                 if let Some(doc) = self.files.get_mut(&key) {
                     file_document(ui, self.session, self.services, doc);
@@ -859,6 +962,65 @@ impl TabViewer for Viewer<'_, '_> {
                         }
                     }
                     Some(TilesetAction::Close) => self.closed_tilesets.push(key),
+                    None => {}
+                }
+            }
+            DocTab::WorldMaps => {
+                let Some((doc, view)) = self.world_maps.as_mut() else { return };
+                let wanted = doc.maps.worlds.get(view.world).map(|world| view.files_wanted(world)).unwrap_or_default();
+                for path in wanted {
+                    self.session.read_file(&path, FileRead::WorldMap);
+                }
+                for (path, bytes) in self.session.take_file_reads(FileRead::WorldMap) {
+                    if let Err(error) = view.take_file(&path, &bytes).map_err(|error| format!("{path}: {error}")) {
+                        self.session.report(error);
+                    }
+                }
+                let root = &self.session.level_list.root;
+                let levels = self.level_choices.get_or_insert_with(|| crate::world_map::level_choices(root));
+                // Files kept for this ROM or project are under its name, as far as that is plain letters.
+                let name = self.session.project.as_ref().map_or("", |project| project.name.as_str());
+                let key: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                view.playing = crate::world_map::view_switch(ui.ctx(), self.services, crate::world_map::PLAY_KEY, false);
+                view.muted = crate::world_map::view_switch(ui.ctx(), self.services, crate::world_map::MUTE_KEY, false);
+                // The map's song and the Music & Sound tab are never heard at once: the one started last is.
+                if view.take_started() {
+                    self.sounds.stop();
+                    self.session.request_sounds();
+                }
+                let archive = match (self.sounds.archive(0), self.session.sounds.first().and_then(|slot| slot.archive.as_ref())) {
+                    (Some(edited), _) => Some(Ok(&**edited)),
+                    (None, Some(Err(error))) => Some(Err(error.as_str())),
+                    _ => None,
+                };
+                let song = doc.maps.worlds.get(view.world).and_then(|world| world.song);
+                if let Some(error) = view.play_music(song, archive, self.sounds.playing(), self.services) {
+                    self.session.report(error);
+                }
+                for error in doc.maps.worlds.get(view.world).map(|world| view.read_motions(world)).unwrap_or_default() {
+                    self.session.report(error);
+                }
+                view.gizmo = crate::world_map::view_switch(ui.ctx(), self.services, crate::world_map::GIZMO_KEY, true);
+                view.limited = crate::world_map::view_switch(ui.ctx(), self.services, crate::world_map::LIMIT_KEY, false);
+                let shown = crate::world_map::show(ui, doc, view, levels, self.services, &key);
+                if shown.grow {
+                    self.session.grow_world_maps();
+                }
+                if let Some((path, files)) = shown.import {
+                    self.session.import_world_maps(path, files);
+                }
+                if let Some(on) = shown.more {
+                    self.session.set_world_map_save_patch(on);
+                }
+                if shown.save {
+                    self.session.write_world_maps(doc.maps.clone());
+                    for (path, bytes) in shown.files {
+                        self.session.write_file(&path, bytes);
+                    }
+                }
+                match shown.said {
+                    Some(Ok(done)) => self.session.log_line(bigstar_protocol::LogLevel::Info, done),
+                    Some(Err(error)) => self.session.report(error),
                     None => {}
                 }
             }
@@ -880,12 +1042,25 @@ impl TabViewer for Viewer<'_, '_> {
                 OnCloseResponse::Ignore
             }
             DocTab::Preview => OnCloseResponse::Close,
+            DocTab::Sound if self.sounds.dirty() => {
+                self.sounds.asking_close = true;
+                OnCloseResponse::Ignore
+            }
+            DocTab::Sound => {
+                self.sounds.close();
+                OnCloseResponse::Close
+            }
             DocTab::File(key) => {
                 self.closed_files.push(key);
                 OnCloseResponse::Close
             }
             DocTab::Tileset(key) => {
                 self.closed_tilesets.push(key);
+                OnCloseResponse::Close
+            }
+            // shortcut: closing drops unsaved map edits unasked, as a tileset workspace's tab does; ask when levels' prompt is shared.
+            DocTab::WorldMaps => {
+                *self.world_maps = None;
                 OnCloseResponse::Close
             }
         }

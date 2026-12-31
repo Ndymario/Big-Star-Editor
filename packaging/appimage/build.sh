@@ -11,7 +11,7 @@
 #   packaging/appimage/build.sh [work-dir]
 #
 # Needs cargo, a C compiler, curl, file, patchelf, pkg-config, and the
-# development files of Wayland and xkbcommon. Everything else is written
+# development files of ALSA, Wayland and xkbcommon. Everything else is written
 # under work-dir, by default build-appimage/ in the source tree; the
 # AppImage lands there.
 set -eu

@@ -1,5 +1,7 @@
 use bigstar_core::Error;
-use bigstar_formats::{GlueBlock, NsmbLevelCamera, NsmbLevelCourse, NsmbLevelHeader, NsmbLevelObject, NsmbLevelScreen, NsmbLevelView, RgbaImage};
+use bigstar_formats::{
+    AreaSounds, GlueBlock, NsmbLevelCamera, NsmbLevelCourse, NsmbLevelHeader, NsmbLevelObject, NsmbLevelScreen, NsmbLevelView, RgbaImage, WorldMaps,
+};
 use bigstar_level::{
     BackgroundLayer, LevelEntityInsertions, LevelEntitySelection, LevelEntityUpdates, LevelTilesetReferences, ModuleDataCatalog, ReorderKind,
     ScreenBlock,
@@ -9,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::graphics::{ActorCatalog, ActorDraw, ActorInput, LevelGraphics, ProjectSettings, TextureData, TextureId};
 
 /// Bumped whenever a message changes shape. The host refuses a frontend that disagrees.
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 36;
 
 pub type RequestId = u64;
 
@@ -161,6 +163,8 @@ pub enum Request {
         sprites: bool,
         id: u16,
     },
+    /// What sounds each area of each level has the game load.
+    LevelSounds,
     /// The levels an interrupted session left autosaved and unsaved.
     Recovery,
     /// Applies (`accept`) or throws away the autosaved levels. Applied ones become dirty level sessions.
@@ -209,6 +213,30 @@ pub enum Request {
     /// change once.
     WriteFiles {
         files: Vec<FileWrite>,
+    },
+    /// The game's eight world maps, as the open project has them.
+    WorldMaps,
+    /// Saves the world maps: into the ROM when it is edited directly, and otherwise as a source file of patches in a
+    /// module, for the next build. Their lists must be as long as the ones they replace unless the maps have room.
+    WriteWorldMaps {
+        maps: Box<WorldMaps>,
+    },
+    /// Reads the world maps of another ROM on the host's machine, to bring into the open project: one this editor
+    /// can open, maps made with Goombatlas among them. Answered with `ImportedWorldMaps`; nothing is written, and
+    /// what was repaired or does not come along is logged. `files` asks for the files that ROM draws and walks its
+    /// maps with, where they are not the project's.
+    ImportWorldMaps {
+        path: String,
+        files: bool,
+    },
+    /// Turns on the project's world map module, which the editor writes: with it a build places the maps' tables
+    /// anew, so their lists can change length. Answered with `Done`; the maps then say they have room.
+    GrowWorldMaps,
+    /// Adds the world map module's save patch to the project, or takes it away: with it a world holds more nodes
+    /// and paths than the save file has flags for. Experimental, and for the USA game. Answered with `Done`; the
+    /// maps then say whether they have more.
+    SetWorldMapSavePatch {
+        on: bool,
     },
     /// What NCPatcher configuration the project has, so a legacy one can be offered for migration before a build.
     BuildConfig,
@@ -520,6 +548,7 @@ pub enum Response {
     ProjectData(Box<ProjectData>),
     LevelBytes(Box<LevelBytes>),
     Found(Vec<FoundEntity>),
+    LevelSounds(Vec<LevelSounds>),
     Recovery(Vec<RecoverableLevel>),
     /// The areas whose autosaves were applied; open them to see the recovered edits.
     Recovered(Vec<String>),
@@ -538,6 +567,15 @@ pub enum Response {
         target: String,
     },
     TilesetResources(Box<TilesetResources>),
+    WorldMaps(Box<WorldMaps>),
+    /// Another ROM's world maps, repaired where they named what they do not have, and the files asked for with them:
+    /// those that differ from the project's. `replaced` names the ones a module of the project has a file of its own
+    /// for, which writing would overwrite; a copy of each is in the project's backups by now.
+    ImportedWorldMaps {
+        maps: Box<WorldMaps>,
+        files: Vec<FileWrite>,
+        replaced: Vec<String>,
+    },
     BuildConfig(BuildConfigKind),
     /// How much of an upload the host holds so far.
     Uploaded {
@@ -652,6 +690,14 @@ pub struct FoundEntity {
     pub y: i32,
     /// A sprite's settings word.
     pub settings: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LevelSounds {
+    pub area: String,
+    pub title: String,
+    /// One for each song the area can play.
+    pub sounds: Vec<AreaSounds>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

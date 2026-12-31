@@ -55,7 +55,7 @@ pub use patch_apply::{
     patch_staging_dir, prune_patch_backups,
 };
 pub use paths::lexically_normal;
-pub use rom_edit::write_edited_rom;
+pub use rom_edit::{overlay_address, write_edited_rom};
 pub use rom_reader::{ArchiveMember, RomReader};
 pub use tile_overlays::{TileOverlay, TileOverlayCatalog, TileOverlayScript, overlay_map16_images, overlay_map16_sheet};
 

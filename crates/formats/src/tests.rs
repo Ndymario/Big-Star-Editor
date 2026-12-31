@@ -1011,3 +1011,351 @@ fn an_archive_goes_back_in_the_wrapper_it_came_in() {
     assert_eq!(unwrap_narc(&compress_nitro_lz10(b"not an archive").unwrap()), None);
     assert_eq!(unwrap_narc(b"plain"), None);
 }
+
+/// A world map overlay made by hand: junk first, then the table of eight worlds, each with two nodes joined by one
+/// path, a sign, a tower and a Toad house.
+fn world_map_overlay(base: u32) -> Vec<u8> {
+    let mut data = vec![0xEEu8; 0x40];
+    let table = data.len();
+    data.resize(table + 8 * 0x28, 0);
+    for world in 0..8u32 {
+        let place = |data: &mut Vec<u8>, bytes: Vec<u8>| {
+            let at = base + data.len() as u32;
+            data.extend(bytes);
+            at
+        };
+        let exits0 = place(&mut data, vec![1, 0, 1, 0, 0xFF, 0, 0, 0]);
+        let exits1 = place(&mut data, vec![0, 0, 0x43, 0, 0xFF, 0, 0, 0]);
+        let nodes = place(&mut data, [words(&[exits0, 0xB9, 0x8]), words(&[exits1, world | (1 << 24), 0x9])].concat());
+        let paths = place(&mut data, vec![0, 5, 2, 0]);
+        let roaming = place(&mut data, vec![1, 0, 1, 1]);
+        let places = place(&mut data, [words(&[0, 0, 0, (-0x160i32) as u32, 0, 0]), words(&[0, 0, 0, 0x20, 0x12, (-0x40i32) as u32])].concat());
+        let signs = place(&mut data, words(&[0, 0, 0, 0, 0, 0, 0, 0]));
+        let buildings = place(&mut data, words(&[1, 0x20000, 0, (-0x20000i32) as u32, u32::MAX, 0, 0, 0]));
+        let houses = place(&mut data, words(&[0, 0x1000, 0x2000, 0x3000, u32::MAX, 0, 0, 0]));
+        // One route of two steps; the word after the list of routes is no pointer.
+        let route = place(&mut data, vec![0, 0x20, 0, 0x14, 0xFF, 0]);
+        let scripts = place(&mut data, words(&[route, 0x0043_0d02]));
+        let record = table + world as usize * 0x28;
+        data[record..record + 0x20].copy_from_slice(&words(&[nodes, paths, roaming, places, signs, buildings, houses, scripts]));
+        put_u16(&mut data, record + 0x20, 2);
+        put_u16(&mut data, record + 0x22, 1);
+        put_u16(&mut data, record + 0x24, 4);
+    }
+    // The camera's views: two for each world, as the game has them.
+    for _ in 0..8 {
+        data.extend(words(&[0x9000, 0x15_0000, (-0x2_3000i32) as u32, 0x1_2000, (-0x1_9000i32) as u32, 0x21_4000, (-0x2_b000i32) as u32, 0x1_4000]));
+    }
+    // The lower screen's marks: nine lists of two, and the table that names them.
+    let lists: Vec<u32> = (0..9u16)
+        .map(|list| {
+            let at = base + data.len() as u32;
+            data.extend([11, 55, 31 + list, (-13i16) as u16].into_iter().flat_map(u16::to_le_bytes));
+            at
+        })
+        .collect();
+    data.extend(lists.into_iter().flat_map(|list| words(&[list, 2])));
+    data
+}
+
+#[test]
+fn world_maps_are_found_read_and_written_in_place() {
+    let base = 0x020C_C2E0;
+    let overlay = world_map_overlay(base);
+    let maps = parse_world_maps(&overlay, base).unwrap();
+    assert_eq!(maps.worlds.len(), 8);
+    let world = &maps.worlds[2];
+    assert_eq!((world.nodes.len(), world.paths.len(), world.flags), (2, 1, 4));
+    assert_eq!(world.nodes[0].exits, vec![WorldMapExit { destination: 1, path: 0, bits: 1 }]);
+    assert_eq!((world.nodes[0].level, world.nodes[0].bits, world.nodes[0].position), (WORLD_MAP_NO_LEVEL, 8, [-0x160, 0, 0]));
+    assert_eq!((world.nodes[1].level, world.nodes[1].kind, world.nodes[1].position), (2, 1, [0x20, 0x12, -0x40]));
+    assert_eq!(world.paths[0], WorldMapPath { animation: 0, cost: 5, bits: 2 });
+    assert_eq!(world.routes, vec![vec![WorldMapStep { path: 0, bits: 0x20 }, WorldMapStep { path: 0, bits: 0x14 }]]);
+    assert_eq!(world.marks, vec![[11, 55], [33, -13]]);
+    assert_eq!((maps.worlds[0].marks_late.len(), maps.worlds[7].marks_late.clone()), (0, vec![[11, 55], [39, -13]]));
+    let played = WorldMapCamera { height: 0x9000, distance: 0x15_0000, pitch: -0x2_3000, field_of_view: 0x1_2000 };
+    assert_eq!((world.views.len(), world.views[0]), (2, played));
+    assert!((played.tilt_degrees() - 49.2).abs() < 0.05 && (world.views[1].tilt_degrees() - 60.5).abs() < 0.05);
+    assert!(world.signs.is_empty());
+    assert_eq!(world.buildings, vec![WorldMapMarker { index: 1, position: [0x20000, 0, -0x20000] }]);
+    assert_eq!(world.toad_houses.len(), 1);
+    assert_eq!(world.roaming, [[1, 0], [1, 1]]);
+
+    // Unchanged maps write the bytes they were read from.
+    let mut written = overlay.clone();
+    write_world_maps(&mut written, base, &maps).unwrap();
+    assert_eq!(written, overlay);
+
+    let mut edited = maps.clone();
+    edited.worlds[2].nodes[1].position = [0x60, 0, 0x40];
+    edited.worlds[2].nodes[1].level = 7;
+    edited.worlds[2].nodes[1].exits[0].bits = 0x42;
+    edited.worlds[2].paths[0].cost = 9;
+    edited.worlds[2].buildings[0].position[0] = 0x30000;
+    edited.worlds[2].routes[0][1] = WorldMapStep { path: 0, bits: 0x06 };
+    edited.worlds[2].marks[1] = [200, 35];
+    edited.worlds[7].marks_late[0] = [300, 75];
+    // One world's camera is tipped further and stands back; the others keep theirs.
+    edited.worlds[2].views[0].set_tilt_degrees(70.0);
+    edited.worlds[2].views[0].distance = 400 << 12;
+    assert_eq!(edited.worlds[2].views[0].pitch, -0x3_1c70);
+    write_world_maps(&mut written, base, &edited).unwrap();
+    assert_eq!(parse_world_maps(&written, base).unwrap().worlds[3].views, maps.worlds[3].views);
+    assert_eq!(parse_world_maps(&written, base).unwrap(), edited);
+    assert_eq!(written.len(), overlay.len());
+
+    // Nothing may grow, shrink, or name what the world does not have.
+    let mut grown = maps.clone();
+    grown.worlds[0].nodes[0].exits.push(WorldMapExit::default());
+    assert!(write_world_maps(&mut written, base, &grown).is_err());
+    let mut longer = maps.clone();
+    longer.worlds[0].routes[0].push(WorldMapStep::default());
+    assert!(write_world_maps(&mut written, base, &longer).is_err());
+    let mut lost = maps.clone();
+    lost.worlds[0].routes[0][0].path = 1;
+    assert!(write_world_maps(&mut written, base, &lost).is_err());
+    let mut astray = maps.clone();
+    astray.worlds[0].nodes[0].exits[0].destination = 2;
+    assert!(write_world_maps(&mut written, base, &astray).is_err());
+    // A view the camera would not stay sound with, or that could not be found again, is refused.
+    let mut tipped = maps.clone();
+    tipped.worlds[0].views[1].field_of_view = 0;
+    assert!(write_world_maps(&mut written, base, &tipped).is_err());
+    assert_eq!(parse_world_maps(&written, base).unwrap(), edited);
+
+    assert!(parse_world_maps(&[0u8; 0x400], base).is_err());
+    // A code patch that carries its own maps leaves the table where it was, pointing out of the overlay: said so.
+    let moved: Vec<u8> = overlay
+        .chunks(4)
+        .flat_map(|word| {
+            let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            let inside = (base..base + overlay.len() as u32).contains(&value);
+            (if inside { value + 0x10_0000 } else { value }).to_le_bytes()
+        })
+        .collect();
+    let error = parse_world_maps(&moved, base).unwrap_err();
+    assert!(error.to_string().contains("moved out of overlay 8"), "{error}");
+}
+
+/// Maps as Goombatlas leaves them: the overlay, a gap nothing is known of, and a block of compiled lists that World 3's
+/// record points its first seven lists at, its routes and its counts left as they were. The lists are in the order
+/// a compiler lays that export out in, and the list of signs is one of zeros kept apart, as memory cleared at start.
+#[test]
+fn a_table_of_worlds_made_longer_is_seen_to_lie_over_a_worlds_lists() {
+    let base = 0x020C_C2E0;
+    let mut overlay = world_map_overlay(base);
+    assert!(world_maps_run_over(&overlay, base).is_empty());
+    // The lists are every word a save may change: here World 1's first exits come right after the table.
+    let lists = world_map_lists(&overlay, base).unwrap();
+    let after = base + 0x40 + 8 * 0x28;
+    assert!(lists.contains(&(after..after + 8)) && !lists.iter().any(|list| list.contains(&(base + 0x40))));
+    // An invented ninth record, a copy of the eighth: it lies over the start of World 1's lists, and nothing else.
+    let eighth = overlay[0x40 + 7 * 0x28..0x40 + 8 * 0x28].to_vec();
+    overlay[0x40 + 8 * 0x28..0x40 + 9 * 0x28].copy_from_slice(&eighth);
+    assert_eq!(world_maps_run_over(&overlay, base), [1]);
+}
+
+#[test]
+fn goombatlas_world_maps_are_read_from_the_block_they_were_compiled_into() {
+    let base = 0x020C_C2E0;
+    let overlay = world_map_overlay(base);
+    let mut memory = overlay.clone();
+    let hole = memory.len()..memory.len() + 0x100;
+    memory.resize(hole.end, 0);
+    let place = |memory: &mut Vec<u8>, bytes: Vec<u8>| {
+        let at = base + memory.len() as u32;
+        memory.extend(bytes);
+        at
+    };
+    let roaming = place(&mut memory, vec![2, 0, 1, 1]);
+    let houses = place(&mut memory, words(&[u32::MAX, 0, 0, 0]));
+    let buildings = place(&mut memory, words(&[2, 0x1000, 0, 0x2000, u32::MAX, 0, 0, 0]));
+    let paths = place(&mut memory, vec![0, 0, 0, 0, 1, 2, 0, 0, 2, 0, 0x40, 0]);
+    let places = place(&mut memory, (0..3).flat_map(|node| words(&[u32::MAX, u32::MAX, 0, node * 0x40000, 0, 0])).collect());
+    let nodes_at = memory.len();
+    memory.resize(nodes_at + 3 * 12, 0);
+    for (node, exits) in [vec![1, 0, 0, 0], vec![0, 0, 0, 0, 2, 1, 0, 0], vec![1, 1, 0, 0, 1, 2, 0, 0]].into_iter().enumerate() {
+        let list = place(&mut memory, [exits, vec![0xFF, 0, 0, 0]].concat());
+        memory[nodes_at + node * 12..][..12].copy_from_slice(&words(&[list, node as u32, 0]));
+    }
+    let signs = place(&mut memory, vec![0; 16]);
+    let record = 0x40 + 2 * 0x28;
+    let lists = [base + nodes_at as u32, paths, roaming, places, signs, buildings, houses];
+    memory[record..record + 0x1C].copy_from_slice(&words(&lists));
+
+    let maps = parse_world_maps_around(&memory, base, std::slice::from_ref(&hole), 0..overlay.len()).unwrap();
+    let original = parse_world_maps(&overlay, base).unwrap();
+    // The table still says two nodes and a path: the lists themselves say three and three.
+    let world = &maps.worlds[2];
+    assert_eq!((world.nodes.len(), world.paths.len()), (3, 3));
+    assert_eq!(world.nodes[2].exits, [WorldMapExit { destination: 1, path: 1, bits: 0 }, WorldMapExit { destination: 1, path: 2, bits: 0 }]);
+    assert_eq!(world.nodes[2].position, [0x80000, 0, 0]);
+    assert_eq!((world.paths[1].cost, world.paths[2].bits, world.roaming), (2, 0x40, [[2, 0], [1, 1]]));
+    assert_eq!((world.signs.len(), world.buildings.len(), world.toad_houses.len()), (0, 1, 0));
+    // Its routes are the original's still, and the other worlds are read as ever.
+    assert_eq!(world.routes, original.worlds[2].routes);
+    assert_eq!(maps.worlds[0], original.worlds[0]);
+
+    // A linker may put the list of paths apart from the rest: it then holds the paths the nodes name and what
+    // after them reads as a path, here one more before a word that does not.
+    let apart = place(&mut memory, [vec![0, 0, 0, 0, 1, 2, 0, 0, 2, 0, 0x40, 0, 3, 0, 0x40, 0], vec![0xFF; 4], vec![0; 0x200]].concat());
+    put_u32(&mut memory, record + 4, apart);
+    let maps = parse_world_maps_around(&memory, base, std::slice::from_ref(&hole), 0..overlay.len()).unwrap();
+    assert_eq!((maps.worlds[2].nodes.len(), maps.worlds[2].paths.len()), (3, 4));
+
+    // Without the block the maps are not found, and it is said why; a list in the gap is no list.
+    let error = parse_world_maps(&memory[..overlay.len()], base).unwrap_err();
+    assert!(error.to_string().contains("moved out of overlay 8"), "{error}");
+    put_u32(&mut memory, record + 4, base + hole.start as u32 + 8);
+    assert!(parse_world_maps_around(&memory, base, &[hole], 0..overlay.len()).is_err());
+}
+
+#[test]
+fn world_maps_grow_into_new_tables_after_the_overlay() {
+    let base = 0x020C_C2E0;
+    let overlay = world_map_overlay(base);
+    let mut maps = parse_world_maps(&overlay, base).unwrap();
+    // Unchanged, the new tables read back as the old ones.
+    let same = grow_world_maps(&overlay, base, &maps).unwrap();
+    assert_eq!(parse_world_maps(&same.image, base).unwrap(), maps);
+
+    let world = &mut maps.worlds[4];
+    world.nodes.push(WorldMapNode { kind: 20, position: [64, 0, 0], ..Default::default() });
+    world.paths.push(WorldMapPath { animation: 1, ..Default::default() });
+    world.nodes[0].exits.push(WorldMapExit { destination: 2, path: 1, bits: 1 });
+    world.signs.push(WorldMapMarker { index: 1, position: [1, 2, 3] });
+    world.routes.push(vec![WorldMapStep { path: 1, bits: 0x10 }]);
+    world.routes[0].push(WorldMapStep::default());
+    // The added node is marked on the lower screen by its neighbour: a row down, a little along.
+    let mark = world_map_mark(world, &world.marks, [-0x160 + 64, 0, 64]);
+    assert_eq!(mark, [26, 75]);
+    world.marks.push(mark);
+    world.views[1].field_of_view = 30 << 12;
+    let grown = grow_world_maps(&overlay, base, &maps).unwrap();
+    assert_eq!(parse_world_maps(&grown.image, base).unwrap(), maps);
+    // Every word that points into the new tables is listed, and nothing before them changed but the table of worlds.
+    assert!(grown.pointers.iter().all(|at| u32::from_le_bytes(grown.image[*at..at + 4].try_into().unwrap()) >= base + grown.start as u32));
+    // The table of worlds is at 0x40, and the table of the lower screen's marks ends the overlay.
+    // Before the marks' lists are the camera's views, which are edited where they are.
+    let views = overlay.len() - 9 * 8 - 9 * 8 - 8 * 32;
+    let tables = |at: &usize| (0x40..0x40 + 8 * 0x28).contains(at) || *at >= overlay.len() - 9 * 8 || (views..views + 8 * 32).contains(at);
+    assert!((0..overlay.len()).filter(|at| overlay[*at] != grown.image[*at]).all(|at| tables(&at)));
+
+    // No more than the game has room for, and nothing the world does not have.
+    let mut crowded = maps.clone();
+    crowded.worlds[0].nodes.resize(26, WorldMapNode::default());
+    assert!(grow_world_maps(&overlay, base, &crowded).is_err());
+    // The save patch makes room for more.
+    crowded.more = Some(true);
+    let more = grow_world_maps(&overlay, base, &crowded).unwrap();
+    assert_eq!(parse_world_maps(&more.image, base).unwrap().worlds[0].nodes.len(), 26);
+    let mut astray = maps.clone();
+    astray.worlds[0].routes[0][0].path = 9;
+    assert!(grow_world_maps(&overlay, base, &astray).is_err());
+}
+
+/// A texture animation written out by hand: one material whose texture, twice as wide as the model has it, slides
+/// a quarter of itself along s by the last frame, and stays put along t.
+#[test]
+fn a_texture_animation_slides_a_material_frame_by_frame() {
+    let mut file = b"BTA0".to_vec();
+    file.extend([0xFF, 0xFE, 1, 0, 0, 0, 0, 0, 16, 0, 1, 0, 20, 0, 0, 0]);
+    // A list of one record of `size` bytes, named `name`.
+    let list = |size: u16, name: &[u8; 16]| {
+        let mut list = vec![0, 1, 0, 0, 8, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        list.extend(size.to_le_bytes());
+        list.extend([0, 0]);
+        list.into_iter().chain(vec![0; usize::from(size)]).chain(*name).collect::<Vec<u8>>()
+    };
+    let mut block = b"SRT0\0\0\0\0".to_vec();
+    let mut animations = list(4, b"slide\0\0\0\0\0\0\0\0\0\0\0");
+    let animation = 8 + animations.len();
+    animations[20..24].copy_from_slice(&(animation as u32).to_le_bytes());
+    block.extend(animations);
+    let mut body = b"M\0AT".to_vec();
+    body.extend([3, 0, 0, 0]);
+    let mut materials = list(40, b"water\0\0\0\0\0\0\0\0\0\0\0");
+    let values = 8 + materials.len();
+    let words = [0x3000_0003u32, 0x2000, 0x3000_0003, 0x1000, 0x2000_0003, 0x1000_0000, 0x1000_0003, values as u32, 0x3000_0003, 0];
+    for (word, at) in words.iter().zip((20..).step_by(4)) {
+        materials[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    body.extend(materials);
+    for slide in [0i16, 256, 512] {
+        body.extend(slide.to_le_bytes());
+    }
+    block.extend(body);
+    file.extend(block);
+    let read = crate::parse_nsbta_slides(&file, 0).unwrap();
+    assert_eq!((read.frames, read.tracks.len()), (3, 1));
+    assert_eq!(read.tracks[0], ("water".to_owned(), vec![[0.0, 0.0], [-0.125, 0.0], [-0.25, 0.0]]));
+    assert!(crate::parse_nsbta_slides(&file, 1).is_err());
+    for cut in 0..file.len() {
+        assert!(crate::parse_nsbta_slides(&file[..cut], 0).is_err(), "cut at {cut}");
+    }
+}
+
+/// What apicula makes of the game's own world maps; runs when `BIGSTAR_NSMB_ROM` names a ROM.
+#[test]
+fn a_real_world_map_model_and_its_paths_are_read() {
+    let Ok(rom) = std::env::var("BIGSTAR_NSMB_ROM") else { return };
+    let rom = std::fs::read(rom).unwrap();
+    let find = |name: &[u8]| {
+        // The files are not compressed: find each by a name its own header area holds.
+        let at = rom.windows(name.len()).position(|window| window == name).unwrap();
+        let start = rom[..at].windows(4).rposition(|window| window == b"BMD0" || window == b"BCA0").unwrap();
+        let size = u32::from_le_bytes(rom[start + 8..start + 12].try_into().unwrap()) as usize;
+        rom[start..start + size].to_vec()
+    };
+    let mesh = crate::parse_nsbmd_mesh(&find(b"World1_01\0")).unwrap();
+    assert_eq!(mesh.materials.len(), 24);
+    assert!(mesh.triangles.len() > 1000, "{}", mesh.triangles.len());
+    assert!(mesh.materials.iter().filter(|material| material.texture.is_some()).count() > 15);
+    // The map lies around the origin, a few hundred units across, as the nodes on it do.
+    let xs = mesh.triangles.iter().flat_map(|triangle| triangle.vertices).map(|vertex| vertex.position[0]);
+    let (low, high) = xs.fold((f32::MAX, f32::MIN), |(low, high), x| (low.min(x), high.max(x)));
+    assert!(low < -288.0 && high > 288.0 && high - low < 4000.0, "{low} {high}");
+    assert!(crate::parse_nsbmd_mesh(b"BMD0 but nothing else").is_err());
+
+    // Every world's walks, written back untouched, are the file the game shipped; one moved reads back moved.
+    let mut starts: Vec<usize> = rom.windows(4).enumerate().filter(|(_, window)| *window == b"BCA0").map(|(at, _)| at).collect();
+    starts.retain(|&start| rom[start + 16..].windows(6).take(0x400).any(|window| window == b"move00"));
+    assert_eq!(starts.len(), 8);
+    for start in starts {
+        let size = u32::from_le_bytes(rom[start + 8..start + 12].try_into().unwrap()) as usize;
+        let file = &rom[start..start + size];
+        let mut moves = crate::parse_nsbca_paths(file).unwrap();
+        assert!(crate::write_nsbca_paths(file, &moves).unwrap() == file, "the move file at {start:#x}");
+        for point in &mut moves[3] {
+            point[2] -= 10.25;
+        }
+        moves[3].push([0.0, 6.0, 0.0]);
+        let written = crate::write_nsbca_paths(file, &moves).unwrap();
+        assert_eq!(crate::parse_nsbca_paths(&written).unwrap(), moves);
+    }
+}
+
+#[test]
+fn the_world_maps_file_table_is_found_by_its_shape() {
+    // File numbers 1 to 4 are a model, a joint animation, a texture animation and a placeholder.
+    let path_of = |number: u32| {
+        ["map/a.nsbmd", "map/a_move.nsbca", "map/a.nsbta", "00DUMMY"].get(number.checked_sub(1)? as usize).map(|path| (*path).to_owned())
+    };
+    let row: Vec<u32> = [1, 2, 4, 3].into_iter().chain([4; 12]).collect();
+    // Before the table, words that name files but not of the right kinds.
+    let words: Vec<u32> = [9, 4, 4, 4, 4].into_iter().chain(row.iter().copied().cycle().take(16 * 8)).collect();
+    let overlay: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let files = world_map_files(&overlay, path_of).unwrap();
+    assert_eq!(files.len(), 8);
+    assert_eq!(files[7][..4], ["map/a.nsbmd", "map/a_move.nsbca", "00DUMMY", "map/a.nsbta"]);
+    assert_eq!(world_map_files(&overlay[..overlay.len() - 4], path_of), None);
+    // The worlds' songs lie a fixed way before the files; a table too near the overlay's start has none.
+    assert_eq!(crate::world_map_songs(&overlay, path_of), None);
+    let mut far: Vec<u8> = vec![0xFF; 0x2288];
+    far[0..32].copy_from_slice(&[7u32, 6, 5, 4, 3, 2, 1, 0].map(u32::to_le_bytes).concat());
+    far.extend(&overlay[20..]);
+    assert_eq!(crate::world_map_songs(&far, path_of), Some(vec![7, 6, 5, 4, 3, 2, 1, 0]));
+    far[5] = 0xFF;
+    far[6] = 0xFF;
+    assert_eq!(crate::world_map_songs(&far, path_of), None, "a number that could be no song's");
+}

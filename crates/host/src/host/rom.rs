@@ -70,7 +70,7 @@ fn read_rom(name: &str, bytes: Arc<[u8]>) -> Result<RomReader> {
 }
 
 /// What `path` names when it is a ROM on this machine, which only a host for local ROMs opens.
-fn local_path(shared: &Shared, path: &str) -> Result<PathBuf> {
+pub(super) fn local_path(shared: &Shared, path: &str) -> Result<PathBuf> {
     if !shared.local_files {
         return Err(invalid("This host does not open ROMs by path: upload the ROM instead."));
     }

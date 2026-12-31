@@ -42,7 +42,7 @@ jobs:
       - name: Install what the build and the package need
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config patchelf file libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y pkg-config patchelf file libasound2-dev libwayland-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build the AppImage

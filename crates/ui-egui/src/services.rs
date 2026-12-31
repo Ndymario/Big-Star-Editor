@@ -23,6 +23,15 @@ pub fn rom_extension(name: &str) -> &'static str {
     own_rom_extension(name).unwrap_or("nds")
 }
 
+/// Fills a device's buffer with the next frames, left and right, at the given samples a second.
+pub type SoundFill = Box<dyn FnMut(&mut [[f32; 2]], u32) + Send>;
+
+/// Sound being played. Dropping it stops it.
+pub trait SoundOutput {
+    /// Why the device stopped, once it has.
+    fn error(&self) -> Option<String>;
+}
+
 pub trait Services {
     /// A value stored under `key` by an earlier run, if any.
     fn load(&self, key: &str) -> Option<String>;
@@ -107,9 +116,32 @@ pub trait Services {
         None
     }
 
+    /// Plays what `fill` gives on the machine's speakers, asking for it from another thread, until the answer is dropped.
+    fn play_sound(&self, _fill: SoundFill) -> Result<Box<dyn SoundOutput>, String> {
+        Err(tr!("services.this_build_cannot_play_sound").to_owned())
+    }
+
     /// Shows a folder on this machine in the system's file manager.
     fn open_folder(&self, _path: &str) -> Result<(), String> {
         Err(tr!("services.this_build_cannot_open_folders").to_owned())
+    }
+
+    /// Whether this build can start Blender on this machine: the desktop app can.
+    fn can_use_blender(&self) -> bool {
+        false
+    }
+
+    /// Puts `files` (names and bytes) in the folder kept for `key` and opens Blender on the file to edit there: the
+    /// one already made, or, when there is none or `fresh`, one that the folder's `build.py` builds. Returns where
+    /// that file is.
+    fn open_in_blender(&self, _key: &str, _files: &[(&str, &[u8])], _fresh: bool) -> Result<String, String> {
+        Err(tr!("services.this_build_cannot_use_blender").to_owned())
+    }
+
+    /// Has Blender, without a window, run the `read.py` of the folder kept for `key` on the file edited there, and
+    /// returns what it wrote. Scripts inside that file are not run.
+    fn read_from_blender(&self, _key: &str) -> Result<String, String> {
+        Err(tr!("services.this_build_cannot_use_blender").to_owned())
     }
 }
 
@@ -177,6 +209,23 @@ impl Services for MemoryServices {
 
     fn open_file(&self, _title: &str, _extensions: &[&str]) -> Option<Result<(String, Vec<u8>), String>> {
         self.shelf.lock().ok()?.to_open.pop_front().map(Ok)
+    }
+
+    fn can_use_blender(&self) -> bool {
+        true
+    }
+
+    /// The files are put on the shelf as `key/name`; no program is started.
+    fn open_in_blender(&self, key: &str, files: &[(&str, &[u8])], _fresh: bool) -> Result<String, String> {
+        let mut shelf = self.shelf.lock().map_err(|_| "the shelf is poisoned".to_owned())?;
+        shelf.saved.extend(files.iter().map(|(name, bytes)| (format!("{key}/{name}"), bytes.to_vec())));
+        Ok(format!("{key}/world.blend"))
+    }
+
+    /// What Blender would have written: the next file on the shelf.
+    fn read_from_blender(&self, _key: &str) -> Result<String, String> {
+        let next = self.shelf.lock().ok().and_then(|mut shelf| shelf.to_open.pop_front());
+        next.map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned()).ok_or_else(|| "nothing on the shelf".to_owned())
     }
 
     fn pick_rom(&self, _title: &str) -> Option<String> {

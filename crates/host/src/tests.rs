@@ -1,5 +1,5 @@
 use bigstar_core::{ErrorCode, Fx32};
-use bigstar_formats::{NSMB_LEVEL_BLOCK_COUNT, NsmbLevelObject};
+use bigstar_formats::{AreaSounds, NSMB_LEVEL_BLOCK_COUNT, NsmbLevelObject};
 use bigstar_level::{BackgroundLayer, EditableLevel, IndexedLevelValue, LevelEntityInsertions, LevelEntitySelection, LevelEntityUpdates};
 use bigstar_project::test_support::{RomFile, TempDir, make_narc, make_rom, write_bytes};
 use bigstar_protocol::{
@@ -784,6 +784,36 @@ fn finders_search_every_level_including_unsaved_edits() {
     assert!(found.iter().all(|f| f.area != "course/A01_1"));
     let Response::Found(none) = session.handle(Request::FindEntities { sprites: true, id: 9999 }).unwrap() else { panic!() };
     assert!(none.is_empty());
+    let Response::LevelSounds(sounds) = session.handle(Request::LevelSounds).unwrap() else { panic!() };
+    let open = AreaSounds::of(&opened.course).into_iter().collect::<Vec<_>>();
+    assert!(sounds.len() > 1 && !open.is_empty() && sounds.iter().any(|level| level.title == opened.title && level.sounds == open));
+}
+
+/// Against a real USA ROM, named by `BIGSTAR_NSMB_ROM`: the game's own levels all have the memory for their sounds, or the
+/// way it is counted is wrong. Skipped without one.
+#[test]
+fn a_real_roms_levels_fit_the_sound_memory() {
+    let Some(rom) = std::env::var_os("BIGSTAR_NSMB_ROM") else { return };
+    let dir = TempDir::new("host-sound-memory");
+    let path = dir.path().join("game.nds");
+    std::fs::copy(rom, &path).unwrap();
+    let mut session = Host::for_local_roms(crate::HostOptions::default()).session();
+    session.handle(Request::OpenRom { path: path.to_string_lossy().into_owned() }).unwrap();
+    let Response::FileBytes { bytes, .. } = session.handle(Request::ReadFile { path: "sound_data.sdat".into() }).unwrap() else { panic!() };
+    let archive = bigstar_formats::parse_sound_archive(bytes).unwrap();
+    let Response::LevelSounds(levels) = session.handle(Request::LevelSounds).unwrap() else { panic!() };
+    let mut fullest = (0, String::new());
+    for level in levels.iter().filter(|level| !level.area.contains("/J")) {
+        for area in &level.sounds {
+            let (all, song) = archive.area_memory(*area);
+            assert!(all.fits() && song.is_none_or(|song| song.fits()), "{} {all:?} {song:?}", level.title);
+            fullest = fullest.max((all.used, level.area.clone()));
+        }
+    }
+    // As much as the game itself has in use there, in an emulator.
+    assert_eq!(fullest, (782_744, "course/A08_2".to_owned()));
+    let songs = (0..archive.sequences.len()).filter(|song| archive.sequences[*song].is_some());
+    assert!(songs.into_iter().all(|song| archive.song_memory(song).fits()));
 }
 
 #[test]
@@ -1467,6 +1497,48 @@ fn preferences_persist_and_saves_keep_that_many_backups() {
     assert_eq!((restored.autosave_minutes, restored.backups_kept), (60, 2));
 }
 
+/// What a save overwrites in a module is kept, one backup a save, as many as the project says, and each kind apart.
+#[test]
+fn files_are_backed_up_before_a_save_overwrites_them() {
+    let (fixture, mut session) = with_module("host-file-backups");
+    session.handle(Request::SetPreferences { autosave_minutes: 1, backups_kept: 2 }).unwrap();
+    let sounds = |last: u8| [&include_bytes!("../../ui-egui/assets/demo/demo.sdat")[..], &[last]].concat();
+    let mut save = |files: &[(&str, Vec<u8>)]| {
+        let files = files.iter().map(|(path, bytes)| bigstar_protocol::FileWrite { path: format!("z_new/{path}"), bytes: bytes.clone() }).collect();
+        assert_eq!(session.handle(Request::WriteFiles { files }).unwrap(), Response::Done);
+    };
+    let root = fixture.root.path().join("proj/.bigstar/backups");
+    let kept = |kind: &str| {
+        let mut found: Vec<_> = std::fs::read_dir(&root).into_iter().flatten().map(|entry| entry.unwrap().path()).collect();
+        found.retain(|path| path.file_name().unwrap().to_string_lossy().starts_with(kind));
+        found.sort();
+        found
+    };
+    /// The files in a backup, by name.
+    fn inside(at: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let entries = std::fs::read_dir(at).unwrap().map(|entry| entry.unwrap().path());
+        let files = entries.flat_map(|path| match path.is_dir() {
+            true => inside(&path),
+            false => [(path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&path).unwrap())].into(),
+        });
+        files.collect()
+    }
+    let (sound, tiles, message) = ("sounds.sdat", "tiles.bin", "text.bmg");
+    save(&[(sound, sounds(1)), (tiles, vec![1]), (message, vec![1])]);
+    assert!(!root.exists(), "there was nothing to overwrite");
+    save(&[(sound, sounds(2)), (tiles, vec![2]), (message, vec![2])]);
+    let together = kept("files-");
+    assert_eq!((together.len(), kept("sounds-").len()), (1, 1));
+    assert_eq!(inside(&together[0]), [(message.to_owned(), vec![1]), (tiles.to_owned(), vec![1])].into());
+    assert_eq!(inside(&kept("sounds-")[0]), [(sound.to_owned(), sounds(1))].into());
+    save(&[(tiles, vec![2])]);
+    assert_eq!(kept("files-").len(), 1, "nothing changed");
+    // Many small saves keep the newest two of their own kind, and the sounds' stays.
+    (3..8).for_each(|byte| save(&[(tiles, vec![byte])]));
+    let newest: Vec<_> = kept("files-").iter().map(|backup| inside(backup)[tiles].clone()).collect();
+    assert_eq!((newest, kept("sounds-").len()), (vec![vec![5], vec![6]], 1));
+}
+
 /// Background and foreground screens name tiles and palette rows from where the game loads each layer; read from
 /// zero, every lookup missed and both layers came out blank. A level without a foreground names it 0xFFFF.
 #[test]
@@ -1966,6 +2038,296 @@ fn a_real_rom_edited_directly_draws_and_saves() {
     assert_eq!(open_level(&mut fresh, "course/A01_1").objects[0].x, snapshot.objects[0].x + 3);
     // The other levels are untouched.
     assert_eq!(open_level(&mut fresh, "course/A01_2").objects, open_level(&mut session, "course/A01_2").objects);
+}
+
+/// A real ROM, named by `BIGSTAR_NSMB_ROM`, edited directly: its world maps are read out of the compressed overlay, and
+/// a saved edit is in the file, still compressed and with everything else as it was, when it is opened again.
+#[test]
+fn a_real_roms_world_maps_are_read_and_saved() {
+    let Some(rom) = std::env::var_os("BIGSTAR_NSMB_ROM") else { return };
+    let fixture = Fixture::new("host-real-world-maps");
+    std::fs::create_dir_all(fixture.root.path().join("roms")).unwrap();
+    std::fs::copy(&rom, fixture.root.path().join("roms/game.nds")).unwrap();
+    let mut session = fixture.rom_session();
+    session.handle(Request::OpenRom { path: fixture.full("roms/game.nds") }).unwrap();
+    let Response::WorldMaps(maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    let counts: Vec<(usize, usize)> = maps.worlds.iter().map(|world| (world.nodes.len(), world.paths.len())).collect();
+    // Each world's song, from the game's own list: the original's are numbered in the order of its worlds.
+    assert_eq!(maps.worlds.iter().map(|world| world.song).collect::<Vec<_>>(), (100..108).map(Some).collect::<Vec<_>>());
+    assert_eq!(counts, [(19, 23), (20, 24), (18, 23), (19, 23), (24, 30), (21, 26), (18, 24), (19, 22)]);
+    // The game's own table is eight worlds long, and no world is said to be damaged by a longer one.
+    assert!(!logged(&mut session).iter().any(|line| line.contains("may be damaged")));
+    let first = &maps.worlds[0];
+    // 1-1: the first level, to the right of the start.
+    assert_eq!((first.nodes[1].level, first.nodes[1].kind, first.nodes[1].position), (0, 1, [-0x120, 0, 0]));
+    assert_eq!(first.nodes[0].exits.len(), 1);
+    assert_eq!((first.signs.len(), first.buildings.len(), first.toad_houses.len()), (4, 2, 7));
+    // What each world is drawn with is read from the game's own table: World 4 borrows World 2's tower.
+    assert_eq!(first.files[..2], ["map/w1.nsbmd", "map/w1_move.nsbca"]);
+    assert_eq!((maps.worlds[3].files[0].as_str(), maps.worlds[3].files[8].as_str()), ("map/w4.nsbmd", "map/w2_tower.nsbmd"));
+
+    // The cutscene routes: three in most worlds, five in the last; the first ends by going into the tower.
+    let routes: Vec<usize> = maps.worlds.iter().map(|world| world.routes.len()).collect();
+    assert_eq!(routes, [3, 3, 3, 3, 3, 4, 3, 5]);
+    let steps: Vec<(u8, u8)> = first.routes[0].iter().map(|step| (step.path, step.bits)).collect();
+    assert_eq!(steps, [(0, 0), (1, 0x20), (2, 0), (3, 0), (4, 0), (19, 4)]);
+
+    // The lower screen's marks: one a node, the start at the left of the middle row, and a second list for World 8.
+    assert!(maps.worlds.iter().all(|world| world.marks.len() == world.nodes.len()));
+    assert_eq!((first.marks[0], first.marks[1], maps.worlds[7].marks_late.len()), ([11, 55], [31, 55], 18));
+
+    // The camera's two views are the same for every world: tipped 49 degrees as played, 60 zoomed out.
+    let view = bigstar_formats::WorldMapCamera { height: 0x9000, distance: 0x15_0000, pitch: -0x2_3000, field_of_view: 0x1_2000 };
+    assert!(maps.worlds.iter().all(|world| world.views.len() == 2 && world.views[0] == view));
+    assert_eq!(first.views[1], bigstar_formats::WorldMapCamera { height: -0x1_9000, distance: 0x21_4000, pitch: -0x2_b000, field_of_view: 0x1_4000 });
+
+    let mut edited = maps.clone();
+    edited.worlds[0].views[0].set_tilt_degrees(75.0);
+    edited.worlds[4].views[1].distance = 600 << 12;
+    edited.worlds[0].marks[1] = [40, 35];
+    edited.worlds[7].marks_late[3] = [100, 75];
+    edited.worlds[5].routes[3][1] = bigstar_formats::WorldMapStep { path: 9, bits: 0x10 };
+    edited.worlds[0].nodes[1].position = [-0x110, 0, 0x10];
+    edited.worlds[0].nodes[1].level = 3;
+    edited.worlds[7].paths[12].cost = 1;
+    session.handle(Request::WriteWorldMaps { maps: edited.clone() }).unwrap();
+    // The session that saved reads its own edit back.
+    assert_eq!(session.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(edited.clone()));
+
+    let mut fresh = fixture.rom_session();
+    fresh.handle(Request::OpenRom { path: fixture.full("roms/game.nds") }).unwrap();
+    assert_eq!(fresh.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(edited));
+    assert_eq!(open_level(&mut fresh, "course/A01_1").objects, open_level(&mut session, "course/A01_1").objects);
+
+    // The overlay is the size it was once loaded, and still compressed in the ROM.
+    let mut before = bigstar_project::RomReader::open(&rom).unwrap();
+    let mut after = bigstar_project::RomReader::open(fixture.root.path().join("roms/game.nds")).unwrap();
+    assert_eq!(after.read_overlay(8).unwrap().len(), before.read_overlay(8).unwrap().len());
+    let (before, after) = (before.overlay_entry(8).unwrap(), after.overlay_entry(8).unwrap());
+    assert_eq!(after.reserved >> 24, before.reserved >> 24);
+    assert_eq!((after.ram_address, after.ram_size, after.file_id), (before.ram_address, before.ram_size, before.file_id));
+}
+
+/// A ROM whose world maps were made with Goombatlas, named by `BIGSTAR_GOOMBATLAS_ROM` and copied first: the maps are
+/// read from the overlay and the ARM9 binary, for looking at only, and a save is refused and changes nothing.
+/// Skipped without one.
+#[test]
+fn a_roms_goombatlas_world_maps_are_read_and_not_saved() {
+    let Some(rom) = std::env::var_os("BIGSTAR_GOOMBATLAS_ROM") else { return };
+    let fixture = Fixture::new("host-goombatlas-world-maps");
+    std::fs::create_dir_all(fixture.root.path().join("roms")).unwrap();
+    let file = fixture.root.path().join("roms/game.nds");
+    std::fs::copy(&rom, &file).unwrap();
+    let original = std::fs::read(&file).unwrap();
+    let mut session = fixture.rom_session();
+    session.handle(Request::OpenRom { path: fixture.full("roms/game.nds") }).unwrap();
+    let Response::WorldMaps(maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    println!("{:?}", maps.worlds.iter().map(|world| (world.nodes.len(), world.paths.len())).collect::<Vec<_>>());
+    let said = logged(&mut session);
+    println!("{:?}", said.iter().filter(|line| line.contains("may be damaged")).collect::<Vec<_>>());
+    assert!(maps.read_only);
+    for world in &maps.worlds {
+        assert!(!world.nodes.is_empty() && !world.files.is_empty());
+        // Every exit leads to a node and along a path the world has.
+        assert!(
+            world
+                .nodes
+                .iter()
+                .flat_map(|node| &node.exits)
+                .all(|exit| { usize::from(exit.destination) < world.nodes.len() && usize::from(exit.path) < world.paths.len() })
+        );
+    }
+    let error = session.handle(Request::WriteWorldMaps { maps }).unwrap_err();
+    assert!(error.message.contains("Goombatlas"), "{error:?}");
+    assert!(std::fs::read(&file).unwrap() == original);
+}
+
+/// A real NCPatcher project whose own sources replace the table of worlds, named by `BIGSTAR_WORLD_MAP_OVERRIDDEN`:
+/// its maps are not shown, and the module and an import are refused, each naming the sources; nothing of it changes.
+#[test]
+fn a_real_project_whose_code_replaces_the_world_maps_is_left_alone() {
+    let Some(project) = std::env::var_os("BIGSTAR_WORLD_MAP_OVERRIDDEN").map(std::path::PathBuf::from) else { return };
+    let options = crate::HostOptions { mount_virtual_rom: false, ..crate::HostOptions::default() };
+    let mut session = Host::for_desktop_with_options(project.parent().unwrap(), options).unwrap().session();
+    session.handle(Request::OpenProject { path: project.file_name().unwrap().to_string_lossy().into_owned() }).unwrap();
+    let config = std::fs::read(project.join("ncpatcher.yaml")).unwrap();
+    let rom = std::env::var("BIGSTAR_GOOMBATLAS_ROM").unwrap_or_default();
+    for request in [Request::WorldMaps, Request::GrowWorldMaps, Request::ImportWorldMaps { path: rom, files: true }] {
+        let refused = session.handle(request).unwrap_err();
+        assert!(refused.message.contains("own code replaces the world maps"), "{}", refused.message);
+        println!("{}", refused.message);
+    }
+    assert_eq!(std::fs::read(project.join("ncpatcher.yaml")).unwrap(), config);
+    assert!(!project.join("modules/bigstar-world-maps").exists());
+}
+
+/// A real NCPatcher project, named by `BIGSTAR_WORLD_MAP_LIST_PATCH` and changed where it lies, so a scratch copy
+/// with the world map module off, whose clean ROM is `BIGSTAR_NSMB_ROM`: a source of its own that patches a word of
+/// World 1's nodes is named when the maps open, a save that changes that list is refused and one that does not is
+/// taken, and with the module on the patch is said to do nothing. Skipped without both.
+#[test]
+fn a_real_projects_own_patches_inside_the_lists_are_named_and_not_patched_twice() {
+    let (Some(project), Ok(rom)) =
+        (std::env::var_os("BIGSTAR_WORLD_MAP_LIST_PATCH").map(std::path::PathBuf::from), std::env::var("BIGSTAR_NSMB_ROM"))
+    else {
+        return;
+    };
+    let mut clean = bigstar_project::RomReader::open(std::path::Path::new(&rom)).unwrap();
+    let ram = clean.overlay_entry(8).unwrap().ram_address;
+    // The first list is World 1's nodes; the second word of a node holds its level.
+    let nodes = bigstar_formats::world_map_lists(&clean.read_overlay(8).unwrap(), ram).unwrap().remove(0);
+    let source = project.join("modules/coop/source9/invented_tweak.cpp");
+    // Maps saved there before may already change that list, which would itself be a patch on the same words.
+    let _ = std::fs::remove_file(project.join("modules/coop/source9/bigstar_world_maps.s"));
+    std::fs::write(&source, format!("#include \"nsmb.hpp\"\nncp_over({:#010x}, 8) = 0x000800B9;\n", nodes.start + 4)).unwrap();
+    let options = crate::HostOptions { mount_virtual_rom: false, ..crate::HostOptions::default() };
+    let mut session = Host::for_desktop_with_options(project.parent().unwrap(), options).unwrap().session();
+    session.handle(Request::OpenProject { path: project.file_name().unwrap().to_string_lossy().into_owned() }).unwrap();
+    let Response::WorldMaps(maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    let said = logged(&mut session);
+    assert!(said.iter().any(|line| line.contains("invented_tweak.cpp") && line.contains("refused")), "{said:#?}");
+    println!("{said:#?}");
+    // Another node of that list: the patch may reach it, for all its mark says.
+    let mut same = maps.clone();
+    same.worlds[0].nodes[3].level ^= 1;
+    let refused = session.handle(Request::WriteWorldMaps { maps: same }).unwrap_err();
+    assert!(refused.message.contains("invented_tweak.cpp") && refused.message.contains("Nothing was saved"), "{}", refused.message);
+    println!("{}", refused.message);
+    let mut other = maps.clone();
+    other.worlds[0].paths[2].cost ^= 1;
+    session.handle(Request::WriteWorldMaps { maps: other.clone() }).unwrap();
+    session.handle(Request::GrowWorldMaps).unwrap();
+    logged(&mut session);
+    session.handle(Request::WorldMaps).unwrap();
+    let said = logged(&mut session);
+    assert!(said.iter().any(|line| line.contains("invented_tweak.cpp") && line.contains("no longer has any effect")), "{said:#?}");
+    let mut grown = other;
+    grown.worlds[0].nodes[3].level ^= 1;
+    grown.room = Some(true);
+    session.handle(Request::WriteWorldMaps { maps: grown }).unwrap();
+}
+
+/// A ROM with Goombatlas maps, named by `BIGSTAR_GOOMBATLAS_ROM`, brought into a real NCPatcher project, named by
+/// `BIGSTAR_WORLD_MAP_IMPORT_INTO` and changed where it lies, so a scratch copy: its world map module is turned on, the
+/// ROM's maps are read, saved into the module and read back the same. The build is run by hand. Skipped without both.
+#[test]
+fn goombatlas_world_maps_are_imported_into_a_real_project() {
+    let (Some(rom), Some(project)) = (std::env::var_os("BIGSTAR_GOOMBATLAS_ROM"), std::env::var_os("BIGSTAR_WORLD_MAP_IMPORT_INTO")) else { return };
+    let project = std::path::PathBuf::from(project);
+    let options = crate::HostOptions { mount_virtual_rom: false, ..crate::HostOptions::default() };
+    let mut session = Host::for_desktop_with_options(project.parent().unwrap(), options).unwrap().session();
+    session.handle(Request::OpenProject { path: project.file_name().unwrap().to_string_lossy().into_owned() }).unwrap();
+    session.handle(Request::GrowWorldMaps).unwrap();
+    let Response::WorldMaps(ours) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    let import = Request::ImportWorldMaps { path: rom.to_string_lossy().into_owned(), files: true };
+    let Response::ImportedWorldMaps { maps: theirs, files, .. } = session.handle(import).unwrap() else { panic!() };
+    let said = logged(&mut session);
+    assert!(said.iter().any(|line| line.contains("made with Goombatlas")), "{said:#?}");
+    println!("{said:#?}");
+    let mut maps = ours.clone();
+    for (world, theirs) in maps.worlds.iter_mut().zip(&theirs.worlds) {
+        *world = bigstar_formats::WorldMap {
+            files: world.files.clone(),
+            marks: world.marks.clone(),
+            marks_late: world.marks_late.clone(),
+            ..theirs.clone()
+        };
+    }
+    session.handle(Request::WriteWorldMaps { maps: maps.clone() }).unwrap();
+    session.handle(Request::WriteFiles { files }).unwrap();
+    assert_eq!(session.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(maps));
+}
+
+/// A real NCPatcher project, named by `BIGSTAR_WORLD_MAP_PROJECT` and changed where it lies, so a scratch copy: its
+/// world map module is turned on, the maps read the same after it, and a node, a path and a route step are added.
+/// The build that proves the result is run by hand. Skipped without one.
+#[test]
+fn a_real_projects_world_maps_grow_with_the_module() {
+    let Some(project) = std::env::var_os("BIGSTAR_WORLD_MAP_PROJECT").map(std::path::PathBuf::from) else { return };
+    let options = crate::HostOptions { mount_virtual_rom: false, ..crate::HostOptions::default() };
+    let mut session = Host::with_options(project.parent().unwrap(), options).unwrap().session();
+    session.handle(Request::OpenProject { path: project.file_name().unwrap().to_string_lossy().into_owned() }).unwrap();
+    let Response::WorldMaps(before) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    session.handle(Request::GrowWorldMaps).unwrap();
+    let Response::WorldMaps(mut maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    assert_eq!(maps.room, Some(true));
+    assert_eq!(maps.worlds, before.worlds);
+    if std::env::var_os("BIGSTAR_WORLD_MAP_ADD").is_none() {
+        return;
+    }
+
+    // A node above 1-1, reached by a new path that plays the walk of the path out of the start; when the app has
+    // added a node already, its path instead. The path is open from the first: the start's list of paths says so.
+    let world = &mut maps.worlds[0];
+    if world.nodes.len() == 19 {
+        let (node, path) = (world.nodes.len() as u8, world.paths.len() as u8);
+        world.nodes.push(bigstar_formats::WorldMapNode { level: 0xB9, kind: 20, position: [-0x120, 0, -0x40], ..Default::default() });
+        world.paths.push(bigstar_formats::WorldMapPath { animation: 0, cost: 0, bits: 0 });
+        world.nodes[1].exits.push(bigstar_formats::WorldMapExit { destination: node, path, bits: 2 });
+        world.nodes[node as usize].exits.push(bigstar_formats::WorldMapExit { destination: 1, path, bits: 0x40 });
+        world.routes[0].push(bigstar_formats::WorldMapStep { path: 19, bits: 0x08 });
+        world.marks.push(bigstar_formats::world_map_mark(world, &world.marks, [-0x120, 0, -0x40]));
+    }
+    let newest = world.paths.len() as u8 - 1;
+    let open = &mut world.nodes[0].reveal_paths[0];
+    if !open.contains(&newest) {
+        *open.iter_mut().find(|path| **path == 0).unwrap() = newest;
+    }
+    session.handle(Request::WriteWorldMaps { maps: maps.clone() }).unwrap();
+    assert_eq!(session.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(maps));
+    if std::env::var_os("BIGSTAR_WORLD_MAP_MORE").is_none() {
+        return;
+    }
+
+    // The save patch, for a USA project: World 1 is filled to the save file's 25 nodes and 30 paths, then node 25
+    // is joined to the start by path 30 and node 26 to that by path 31, both open from the first.
+    session.handle(Request::SetWorldMapSavePatch { on: true }).unwrap();
+    let Response::WorldMaps(mut maps) = session.handle(Request::WorldMaps).unwrap() else { panic!() };
+    assert_eq!(maps.more, Some(true));
+    let world = &mut maps.worlds[0];
+    let [x, y, z] = world.nodes[0].position;
+    let animation = world.paths.last().unwrap().animation;
+    while world.nodes.len() < 25 {
+        let along = world.nodes.len() as i32 * 0x20;
+        world.nodes.push(bigstar_formats::WorldMapNode { level: 0xB9, kind: 20, position: [x + along, y, z + 0x80], ..Default::default() });
+    }
+    world.paths.resize(30, bigstar_formats::WorldMapPath { animation, cost: 0, bits: 0 });
+    for from in [0, 25] {
+        let (node, path) = (world.nodes.len() as u8, world.paths.len() as u8);
+        world.nodes.push(bigstar_formats::WorldMapNode {
+            level: 0xB9,
+            kind: 20,
+            position: [x - 0x40 * (i32::from(node) - 24), y, z],
+            ..Default::default()
+        });
+        world.paths.push(bigstar_formats::WorldMapPath { animation, cost: 0, bits: 0 });
+        world.nodes[from].exits.push(bigstar_formats::WorldMapExit { destination: node, path, bits: 3 });
+        world.nodes[node as usize].exits.push(bigstar_formats::WorldMapExit { destination: from as u8, path, bits: 1 | 0x40 });
+        *world.nodes[0].reveal_paths[0].iter_mut().find(|path| **path == 0).unwrap() = path;
+    }
+    // With BIGSTAR_WORLD_MAP_LEVEL the last node is a level, 1-1 again, whose clearing opens a path to one more node.
+    if std::env::var_os("BIGSTAR_WORLD_MAP_LEVEL").is_some() {
+        let (node, path) = (world.nodes.len() as u8, world.paths.len() as u8);
+        let last = node as usize - 1;
+        (world.nodes[last].level, world.nodes[last].kind, world.nodes[last].bits) = (world.nodes[1].level, world.nodes[1].kind, world.nodes[1].bits);
+        world.nodes[last].reveal_paths[0][0] = path;
+        world.nodes.push(bigstar_formats::WorldMapNode { level: 0xB9, kind: 20, position: [x - 0x40 * 4, y, z], ..Default::default() });
+        world.paths.push(bigstar_formats::WorldMapPath { animation, cost: 0, bits: 1 });
+        world.nodes[last].exits.push(bigstar_formats::WorldMapExit { destination: node, path, bits: 3 });
+        world.nodes[node as usize].exits.push(bigstar_formats::WorldMapExit { destination: last as u8, path, bits: 1 | 0x40 });
+    }
+    // Each added node gets its mark on the lower screen from where it stands.
+    for node in world.marks.len()..world.nodes.len() {
+        world.marks.push(bigstar_formats::world_map_mark(world, &world.marks, world.nodes[node].position));
+    }
+    // Left of the start is off the picture, so the three nodes there are marked by hand, along its empty lower row.
+    if std::env::var_os("BIGSTAR_WORLD_MAP_LEVEL").is_some() {
+        world.marks[25..].copy_from_slice(&[[31, 75], [51, 75], [71, 75]]);
+    }
+    session.handle(Request::WriteWorldMaps { maps: maps.clone() }).unwrap();
+    assert_eq!(session.handle(Request::WorldMaps).unwrap(), Response::WorldMaps(maps));
+    // What only the patch makes room for keeps it on.
+    assert!(session.handle(Request::SetWorldMapSavePatch { on: false }).is_err());
 }
 
 /// A real ROM, named by `BIGSTAR_NSMB_ROM`, uploaded and downloaded in pieces of the size frontends send: untouched, it

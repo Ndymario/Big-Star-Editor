@@ -50,6 +50,7 @@ enum Leave {
 enum Confirm {
     Leave(Leave),
     Close(LevelId),
+    CloseSounds,
     Quit,
 }
 
@@ -83,6 +84,8 @@ enum Left {
     Layers,
     Palette,
     Filesystem,
+    WorldMaps,
+    Sounds,
 }
 
 /// The right-hand panel's two tabs.
@@ -133,6 +136,8 @@ pub struct BigStarApp {
     pub(crate) files: FilesDock,
     left: Left,
     layer_list: crate::layer_list::LayerListState,
+    /// What is typed above the list of sounds.
+    sound_filter: String,
     side: Side,
     /// The canvas toolbar's switches, the same on every canvas.
     canvas_options: CanvasOptions,
@@ -438,6 +443,7 @@ impl BigStarApp {
             files: FilesDock::default(),
             left: Left::default(),
             layer_list: Default::default(),
+            sound_filter: String::new(),
             side: Side::default(),
             canvas_options,
             grids,
@@ -854,6 +860,15 @@ impl BigStarApp {
         if let Some((bytes, target)) = session.banner.take() {
             self.workspace.open_banner(&bytes, &target);
         }
+        // A world asked for from the World Maps tab: shown at once when the maps are here, else when they arrive.
+        if let Some(world) = session.open_world {
+            let maps = session.world_maps.take();
+            if self.workspace.show_world_map(world, maps, session.project_epoch) {
+                session.open_world = None;
+            } else {
+                session.request_world_maps();
+            }
+        }
         if let Some(resources) = session.tileset_resources.take() {
             let title = crate::layer_list::title(session, &resources.subject);
             match crate::tileset_editor::TilesetDoc::open(resources, &title) {
@@ -880,6 +895,9 @@ impl BigStarApp {
             && let Some(level) = self.workspace.asking_close.take()
         {
             self.confirm = Some(Confirm::Close(level));
+        }
+        if self.confirm.is_none() && std::mem::take(&mut self.workspace.sounds.asking_close) {
+            self.confirm = Some(Confirm::CloseSounds);
         }
     }
 
@@ -938,9 +956,12 @@ impl BigStarApp {
     }
 
     /// Closing the window with unsaved edits asks first.
+    fn unsaved(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::dirty) || self.workspace.sounds.dirty()
+    }
+
     fn guard_quit(&mut self, ctx: &egui::Context) {
-        let dirty = self.session.as_ref().is_some_and(Session::dirty);
-        if dirty && !self.allow_quit && ctx.input(|i| i.viewport().close_requested()) {
+        if self.unsaved() && !self.allow_quit && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.confirm = Some(Confirm::Quit);
         }
@@ -1047,7 +1068,7 @@ impl BigStarApp {
             let rom_mode = session.rom_mode();
             let has_project = session.project.is_some();
             // What undo and redo would take back, for the Edit menu and the toolbar both.
-            let (mut undo_names, mut redo_names, mut can_undo, mut can_redo, can_save) =
+            let (mut undo_names, mut redo_names, mut can_undo, mut can_redo, mut can_save) =
                 session.level().map_or((Vec::new(), Vec::new(), false, false, false), |view| {
                     let s = &view.snapshot;
                     (s.undo_names.clone(), s.redo_names.clone(), idle && s.can_undo, idle && s.can_redo, idle && s.dirty)
@@ -1055,6 +1076,9 @@ impl BigStarApp {
             // A graphics editor in front keeps its own history.
             if let Some(history) = workspace.editor_history() {
                 (undo_names, redo_names, can_undo, can_redo) = history;
+            }
+            if workspace.sound_in_front() {
+                can_save = workspace.sounds.dirty();
             }
             // A ROM opened without a workspace is the whole connection, so closing it ends the connection.
             let close_host = if session.has_workspace() {
@@ -1146,6 +1170,20 @@ impl BigStarApp {
                         if Button::menu(tr!("app.output")).selected(builds.show_output).show(ui).clicked() {
                             builds.show_output = !builds.show_output;
                             ui.close();
+                        }
+                        // The world map view's axes, in its corner: only a world map has them.
+                        // And whether that view may be turned and tipped past what the game's own camera does.
+                        use crate::world_map::{GIZMO_KEY, LIMIT_KEY, set_view_switch, view_switch};
+                        for (key, default, name, tip) in [
+                            (GIZMO_KEY, true, tr!("app.menu.world_map_gizmo"), tr!("app.menu.world_map_gizmo_tip")),
+                            (LIMIT_KEY, false, tr!("app.menu.world_map_limit"), tr!("app.menu.world_map_limit_tip")),
+                        ] {
+                            let on = view_switch(&ctx, services, key, default);
+                            let item = Button::menu(name).selected(on).enabled(workspace.world_maps.is_some()).show(ui);
+                            if item.on_hover_text(tip).on_disabled_hover_text(tr!("app.menu.world_map_gizmo_off")).clicked() {
+                                set_view_switch(&ctx, services, key, !on);
+                                ui.close();
+                            }
                         }
                     });
                     if !rom_mode {
@@ -1341,12 +1379,31 @@ impl BigStarApp {
                     (Left::Layers, tr!("app.tab.layers")),
                     (Left::Palette, tr!("app.tab.palette")),
                     (Left::Filesystem, tr!("app.tab.filesystem")),
+                    (Left::WorldMaps, tr!("app.tab.world_maps")),
+                    (Left::Sounds, tr!("app.tab.sounds")),
                 ],
             );
             ui.add_space(2.0);
             match self.left {
                 Left::Filesystem => self.files.show(ui, session, &*self.services),
+                Left::WorldMaps => {
+                    if session.project.is_none() {
+                        ui.weak(tr!("app.world_maps_need_a_rom"));
+                    }
+                    let shown = self.workspace.world_maps.as_ref().map(|(_, view)| view.world);
+                    for world in (0..bigstar_formats::WORLD_MAP_COUNT).filter(|_| session.project.is_some()) {
+                        let name = level_list::shown_name(&format!("World {}", world + 1));
+                        if controls::Row::new(name).selected(shown == Some(world)).show(ui).clicked() {
+                            session.open_world = Some(world);
+                        }
+                    }
+                }
                 Left::Layers => crate::layer_list::show(ui, session, &mut self.layer_list),
+                Left::Sounds => {
+                    if let Some(action) = crate::sounds::show(ui, session, &mut self.sound_filter, &self.workspace.sounds) {
+                        self.workspace.sound(&*self.services, action);
+                    }
+                }
                 Left::Levels => {
                     if let Some(path) = level_list::show(ui, session, self.workspace.previewed()) {
                         // A level row hands the person over to its file.
@@ -1760,6 +1817,7 @@ impl BigStarApp {
         let undownloaded = self.session.as_ref().is_some_and(|session| session.undownloaded);
         let (text, leave) = match question {
             Confirm::Close(_) => (tr!("app.confirm.close_text"), tr!("app.confirm.close_leave")),
+            Confirm::CloseSounds => (tr!("app.confirm.close_sounds_text"), tr!("app.confirm.close_leave")),
             Confirm::Quit if undownloaded => (tr!("app.confirm.quit_download_text"), tr!("app.confirm.quit_download_leave")),
             Confirm::Leave(_) if undownloaded => (tr!("app.confirm.leave_download_text"), tr!("app.confirm.leave_download_leave")),
             Confirm::Quit => (tr!("app.confirm.quit_text"), tr!("app.confirm.quit_leave")),
@@ -1790,6 +1848,7 @@ impl BigStarApp {
                             self.workspace.discard_document(session, level);
                         }
                     }
+                    Confirm::CloseSounds => self.workspace.discard_sounds(),
                     Confirm::Quit => {
                         self.allow_quit = true;
                         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1857,6 +1916,7 @@ impl BigStarApp {
             Action::Undo => session.undo(),
             Action::Redo => session.redo(),
             Action::History { undo, steps } => session.step_history(undo, steps),
+            Action::Save if self.workspace.sound_in_front() => self.workspace.sounds.save(session),
             Action::Save => session.save(),
             Action::Leave(target) => self.request_leave(target),
             Action::OpenProject(path) => session.open_project(&path),
@@ -1885,7 +1945,7 @@ impl BigStarApp {
     }
 
     fn request_leave(&mut self, target: Leave) {
-        if self.session.as_ref().is_some_and(Session::dirty) {
+        if self.unsaved() {
             self.confirm = Some(Confirm::Leave(target));
         } else {
             self.leave(target);

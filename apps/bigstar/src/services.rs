@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use bigstar_client::{Connection, HostInfo, InProcess, Waker};
 use bigstar_host::Host;
-use bigstar_ui_egui::{ROM_EXTENSIONS, Services};
+use bigstar_ui_egui::{ROM_EXTENSIONS, Services, SoundFill, SoundOutput};
 
 pub struct NativeServices {
     file: Option<PathBuf>,
@@ -27,6 +27,44 @@ fn settings_path() -> Option<PathBuf> {
 /// took the editor down before it could draw (main.rs).
 pub fn start_marker() -> Option<PathBuf> {
     Some(settings_path()?.with_file_name("starting-wgpu"))
+}
+
+/// The file Blender edits, in a world's folder.
+const BLENDER_FILE: &str = "world.blend";
+
+/// Beside the settings: a folder for each world opened in Blender. A key is letters, digits, `-` and `_`.
+fn blender_folder(key: &str) -> Result<PathBuf, String> {
+    let plain = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let settings = settings_path().filter(|_| plain).ok_or("there is nowhere to keep files for Blender")?;
+    Ok(settings.with_file_name("blender").join(key))
+}
+
+/// Blender's program: the one `BIGSTAR_BLENDER` names, else where each system installs it, else `blender` on the
+/// PATH.
+fn find_blender() -> Result<PathBuf, String> {
+    if let Some(named) = std::env::var_os("BIGSTAR_BLENDER") {
+        return Ok(PathBuf::from(named));
+    }
+    let mut places: Vec<PathBuf> = Vec::new();
+    if cfg!(target_os = "macos") {
+        let inside = "Blender.app/Contents/MacOS/Blender";
+        places.push(PathBuf::from("/Applications").join(inside));
+        places.extend(std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Applications").join(inside)));
+    }
+    if cfg!(windows) {
+        // One folder for each version installed: the newest by name.
+        let installs = std::env::var_os("ProgramFiles").map(|files| PathBuf::from(files).join("Blender Foundation"));
+        let mut versions: Vec<PathBuf> =
+            installs.and_then(|folder| std::fs::read_dir(folder).ok()).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+        versions.sort();
+        places.extend(versions.into_iter().rev().map(|version| version.join("blender.exe")));
+    }
+    let name = if cfg!(windows) { "blender.exe" } else { "blender" };
+    places.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths).map(|folder| folder.join(name)));
+    places
+        .into_iter()
+        .find(|place| place.is_file())
+        .ok_or_else(|| "Blender was not found. Install it, or set BIGSTAR_BLENDER to its program.".to_owned())
 }
 
 impl NativeServices {
@@ -112,6 +150,61 @@ impl Services for NativeServices {
             "xdg-open"
         };
         std::process::Command::new(opener).arg(path).spawn().map(drop).map_err(|e| format!("could not run {opener}: {e}"))
+    }
+
+    fn can_use_blender(&self) -> bool {
+        true
+    }
+
+    fn open_in_blender(&self, key: &str, files: &[(&str, &[u8])], fresh: bool) -> Result<String, String> {
+        let blender = find_blender()?;
+        let folder = blender_folder(key)?;
+        std::fs::create_dir_all(&folder).map_err(|e| format!("could not make {}: {e}", folder.display()))?;
+        for (name, bytes) in files {
+            bigstar_core::write_file_atomically(&folder.join(name), bytes).map_err(|e| e.message)?;
+        }
+        let edited = folder.join(BLENDER_FILE);
+        let mut command = std::process::Command::new(&blender);
+        // A file made before is the person's work: it is opened as it is unless they ask to start over, and then
+        // Blender keeps the old one beside the new as its backup.
+        if edited.is_file() && !fresh {
+            // A file made before colours were shown as the game shows them is shown so too; it is not saved here.
+            command.arg(&edited).args(["--python-expr", "import bpy; bpy.context.scene.view_settings.view_transform = 'Standard'"]);
+        } else {
+            command.arg("--python").arg(folder.join("build.py"));
+        }
+        command.spawn().map_err(|e| format!("could not run {}: {e}", blender.display()))?;
+        Ok(edited.to_string_lossy().into_owned())
+    }
+
+    fn read_from_blender(&self, key: &str) -> Result<String, String> {
+        let blender = find_blender()?;
+        let folder = blender_folder(key)?;
+        let (edited, read) = (folder.join(BLENDER_FILE), folder.join("read.json"));
+        if !edited.is_file() {
+            return Err(format!("There is no {} yet: open the world in Blender first, and save it there.", edited.display()));
+        }
+        // What an earlier run wrote is not this run's answer.
+        let _ = std::fs::remove_file(&read);
+        // No window, none of the person's add-ons or startup file, and no script the file carries.
+        // shortcut: the window waits the second or two Blender takes; run it on a thread when that is felt.
+        let ran = std::process::Command::new(&blender)
+            .args(["--background", "--factory-startup", "--disable-autoexec"])
+            .arg(&edited)
+            .arg("--python")
+            .arg(folder.join("read.py"))
+            .arg("--")
+            .arg(&read)
+            .output()
+            .map_err(|e| format!("could not run {}: {e}", blender.display()))?;
+        std::fs::read_to_string(&read).map_err(|_| {
+            let said = String::from_utf8_lossy(&ran.stderr);
+            format!("Blender did not read {}: {}", edited.display(), said.lines().last().unwrap_or("it said nothing"))
+        })
+    }
+
+    fn play_sound(&self, fill: SoundFill) -> Result<Box<dyn SoundOutput>, String> {
+        crate::sound::play(fill)
     }
 
     fn pick_folder(&self) -> Option<String> {

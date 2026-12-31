@@ -6,15 +6,17 @@ use std::sync::Arc;
 
 use bigstar_client::{Connection, ConnectionState, Incoming};
 use bigstar_core::Error;
+use bigstar_formats::SoundArchive;
 use bigstar_protocol::{
     ActorCatalog, DirectoryListing, DrawCommand, Event, FileWrite, FilesystemListing, FoundEntity, GraphicsSubject, LayerListing, LevelBytes,
-    LevelEdit, LevelId, LevelListing, LevelSnapshot, LogLevel, ProjectData, ProjectInfo, ProjectMode, ProjectSettings, ProjectSummary,
+    LevelEdit, LevelId, LevelListing, LevelSnapshot, LevelSounds, LogLevel, ProjectData, ProjectInfo, ProjectMode, ProjectSettings, ProjectSummary,
     ROM_CHUNK_BYTES, RecoverableLevel, Request, RequestId, Response, ResponseResult, TextureData, TextureId, TilesetResources,
 };
 use bigstar_protocol::{BuildConfigKind, BuildDiagnostic, BuildEvent, BuildOutcome, DiagnosticLevel};
 
 use crate::i18n::tr;
 use crate::level_view::{ActorIndex, ActorKey, CanvasOptions, LevelView};
+use crate::sounds::ARCHIVES;
 
 /// What a request in flight was for, so its response lands in the right place.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,12 +52,22 @@ enum Pending {
     Filesystem,
     ListArchive(String),
     ReadFile(FileRead),
+    /// One of `sounds::ARCHIVES`.
+    SoundArchive(usize),
+    /// Writing one of them.
+    SoundSave(usize),
+    LevelSounds,
     /// A file write or removal: when it is answered the listing is fetched again.
     FileChange,
     FileTargets(String),
     Settings,
     Banner,
     BannerWrite,
+    WorldMaps,
+    WorldMapsWrite,
+    WorldMapsImport,
+    WorldMapsGrow,
+    WorldMapsMore(bool),
     TilesetResources,
     BuildConfig,
     Migrate,
@@ -106,6 +118,16 @@ pub enum FileRead {
     Extract,
     /// A palette or graphics file an editor pairs the open one with.
     Companion,
+    /// A world's model or path animations, for the world map editor to draw.
+    WorldMap,
+}
+
+/// A sound archive as the host last gave it.
+#[derive(Default)]
+pub struct SoundSlot {
+    asked: bool,
+    /// What it holds, or why it could not be read.
+    pub archive: Option<Result<Arc<SoundArchive>, String>>,
 }
 
 /// Why a level is being opened.
@@ -168,6 +190,9 @@ const LOG_LIMIT: usize = 500;
 /// The level list a project keeps in its root, which the host reads in place of its own.
 const PROJECT_LEVEL_LIST: &str = "levels.yaml";
 
+/// The `log` target of what the Output panel shows: the desktop app writes it to the terminal it was started from.
+pub const OUTPUT_LOG: &str = "bigstar::output";
+
 pub struct Session {
     conn: Box<dyn Connection>,
     pub state: ConnectionState,
@@ -198,10 +223,30 @@ pub struct Session {
     pub listed_archives: HashSet<String>,
     /// File bytes that arrived, for whoever asked: (path, why, bytes).
     pub file_reads: Vec<(String, FileRead, Vec<u8>)>,
+    /// The sound archives, once the Music & Sound tab has asked for them.
+    pub sounds: [SoundSlot; ARCHIVES.len()],
+    /// The sound archives whose saving was answered since this was last taken, and whether they were saved.
+    pub sounds_saved: Vec<(usize, bool)>,
+    /// What each level loads of the sounds, once asked for.
+    pub level_sounds: Option<Arc<Vec<LevelSounds>>>,
+    level_sounds_asked: bool,
     /// Which variants already hold a module copy of a path, once asked.
     pub file_targets: Option<(String, Vec<String>)>,
     /// The ROM banner, once asked for: its bytes and the configured file an edit goes to.
     pub banner: Option<(Vec<u8>, String)>,
+    /// The world the person asked to see the map of, from 0, until the workspace shows it.
+    pub open_world: Option<usize>,
+    /// The world maps, once asked for, and whether the last ones sent were written.
+    pub world_maps: Option<bigstar_formats::WorldMaps>,
+    pub world_maps_saved: bool,
+    /// Another ROM's world maps, read to be brought into the open ones, and the files that come with them.
+    pub world_maps_imported: Option<(bigstar_formats::WorldMaps, Vec<bigstar_protocol::FileWrite>, Vec<String>)>,
+    /// The host turned the project's world map module on.
+    pub world_maps_grown: bool,
+    /// The host added the world map module's save patch (`true`) or took it away.
+    pub world_maps_more: Option<bool>,
+    /// Grows when the project goes, so a document of the old one is told apart.
+    pub project_epoch: u64,
     /// A level's tilesets and backgrounds as files, once asked for.
     pub tileset_resources: Option<TilesetResources>,
     pub build: BuildState,
@@ -267,8 +312,19 @@ impl Session {
             filesystem_requested: false,
             listed_archives: HashSet::new(),
             file_reads: Vec::new(),
+            sounds: Default::default(),
+            sounds_saved: Vec::new(),
+            level_sounds: None,
+            level_sounds_asked: false,
             file_targets: None,
             banner: None,
+            open_world: None,
+            world_maps: None,
+            world_maps_saved: false,
+            world_maps_imported: None,
+            world_maps_grown: false,
+            world_maps_more: None,
+            project_epoch: 0,
             tileset_resources: None,
             build: BuildState::default(),
             build_config: None,
@@ -565,6 +621,47 @@ impl Session {
         self.request(Request::ReadFile { path: path.to_owned() }, Pending::ReadFile(purpose));
     }
 
+    /// Fetches the sound archives if they have never been fetched.
+    pub fn request_sounds(&mut self) {
+        for (index, path) in ARCHIVES.iter().enumerate() {
+            if self.project.is_some()
+                && let Some(slot) = self.sounds.get_mut(index).filter(|slot| !slot.asked)
+            {
+                slot.asked = true;
+                self.request(Request::ReadFile { path: (*path).to_owned() }, Pending::SoundArchive(index));
+            }
+        }
+    }
+
+    /// Fetches the sound archives again if they have been. What they held stays until the answer.
+    fn refresh_sounds(&mut self) {
+        self.level_sounds_asked = false;
+        if self.sounds.iter().any(|slot| slot.asked) {
+            self.sounds.iter_mut().for_each(|slot| slot.asked = false);
+            self.request_sounds();
+        }
+    }
+
+    /// A sound archive that has been read.
+    pub fn sound_archive(&self, index: usize) -> Option<&Arc<SoundArchive>> {
+        self.sounds.get(index)?.archive.as_ref()?.as_ref().ok()
+    }
+
+    pub fn save_sounds(&mut self, index: usize, bytes: Vec<u8>) {
+        if let Some(path) = ARCHIVES.get(index) {
+            self.request(Request::WriteFile { path: (*path).to_owned(), bytes }, Pending::SoundSave(index));
+        }
+    }
+
+    /// Asks what each level loads of the sounds, unless that was asked since anything was last saved. What there was
+    /// stays until the answer.
+    pub fn request_level_sounds(&mut self) {
+        if !self.level_sounds_asked {
+            self.level_sounds_asked = true;
+            self.request(Request::LevelSounds, Pending::LevelSounds);
+        }
+    }
+
     pub fn write_file(&mut self, path: &str, bytes: Vec<u8>) {
         self.request(Request::WriteFile { path: path.to_owned(), bytes }, Pending::FileChange);
     }
@@ -634,6 +731,32 @@ impl Session {
         self.request(Request::WriteFiles { files }, Pending::FileChange);
     }
 
+    /// Asks for the world maps; they arrive in `world_maps`.
+    pub fn request_world_maps(&mut self) {
+        if !self.pending.values().any(|kind| *kind == Pending::WorldMaps) {
+            self.request(Request::WorldMaps, Pending::WorldMaps);
+        }
+    }
+
+    /// Asks for the project's world map module to be turned on; `world_maps_grown` says when it is.
+    pub fn grow_world_maps(&mut self) {
+        self.request(Request::GrowWorldMaps, Pending::WorldMapsGrow);
+    }
+
+    /// Asks for the world map module's save patch to be added or taken away; `world_maps_more` says when it is.
+    pub fn set_world_map_save_patch(&mut self, on: bool) {
+        self.request(Request::SetWorldMapSavePatch { on }, Pending::WorldMapsMore(on));
+    }
+
+    /// Asks for the world maps of the ROM at `path` on the host's machine; `world_maps_imported` holds them once read.
+    pub fn import_world_maps(&mut self, path: String, files: bool) {
+        self.request(Request::ImportWorldMaps { path, files }, Pending::WorldMapsImport);
+    }
+
+    pub fn write_world_maps(&mut self, maps: bigstar_formats::WorldMaps) {
+        self.request(Request::WriteWorldMaps { maps: Box::new(maps) }, Pending::WorldMapsWrite);
+    }
+
     pub fn write_banner(&mut self, bytes: Vec<u8>) {
         self.request(Request::WriteBanner { bytes }, Pending::BannerWrite);
     }
@@ -657,6 +780,7 @@ impl Session {
 
     /// Tells the person something went wrong.
     pub fn report(&mut self, message: String) {
+        log::error!(target: OUTPUT_LOG, "{message}");
         self.notice = Some(Notice { error: true, text: message });
     }
 
@@ -720,6 +844,15 @@ impl Session {
                 return;
             }
             Err(error) => {
+                if let Pending::SoundArchive(index) = kind {
+                    if let Some(slot) = self.sounds.get_mut(index) {
+                        slot.archive = Some(Err(error.message));
+                    }
+                    return;
+                }
+                if let Pending::SoundSave(index) = kind {
+                    self.sounds_saved.push((index, false));
+                }
                 self.history_steps = None;
                 if kind == Pending::Filesystem {
                     self.filesystem_requested = false;
@@ -731,6 +864,14 @@ impl Session {
                 }
                 if kind == Pending::Download {
                     self.downloading = None;
+                }
+                if kind == Pending::WorldMaps {
+                    self.open_world = None;
+                }
+                // A ROM without a world's model still has its map, as a diagram.
+                if kind == Pending::ReadFile(FileRead::WorldMap) {
+                    self.log_line(LogLevel::Warning, tr!("session.log.world_map_file", message = error.message));
+                    return;
                 }
                 // The pieces after one the host refused are refused too; one notice is enough.
                 if kind == Pending::Upload && self.upload.take().is_none() {
@@ -841,13 +982,36 @@ impl Session {
                 }
             }
             (Pending::ReadFile(purpose), Response::FileBytes { path, bytes }) => self.file_reads.push((path, purpose, bytes)),
-            (Pending::FileChange, Response::Done) => {
+            (Pending::SoundArchive(index), Response::FileBytes { bytes, .. }) => {
+                // The same bytes again leave what is playing alone.
+                if self.sound_archive(index).is_none_or(|archive| archive.bytes != bytes)
+                    && let Some(slot) = self.sounds.get_mut(index)
+                {
+                    slot.archive = Some(bigstar_formats::parse_sound_archive(bytes).map(Arc::new).map_err(|error| error.message));
+                }
+            }
+            (Pending::LevelSounds, Response::LevelSounds(levels)) => self.level_sounds = Some(Arc::new(levels)),
+            (kind @ (Pending::FileChange | Pending::SoundSave(_)), Response::Done) => {
+                if let Pending::SoundSave(index) = kind {
+                    self.sounds_saved.push((index, true));
+                }
                 self.note_saved();
+                self.refresh_sounds();
                 self.refresh_filesystem();
             }
             (Pending::FileTargets(path), Response::FileTargets(holding)) => self.file_targets = Some((path, holding)),
             (Pending::Banner, Response::Banner { bytes, target }) => self.banner = Some((bytes, target)),
             (Pending::BannerWrite, Response::Done) => self.note_saved(),
+            (Pending::WorldMaps, Response::WorldMaps(maps)) => self.world_maps = Some(*maps),
+            (Pending::WorldMapsImport, Response::ImportedWorldMaps { maps, files, replaced }) => {
+                self.world_maps_imported = Some((*maps, files, replaced));
+            }
+            (Pending::WorldMapsGrow, Response::Done) => self.world_maps_grown = true,
+            (Pending::WorldMapsMore(on), Response::Done) => self.world_maps_more = Some(on),
+            (Pending::WorldMapsWrite, Response::Done) => {
+                self.world_maps_saved = true;
+                self.note_saved();
+            }
             (Pending::TilesetResources, Response::TilesetResources(resources)) => self.tileset_resources = Some(*resources),
             (Pending::BuildConfig, Response::BuildConfig(kind)) => self.build_config = Some(kind),
             (Pending::Migrate, Response::Done) => self.migrated = true,
@@ -968,6 +1132,7 @@ impl Session {
     /// Everything that belonged to the project that just closed.
     /// Something was saved: into the ROM's file, or for an uploaded ROM into the host's memory only, until downloaded.
     fn note_saved(&mut self) {
+        self.level_sounds_asked = false;
         if self.uploaded() {
             self.undownloaded = true;
         }
@@ -991,6 +1156,13 @@ impl Session {
     }
 
     fn forget_project(&mut self) {
+        self.project_epoch += 1;
+        self.open_world = None;
+        self.world_maps = None;
+        self.world_maps_saved = false;
+        self.world_maps_imported = None;
+        self.world_maps_grown = false;
+        self.world_maps_more = None;
         self.undownloaded = false;
         self.downloading = None;
         self.level_list = LevelListing::default();
@@ -1004,6 +1176,9 @@ impl Session {
         self.filesystem_requested = false;
         self.listed_archives.clear();
         self.file_reads.clear();
+        self.sounds = Default::default();
+        self.sounds_saved.clear();
+        (self.level_sounds, self.level_sounds_asked) = (None, false);
         self.file_targets = None;
         self.forget_project_graphics();
     }
@@ -1095,13 +1270,20 @@ impl Session {
                 if outcome.applied {
                     self.request(Request::ListLevels, Pending::ListLevels);
                     self.refresh_filesystem();
+                    self.refresh_sounds();
                 }
                 self.build.outcome = Some(outcome);
             }
         }
     }
 
-    fn log_line(&mut self, level: LogLevel, text: String) {
+    pub(crate) fn log_line(&mut self, level: LogLevel, text: String) {
+        let logged = match level {
+            LogLevel::Info => log::Level::Info,
+            LogLevel::Warning => log::Level::Warn,
+            LogLevel::Error => log::Level::Error,
+        };
+        log::log!(target: OUTPUT_LOG, logged, "{text}");
         self.log.push(LogLine { level, text });
         if self.log.len() > LOG_LIMIT {
             self.log.remove(0);
@@ -1134,6 +1316,9 @@ impl Session {
                     self.request(Request::ListLevels, Pending::ListLevels);
                 }
                 self.refresh_filesystem();
+                if paths.iter().any(|path| crate::services::is_rom_name(path) || ARCHIVES.iter().any(|name| path.ends_with(name))) {
+                    self.refresh_sounds();
+                }
             }
             // Everything served before is stale. What is on screen stays there until its replacement arrives.
             Event::GraphicsChanged { generation } if generation > self.graphics_generation => {
@@ -1155,6 +1340,7 @@ impl Session {
             // A variant switch closes every level session on the host, so each open level is opened again.
             Event::SettingsChanged(settings) => {
                 self.settings = Some(settings);
+                self.refresh_sounds();
                 let open: Vec<(LevelId, String)> = self.levels.iter().map(|(&level, view)| (level, view.snapshot.area.clone())).collect();
                 for (level, area) in open {
                     self.request(Request::OpenLevel { area }, Pending::OpenLevel(Opening::Reopen(level)));
@@ -1168,6 +1354,7 @@ impl Session {
                     self.project = Some(info);
                     self.request(Request::ListLevels, Pending::ListLevels);
                     self.refresh_filesystem();
+                    self.refresh_sounds();
                 }
             }
             Event::ProjectClosed if self.own_closes > 0 => self.own_closes -= 1,

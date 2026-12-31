@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 use bigstar_client::{Connection, ConnectionState, HostInfo, Incoming};
 use bigstar_core::{Error, ErrorCode};
 use bigstar_formats::{
-    NSMB_LEVEL_BLOCK_COUNT, NsmbLevelEntrance, NsmbLevelObject, NsmbLevelPath, NsmbLevelPathNode, NsmbLevelStageObject, NsmbLevelView, NsmbLevelZone,
-    OBJECT_LAYOUT_EMPTY_TILE, ObjectLayout, ObjectLayoutTile, RgbaImage, fnv1a_32,
+    AreaSounds, NSMB_LEVEL_BLOCK_COUNT, NsmbLevelEntrance, NsmbLevelObject, NsmbLevelPath, NsmbLevelPathNode, NsmbLevelStageObject, NsmbLevelView,
+    NsmbLevelZone, OBJECT_LAYOUT_EMPTY_TILE, ObjectLayout, ObjectLayoutTile, RgbaImage, fnv1a_32,
 };
 use bigstar_level::{
     BackgroundCatalog, BackgroundDefinition, BackgroundLayer, EditableLevel, LevelDataDeclaration, LevelDataEditor, LevelDataKind,
@@ -18,9 +18,9 @@ use bigstar_level::{
 use bigstar_protocol::{
     ATLAS_COLUMNS, ActorCatalog, ActorDraw, ActorInfo, ActorInput, AreaSummary, DirectoryEntry, DirectoryEntryKind, DirectoryListing, DrawCommand,
     DrawKind, EditOutcome, EntryKey, Event, FileEntry, FileIcon, FileStatus, FilesystemListing, FoundEntity, GraphicsSubject, ImageGraphics,
-    LayerListEntry, LayerListing, LevelBytes, LevelEdit, LevelGraphics, LevelGroup, LevelId, LevelListing, LevelSnapshot, LevelSummary, LogLevel,
-    ModuleChoice, ProjectData, ProjectInfo, ProjectMode, ProjectSummary, RecoverableLevel, Request, RequestId, Response, ResponseResult, TextureData,
-    TilesetGraphics,
+    LayerListEntry, LayerListing, LevelBytes, LevelEdit, LevelGraphics, LevelGroup, LevelId, LevelListing, LevelSnapshot, LevelSounds, LevelSummary,
+    LogLevel, ModuleChoice, ProjectData, ProjectInfo, ProjectMode, ProjectSummary, RecoverableLevel, Request, RequestId, Response, ResponseResult,
+    TextureData, TilesetGraphics,
 };
 
 const AREA: &str = "A01_1";
@@ -65,6 +65,7 @@ pub struct DemoConnection {
     files: BTreeMap<String, DemoFile>,
     /// The ROM banner, as the configured banner file would hold it.
     banner: Vec<u8>,
+    world_maps: bigstar_formats::WorldMaps,
     settings: bigstar_protocol::ProjectSettings,
 }
 
@@ -92,6 +93,8 @@ fn demo_files() -> BTreeMap<String, DemoFile> {
     // Colour 1 red, colour 2 green.
     let palette = [[0, 0], 0x001fu16.to_le_bytes(), 0x03e0u16.to_le_bytes()].into_iter().flatten().chain(std::iter::repeat_n(0, 26)).collect();
     files.insert("BG_ncg/demo_ncl.bin".to_owned(), file(21, palette));
+    // Two songs and two effects made by the tests of `bigstar_formats`. There is no archive of minigame sounds.
+    files.insert("sound_data.sdat".to_owned(), file(51, include_bytes!("../assets/demo/demo.sdat").to_vec()));
     files.insert("dat/demo.narc".to_owned(), file(50, [b"NARC\xfe\xff".to_vec(), vec![0; 26]].concat()));
     // An NCPatcher runtime module with ARM and THUMB code, a hook, a constructor and destructor, and exports. New files
     // come after the game's own.
@@ -150,6 +153,58 @@ pub(crate) fn demo_messages() -> Vec<u8> {
         ..Bmg::default()
     };
     write_bmg(&bmg).unwrap_or_default()
+}
+
+/// Eight small worlds: a start, two levels, a junction with a Toad house off it, a tower and a castle.
+fn demo_world_maps() -> bigstar_formats::WorldMaps {
+    use bigstar_formats::{WorldMap, WorldMapExit, WorldMapMarker, WorldMapNode, WorldMapPath, WorldMapStep, WorldMaps};
+    let world = |number: u16| {
+        // kind, level, x, z, exits as (destination, path, direction)
+        type Node = (u8, u16, i32, i32, &'static [(u8, u8, u16)]);
+        let nodes: [Node; 7] = [
+            (0, 0xB9, -288, 0, &[(1, 0, 1)]),
+            (1, number * 2, -192, 0, &[(0, 0, 3), (2, 1, 1)]),
+            (2, number * 2 + 1, -96, -32, &[(1, 1, 3), (3, 2, 1)]),
+            (20, 0xB9, 0, 0, &[(2, 2, 3), (4, 3, 2), (5, 4, 1)]),
+            (17, 0xB9, 0, -96, &[(3, 3, 0)]),
+            (13, 0xB9, 96, 32, &[(3, 4, 3), (6, 5, 1)]),
+            (14, 0xB9, 224, 0, &[(5, 5, 3)]),
+        ];
+        let node = |(kind, level, x, z, exits): Node| WorldMapNode {
+            level,
+            camera_node: 0,
+            kind,
+            bits: if level == 0xB9 { 0x100 } else { 0x9 },
+            exits: exits.iter().map(|&(destination, path, bits)| WorldMapExit { destination, path, bits }).collect(),
+            reveal_paths: [[0; 4]; 2],
+            reveal_focus: [0; 2],
+            position: [x, 0, z],
+        };
+        let marker = |index, x: i32, z: i32| WorldMapMarker { index, position: [x * 4096, 0, z * 4096] };
+        WorldMap {
+            nodes: nodes.iter().copied().map(node).collect(),
+            paths: (0..6).map(|path| WorldMapPath { animation: path, cost: 0, bits: if path == 3 { 2 } else { 0 } }).collect(),
+            signs: vec![marker(3, 0, -48)],
+            buildings: vec![marker(5, 96, 8), marker(6, 224, -24)],
+            toad_houses: vec![marker(4, 0, -120)],
+            roaming: [[2, 0], [5, 1]],
+            flags: 0,
+            routes: vec![
+                vec![WorldMapStep { path: 0, bits: 0x20 }, WorldMapStep { path: 5, bits: 0x04 }],
+                vec![WorldMapStep { path: 5, bits: 0x18 }],
+            ],
+            files: Vec::new(),
+            // The demo's one piece of music.
+            song: Some(0),
+            marks: nodes.iter().map(|node| [(128 + node.2 * 15 / 64) as i16, (55 + node.3 * 20 / 64) as i16]).collect(),
+            marks_late: Vec::new(),
+            views: vec![
+                bigstar_formats::WorldMapCamera { height: 0x9000, distance: 0x15_0000, pitch: -0x2_3000, field_of_view: 0x1_2000 },
+                bigstar_formats::WorldMapCamera { height: -0x1_9000, distance: 0x21_4000, pitch: -0x2_b000, field_of_view: 0x1_4000 },
+            ],
+        }
+    };
+    WorldMaps { worlds: (0..8).map(world).collect(), room: Some(false), more: None, read_only: false }
 }
 
 /// A version 1 banner: a round 32×32 icon in three colours and six titles.
@@ -536,6 +591,7 @@ impl DemoConnection {
             recoverable: Vec::new(),
             files: demo_files(),
             banner: demo_banner(),
+            world_maps: demo_world_maps(),
             settings: bigstar_protocol::ProjectSettings {
                 active_module: "demo".to_owned(),
                 generated_path: "build/generated".to_owned(),
@@ -976,6 +1032,15 @@ impl DemoConnection {
                 }
                 Ok(Response::Found(entities))
             }
+            Request::LevelSounds => {
+                let sounds = |level: &EditableLevel| AreaSounds::of(level.course()).into_iter().collect();
+                Ok(Response::LevelSounds(
+                    self.levels
+                        .iter()
+                        .map(|entry| LevelSounds { area: entry.area.to_owned(), title: entry.title.to_owned(), sounds: sounds(&entry.level) })
+                        .collect(),
+                ))
+            }
             Request::Recovery => {
                 let offered = self.recoverable.iter().map(|area| RecoverableLevel { area: area.clone(), title: "1-1".to_owned() }).collect();
                 Ok(Response::Recovery(offered))
@@ -1157,6 +1222,20 @@ impl DemoConnection {
             Request::Banner => Ok(Response::Banner { bytes: self.banner.clone(), target: "assets/banner.bin".to_owned() }),
             Request::WriteBanner { bytes } => {
                 self.banner = bytes;
+                Ok(Response::Done)
+            }
+            Request::WorldMaps => Ok(Response::WorldMaps(Box::new(self.world_maps.clone()))),
+            Request::WriteWorldMaps { maps } => {
+                self.world_maps = *maps;
+                Ok(Response::Done)
+            }
+            Request::GrowWorldMaps => {
+                self.world_maps.room = Some(true);
+                self.world_maps.more = Some(false);
+                Ok(Response::Done)
+            }
+            Request::SetWorldMapSavePatch { on } => {
+                self.world_maps.more = Some(on);
                 Ok(Response::Done)
             }
             Request::GetTextures { ids } => Ok(Response::Textures(ids.iter().filter_map(|id| self.textures.get(id).cloned()).collect())),
